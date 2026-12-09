@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" class="font-display-var font-script-var font-body-var font-mono-var">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6e6c8">
+  <title>Your Cart — MenuBurger</title>
+  <meta name="description" content="Review your MenuBurger tray, adjust burger customizations, add chilled drinks, and apply discounts before checkout.">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="icon" type="image/png" href="/assets/icon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-icon.png">
+  <link rel="preload" href="/media/bricolage-grotesque-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/media/manrope-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/styles/tokens.css">
+  <link rel="stylesheet" href="/styles/customer.css">
+  <link rel="stylesheet" href="/styles/cart.css">
+  <script type="importmap">{"imports":{"three":"/vendor/three.module.js","three/addons/loaders/GLTFLoader.js":"/vendor/GLTFLoader.js","three/addons/loaders/DRACOLoader.js":"/vendor/DRACOLoader.js"}}</script>
+</head>
+<body data-barba="wrapper">
+  <div data-barba="container" data-barba-namespace="cart">
+    <div id="cart-header-slot"></div>
+    <main id="cart-main" class="cart-page" aria-live="polite"></main>
+  </div>
+
+  <script src="/vendor/gsap.min.js"></script>
+  <script src="/vendor/ScrollTrigger.min.js"></script>
+  <script src="/vendor/lenis.min.js"></script>
+  <script src="/vendor/split-type.min.js"></script>
+  <script src="/vendor/barba.umd.js"></script>
+  <script type="module" src="/scripts/customer/cart-page.js"></script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" class="font-display-var font-body-var font-mono-var">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Staff Sign In — MenuBurger Operations</title>
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="stylesheet" href="/styles/tokens.css">
+  <link rel="stylesheet" href="/styles/staff.css">
+</head>
+<body>
+  <main class="staff-login-wrap">
+    <section class="staff-login-card" aria-labelledby="staff-login-heading">
+      <div class="staff-login-brand">
+        <div id="login-brand-icon"></div>
+        <div>
+          <h1 id="staff-login-heading" class="staff-login-title">Staff Operations</h1>
+          <p class="staff-login-sub">MenuBurger Restaurant Chain Management</p>
+        </div>
+      </div>
+
+      <div id="login-error" role="alert" aria-live="polite"></div>
+
+      <form id="staff-login-form" style="display:grid;gap:14px;" novalidate>
+        <div class="staff-field">
+          <label for="staff-identifier">Username or Email</label>
+          <input id="staff-identifier" name="identifier" type="text" class="staff-input" autocomplete="username" required>
+        </div>
+        <div class="staff-field">
+          <label for="staff-password">Password</label>
+          <input id="staff-password" name="password" type="password" class="staff-input" autocomplete="current-password" required>
+        </div>
+        <button id="staff-login-submit" type="submit" class="staff-btn" style="inline-size:100%;min-block-size:50px;">Sign in to workspace</button>
+      </form>
+
+      <p class="staff-muted">Authorized branch and chain personnel only. All sign-in attempts are recorded in the security audit log.</p>
+    </section>
+  </main>
+  <script type="module" src="/scripts/staff/login.js"></script>
+</body>
+</html>

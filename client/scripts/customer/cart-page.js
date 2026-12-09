@@ -1,0 +1,1445 @@
+import {
+  MAX_QTY,
+  MAX_SPECIAL_REQUEST_LENGTH,
+  MIN_QTY,
+  SPECIAL_REQUEST_COUNTER_SHOW_AT,
+  formatPeso
+} from "/shared/config.js";
+import {
+  fetchBranchMenu,
+  fetchBranches,
+  validatePromoOnServer
+} from "/scripts/core/api.js";
+import {
+  getCartStore,
+  getSelectedBranchId
+} from "/scripts/core/cart-store.js";
+import {
+  createIcon,
+  createSpotIllustration,
+  ensureIconSprite
+} from "/scripts/core/icons.js";
+import {
+  animateNumberTick,
+  createSubpageLenis,
+  flipReflow,
+  flyElementToTarget,
+  revealTextWithSplitType
+} from "/scripts/core/motion.js";
+import {
+  initCustomerRouter,
+  navigateTo,
+  registerPageController
+} from "/scripts/core/router-barba.js";
+import {
+  createProductStage,
+  mountCustomerHeader,
+  mountOfflineBanner,
+  openBranchInfoSheet,
+  openSheet,
+  showToast
+} from "/scripts/core/ui-shell.js";
+
+function mapServerPromoRule(res, fallbackCode) {
+  const code = res?.code || fallbackCode || "";
+  const type = res?.discountType || res?.discount_type || res?.type || "";
+  const value = res?.discountValue ?? res?.discount_value ?? res?.value ?? 0;
+  const minSpend = res?.minSpendPhp ?? res?.min_spend_php ?? res?.minSpend ?? 0;
+  const branchId = res?.branchId ?? res?.branch_id ?? null;
+  return {
+    code,
+    label: res?.label || res?.message || `Promo (${code})`,
+    type,
+    discount_type: type,
+    value,
+    discount_value: value,
+    minSpend,
+    min_spend_php: minSpend,
+    branchId,
+    branch_id: branchId,
+    is_active: true
+  };
+}
+
+function buildJourneyRail(hasItems) {
+  const nav = document.createElement("nav");
+  nav.className = "cart-journey";
+  nav.setAttribute("aria-label", "Order steps");
+
+  const steps = [
+    { num: "1", label: "Menu", href: "/order", state: "done" },
+    { num: "2", label: "Review Cart", href: null, state: "active" },
+    { num: "3", label: "Checkout", href: hasItems ? "/checkout" : null, state: "upcoming" },
+    { num: "4", label: "Track", href: null, state: "upcoming" }
+  ];
+
+  steps.forEach((step, idx) => {
+    const node = document.createElement(step.href ? "a" : "span");
+    node.className = `cart-journey__step${step.state === "active" ? " is-active" : step.state === "done" ? " is-done" : ""}`;
+    if (step.href) node.href = step.href;
+    if (step.state === "active") node.setAttribute("aria-current", "step");
+
+    const num = document.createElement("span");
+    num.className = "cart-journey__num";
+    num.textContent = step.num;
+    const lbl = document.createElement("span");
+    lbl.textContent = step.label;
+    node.appendChild(num);
+    node.appendChild(lbl);
+    nav.appendChild(node);
+
+    if (idx < steps.length - 1) {
+      const sep = document.createElement("span");
+      sep.className = "cart-journey__sep";
+      sep.setAttribute("aria-hidden", "true");
+      nav.appendChild(sep);
+    }
+  });
+
+  return nav;
+}
+
+function buildBranchBar(branch, onSwitchClick) {
+  const bar = document.createElement("section");
+  bar.className = "cart-branch-bar";
+  bar.setAttribute("aria-label", "Selected branch");
+
+  const main = document.createElement("div");
+  main.className = "cart-branch-bar__main";
+
+  const pin = document.createElement("div");
+  pin.className = "cart-branch-bar__pin";
+  pin.appendChild(createIcon("ico-pin", { size: 20 }));
+
+  const copy = document.createElement("div");
+  copy.className = "cart-branch-bar__copy";
+
+  const eyebrow = document.createElement("div");
+  eyebrow.className = "cart-branch-bar__eyebrow";
+  eyebrow.textContent = "Preparing from";
+
+  const name = document.createElement("div");
+  name.className = "cart-branch-bar__name";
+  name.textContent = branch.name;
+
+  const addr = document.createElement("div");
+  addr.className = "cart-branch-bar__addr";
+  addr.textContent = branch.address;
+
+  copy.appendChild(eyebrow);
+  copy.appendChild(name);
+  copy.appendChild(addr);
+  main.appendChild(pin);
+  main.appendChild(copy);
+
+  const infoBtn = document.createElement("button");
+  infoBtn.type = "button";
+  infoBtn.className = "cart-branch-bar__btn";
+  infoBtn.appendChild(createIcon("ico-info", { size: 17 }));
+  const btnLbl = document.createElement("span");
+  btnLbl.textContent = "Branch info";
+  infoBtn.appendChild(btnLbl);
+  infoBtn.addEventListener("click", () => {
+    openBranchInfoSheet(branch, onSwitchClick);
+  });
+
+  bar.appendChild(main);
+  bar.appendChild(infoBtn);
+  return bar;
+}
+
+function openEditItemSheet(line, cartStore) {
+  const product = line.product;
+  if (!product) return;
+
+  const variants = Array.isArray(product.variants) ? product.variants : [];
+  const options = Array.isArray(product.options) ? product.options : [];
+
+  let selectedVariantId = line.variantId || (variants.find((v) => v.isDefault)?.id || variants[0]?.id || "");
+  const excludedSet = new Set(line.excludedOptions || []);
+  let specialRequest = line.specialRequest || "";
+  let qty = line.qty;
+
+  const computeUnitPrice = () => {
+    if (variants.length) {
+      const matched = variants.find((v) => v.id === selectedVariantId) || variants[0];
+      return Number(matched?.price || 0);
+    }
+    return Number(product.price || 0);
+  };
+
+  const wrap = document.createElement("div");
+  wrap.className = "cart-edit-sheet";
+
+  const top = document.createElement("div");
+  top.className = "cart-edit-sheet__top";
+  top.appendChild(createProductStage(product, { host: "sheet", size: "row" }));
+
+  const topText = document.createElement("div");
+  const nameEl = document.createElement("div");
+  nameEl.className = "cart-edit-sheet__name";
+  nameEl.textContent = product.name;
+  topText.appendChild(nameEl);
+  if (product.tagline) {
+    const tagEl = document.createElement("p");
+    tagEl.className = "cart-edit-sheet__tagline";
+    tagEl.textContent = product.tagline;
+    topText.appendChild(tagEl);
+  }
+  top.appendChild(topText);
+  wrap.appendChild(top);
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "mb-btn mb-btn--primary cart-edit-foot__save";
+
+  const syncSaveLabel = () => {
+    saveBtn.textContent = `Update item · ${formatPeso(computeUnitPrice() * qty)}`;
+  };
+
+  if (variants.length > 0) {
+    const group = document.createElement("div");
+    group.className = "cart-edit-group";
+    const heading = document.createElement("div");
+    heading.className = "cart-edit-group__title";
+    heading.textContent = "Choose size";
+    group.appendChild(heading);
+
+    const grid = document.createElement("div");
+    grid.className = "cart-edit-variants";
+    grid.setAttribute("role", "radiogroup");
+    grid.setAttribute("aria-label", "Choose size");
+
+    const buttons = [];
+    for (const variant of variants) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `cart-edit-variant${variant.id === selectedVariantId ? " is-selected" : ""}`;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(variant.id === selectedVariantId));
+
+      const lbl = document.createElement("span");
+      lbl.textContent = variant.label;
+      const pr = document.createElement("span");
+      pr.className = "cart-edit-variant__price";
+      pr.textContent = formatPeso(variant.price);
+      btn.appendChild(lbl);
+      btn.appendChild(pr);
+
+      btn.addEventListener("click", () => {
+        selectedVariantId = variant.id;
+        for (const item of buttons) {
+          const active = item.id === selectedVariantId;
+          item.el.classList.toggle("is-selected", active);
+          item.el.setAttribute("aria-checked", String(active));
+        }
+        syncSaveLabel();
+      });
+
+      buttons.push({ id: variant.id, el: btn });
+      grid.appendChild(btn);
+    }
+
+    group.appendChild(grid);
+    wrap.appendChild(group);
+  }
+
+  if (options.length > 0) {
+    const group = document.createElement("div");
+    group.className = "cart-edit-group";
+    const heading = document.createElement("div");
+    heading.className = "cart-edit-group__title";
+    heading.textContent = "Remove ingredients";
+    group.appendChild(heading);
+
+    const list = document.createElement("div");
+    list.className = "cart-edit-options";
+
+    for (const opt of options) {
+      const label = document.createElement("label");
+      label.className = "cart-edit-option";
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = excludedSet.has(opt.id);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) excludedSet.add(opt.id);
+        else excludedSet.delete(opt.id);
+      });
+
+      const txt = document.createElement("span");
+      txt.textContent = `No ${opt.label.toLowerCase()}`;
+
+      label.appendChild(checkbox);
+      label.appendChild(txt);
+      list.appendChild(label);
+    }
+
+    group.appendChild(list);
+    wrap.appendChild(group);
+  }
+
+  const noteGroup = document.createElement("div");
+  noteGroup.className = "cart-edit-group";
+  const noteLabel = document.createElement("label");
+  noteLabel.className = "cart-edit-group__title";
+  noteLabel.htmlFor = "cart-edit-special-req";
+  noteLabel.textContent = "Special request (optional)";
+
+  const textarea = document.createElement("textarea");
+  textarea.id = "cart-edit-special-req";
+  textarea.className = "cart-edit-textarea";
+  textarea.maxLength = MAX_SPECIAL_REQUEST_LENGTH;
+  textarea.placeholder = "Any preparation note for the kitchen";
+  textarea.value = specialRequest;
+
+  const counter = document.createElement("div");
+  counter.className = "cart-edit-counter";
+
+  const syncCounter = () => {
+    const len = textarea.value.length;
+    if (len >= SPECIAL_REQUEST_COUNTER_SHOW_AT) {
+      counter.textContent = `${len}/${MAX_SPECIAL_REQUEST_LENGTH}`;
+      counter.hidden = false;
+    } else {
+      counter.textContent = "";
+      counter.hidden = true;
+    }
+  };
+  syncCounter();
+  textarea.addEventListener("input", () => {
+    specialRequest = textarea.value;
+    syncCounter();
+  });
+
+  noteGroup.appendChild(noteLabel);
+  noteGroup.appendChild(textarea);
+  noteGroup.appendChild(counter);
+  wrap.appendChild(noteGroup);
+
+  const foot = document.createElement("div");
+  foot.className = "cart-edit-foot";
+
+  const stepper = document.createElement("div");
+  stepper.className = "cart-stepper";
+
+  const decBtn = document.createElement("button");
+  decBtn.type = "button";
+  decBtn.className = "cart-stepper__btn";
+  decBtn.setAttribute("aria-label", "Decrease quantity");
+  decBtn.appendChild(createIcon("ico-minus", { size: 16 }));
+
+  const qtyEl = document.createElement("span");
+  qtyEl.className = "cart-stepper__qty";
+  qtyEl.textContent = String(qty);
+
+  const incBtn = document.createElement("button");
+  incBtn.type = "button";
+  incBtn.className = "cart-stepper__btn";
+  incBtn.setAttribute("aria-label", "Increase quantity");
+  incBtn.appendChild(createIcon("ico-plus", { size: 16 }));
+
+  const syncStepper = () => {
+    qtyEl.textContent = String(qty);
+    decBtn.disabled = qty <= MIN_QTY;
+    incBtn.disabled = qty >= MAX_QTY;
+    syncSaveLabel();
+  };
+
+  decBtn.addEventListener("click", () => {
+    if (qty > MIN_QTY) {
+      qty -= 1;
+      syncStepper();
+    }
+  });
+  incBtn.addEventListener("click", () => {
+    if (qty < MAX_QTY) {
+      qty += 1;
+      syncStepper();
+    }
+  });
+
+  stepper.appendChild(decBtn);
+  stepper.appendChild(qtyEl);
+  stepper.appendChild(incBtn);
+  syncStepper();
+
+  foot.appendChild(stepper);
+  foot.appendChild(saveBtn);
+
+  const sheetApi = openSheet({
+    title: "Edit item options",
+    contentNode: wrap,
+    footerNode: foot,
+    maxWidth: 520
+  });
+
+  saveBtn.addEventListener("click", () => {
+    cartStore.replaceItem(line.lineKey, {
+      productId: line.productId,
+      variantId: selectedVariantId,
+      excludedOptions: Array.from(excludedSet),
+      specialRequest,
+      qty
+    });
+    sheetApi.close();
+    showToast(`Updated ${product.name}`);
+  });
+}
+
+async function mountCartPage(container) {
+  ensureIconSprite();
+  let disposed = false;
+
+  const headerSlot = container.querySelector("#cart-header-slot");
+  const mainEl = container.querySelector("#cart-main");
+  const cartStore = getCartStore();
+  const lenisCtrl = createSubpageLenis();
+  const detachOffline = mountOfflineBanner();
+
+  let detachHeader = () => {};
+  let detachSplit = () => {};
+  let unsubStore = () => {};
+
+  let branches = [];
+  let activeBranch = null;
+  let catalogItems = [];
+  let promoDraft = cartStore.getState().promoCode || "";
+  let promoStatus = null;
+  let promoBusy = false;
+  let lastRenderedTotal = null;
+  let lastDesktopTotalEl = null;
+  let lastMobileTotalEl = null;
+  let mobileBarEl = null;
+  let hasAnimatedTitle = false;
+
+  let shellMode = "none";
+  let noticeHost = null;
+  let itemsCountBadge = null;
+  let itemsListEl = null;
+  let upsellSlot = null;
+  let summarySlot = null;
+  const lineNodes = new Map();
+
+  const removeMobileBar = () => {
+    if (mobileBarEl) {
+      mobileBarEl.remove();
+      mobileBarEl = null;
+      lastMobileTotalEl = null;
+    }
+  };
+
+  const resetShell = () => {
+    shellMode = "none";
+    noticeHost = null;
+    itemsCountBadge = null;
+    itemsListEl = null;
+    upsellSlot = null;
+    summarySlot = null;
+    lineNodes.clear();
+  };
+
+  const renderLoading = () => {
+    resetShell();
+    mainEl.textContent = "";
+    const skel = document.createElement("div");
+    skel.className = "cart-skeleton";
+    for (let i = 0; i < 3; i += 1) {
+      const bar = document.createElement("div");
+      bar.className = "cart-skeleton__bar";
+      skel.appendChild(bar);
+    }
+    mainEl.appendChild(skel);
+  };
+
+  const renderLoadError = (message) => {
+    resetShell();
+    removeMobileBar();
+    mainEl.textContent = "";
+    const card = document.createElement("section");
+    card.className = "mb-empty-card";
+    card.appendChild(createSpotIllustration("offline-error"));
+
+    const title = document.createElement("h1");
+    title.className = "mb-empty-card__title";
+    title.textContent = "Could not load your branch menu";
+
+    const copy = document.createElement("p");
+    copy.className = "mb-empty-card__copy";
+    copy.textContent = message || "Check your connection and try again.";
+
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "mb-btn mb-btn--primary";
+    retryBtn.appendChild(createIcon("ico-refresh", { size: 18 }));
+    const lbl = document.createElement("span");
+    lbl.textContent = "Try again";
+    retryBtn.appendChild(lbl);
+    retryBtn.addEventListener("click", () => {
+      loadBranchData(getSelectedBranchId() || cartStore.getState().branchId);
+    });
+
+    card.appendChild(title);
+    card.appendChild(copy);
+    card.appendChild(retryBtn);
+    mainEl.appendChild(card);
+  };
+
+  const buildHeader = () => {
+    detachHeader();
+    detachHeader = mountCustomerHeader(headerSlot, {
+      activeRoute: "cart",
+      branch: activeBranch,
+      branches,
+      cartStore,
+      onBranchSwitched: (nextBranch) => {
+        promoDraft = "";
+        promoStatus = null;
+        loadBranchData(nextBranch.id);
+      }
+    });
+  };
+
+  const hydratePersistedPromo = async () => {
+    const st = cartStore.getState();
+    if (!st.promoCode || st.seniorPwdType || st.totals.subtotal <= 0 || st.totals.discountType === "promo") {
+      return;
+    }
+    try {
+      const res = await validatePromoOnServer({
+        code: st.promoCode,
+        branchId: st.branchId || activeBranch?.id || null,
+        subtotal: st.totals.subtotal
+      });
+      if (disposed) return;
+      if (res && res.valid) {
+        cartStore.applyValidatedPromo(res.code || st.promoCode, mapServerPromoRule(res, st.promoCode));
+        promoDraft = res.code || st.promoCode;
+        promoStatus = {
+          ok: true,
+          message: res.message || `Promo ${res.code || st.promoCode} applied.`
+        };
+      } else {
+        promoStatus = {
+          ok: false,
+          message: res?.message || "Promo code is no longer valid for this tray."
+        };
+        render(cartStore.getState());
+      }
+    } catch {}
+  };
+
+  const applyPromoCode = async () => {
+    const code = promoDraft.trim().toUpperCase();
+    if (!code) {
+      promoStatus = { ok: false, message: "Enter a promo code first." };
+      render(cartStore.getState());
+      return;
+    }
+    const st = cartStore.getState();
+    promoBusy = true;
+    render(st);
+    try {
+      const res = await validatePromoOnServer({
+        code,
+        branchId: st.branchId || activeBranch?.id || null,
+        subtotal: st.totals.subtotal
+      });
+      if (disposed) return;
+      promoBusy = false;
+      if (res && res.valid) {
+        promoDraft = res.code || code;
+        promoStatus = {
+          ok: true,
+          message: res.message || `Promo ${promoDraft} applied.`
+        };
+        cartStore.applyValidatedPromo(promoDraft, mapServerPromoRule(res, promoDraft));
+      } else {
+        promoStatus = {
+          ok: false,
+          message: res?.message || "Promo code is not recognized."
+        };
+        render(cartStore.getState());
+      }
+    } catch (err) {
+      if (disposed) return;
+      promoBusy = false;
+      promoStatus = {
+        ok: false,
+        message: err?.message || "Could not validate promo code right now."
+      };
+      render(cartStore.getState());
+    }
+  };
+
+  const createLineCardRecord = (line) => {
+    const card = document.createElement("article");
+    card.className = "cart-line";
+    card.dataset.lineKey = line.lineKey;
+
+    if (line.product) {
+      card.appendChild(createProductStage(line.product, { host: "sheet", size: "row" }));
+    } else {
+      const placeholder = document.createElement("div");
+      placeholder.className = "flame-stage flame-stage--row flame-stage--on-sheet";
+      card.appendChild(placeholder);
+    }
+
+    const body = document.createElement("div");
+    body.className = "cart-line__body";
+
+    const top = document.createElement("div");
+    top.className = "cart-line__top";
+
+    const title = document.createElement("h3");
+    title.className = "cart-line__title";
+    title.textContent = line.name;
+
+    const linePrice = document.createElement("span");
+    linePrice.className = "cart-line__price";
+    linePrice.textContent = formatPeso(line.lineTotal);
+
+    top.appendChild(title);
+    top.appendChild(linePrice);
+    body.appendChild(top);
+
+    const meta = document.createElement("div");
+    meta.className = "cart-line__meta";
+
+    const unit = document.createElement("span");
+    unit.className = "cart-line__unit";
+    unit.textContent = `${formatPeso(line.unitPrice)} each`;
+    meta.appendChild(unit);
+
+    if (line.variantLabel) {
+      const varTag = document.createElement("span");
+      varTag.className = "cart-line__tag";
+      varTag.textContent = line.variantLabel;
+      meta.appendChild(varTag);
+    }
+
+    for (const exLabel of line.excludedLabels || []) {
+      const exTag = document.createElement("span");
+      exTag.className = "cart-line__tag";
+      exTag.textContent = `No ${exLabel.toLowerCase()}`;
+      meta.appendChild(exTag);
+    }
+    body.appendChild(meta);
+
+    if (line.specialRequest) {
+      const note = document.createElement("div");
+      note.className = "cart-line__note";
+      note.textContent = `Note: ${line.specialRequest}`;
+      body.appendChild(note);
+    }
+
+    const controls = document.createElement("div");
+    controls.className = "cart-line__controls";
+
+    let currentLine = line;
+
+    if (line.product) {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "cart-line__edit";
+      editBtn.textContent = "Edit options";
+      editBtn.addEventListener("click", () => {
+        openEditItemSheet(currentLine, cartStore);
+      });
+      controls.appendChild(editBtn);
+    } else {
+      controls.appendChild(document.createElement("span"));
+    }
+
+    const stepperWrap = document.createElement("div");
+    stepperWrap.className = "cart-stepper-wrap";
+
+    const stepper = document.createElement("div");
+    stepper.className = "cart-stepper";
+
+    const minusBtn = document.createElement("button");
+    minusBtn.type = "button";
+    minusBtn.className = "cart-stepper__btn";
+    minusBtn.addEventListener("click", () => {
+      if (currentLine.qty <= MIN_QTY) {
+        const rec = cartStore.removeItem(currentLine.lineKey);
+        if (rec) {
+          showToast(`Removed ${rec.name}`, {
+            actionLabel: "Undo",
+            duration: 5000,
+            onAction: () => {
+              cartStore.undoRemove();
+            }
+          });
+        }
+      } else {
+        cartStore.updateQuantity(currentLine.lineKey, currentLine.qty - 1);
+      }
+    });
+
+    const qtyText = document.createElement("span");
+    qtyText.className = "cart-stepper__qty";
+
+    const plusBtn = document.createElement("button");
+    plusBtn.type = "button";
+    plusBtn.className = "cart-stepper__btn";
+    plusBtn.appendChild(createIcon("ico-plus", { size: 17 }));
+    plusBtn.addEventListener("click", () => {
+      if (currentLine.qty >= MAX_QTY) return;
+      cartStore.updateQuantity(currentLine.lineKey, currentLine.qty + 1);
+    });
+
+    stepper.appendChild(minusBtn);
+    stepper.appendChild(qtyText);
+    stepper.appendChild(plusBtn);
+    stepperWrap.appendChild(stepper);
+
+    const capEl = document.createElement("span");
+    capEl.className = "cart-stepper__cap";
+    capEl.textContent = `Maximum ${MAX_QTY} per item`;
+    stepperWrap.appendChild(capEl);
+
+    controls.appendChild(stepperWrap);
+    body.appendChild(controls);
+    card.appendChild(body);
+
+    let prevLineTotal = null;
+    let prevQty = null;
+
+    const update = (nextLine) => {
+      currentLine = nextLine;
+      animateNumberTick(linePrice, nextLine.lineTotal, prevLineTotal, formatPeso);
+      prevLineTotal = nextLine.lineTotal;
+
+      animateNumberTick(qtyText, nextLine.qty, prevQty, (v) => String(v));
+      qtyText.setAttribute("aria-label", `Quantity ${nextLine.qty}`);
+      prevQty = nextLine.qty;
+
+      const atMin = nextLine.qty <= MIN_QTY;
+      minusBtn.classList.toggle("cart-stepper__btn--danger", atMin);
+      minusBtn.setAttribute(
+        "aria-label",
+        atMin ? `Remove ${nextLine.name} from cart` : `Decrease quantity of ${nextLine.name}`
+      );
+      minusBtn.textContent = "";
+      minusBtn.appendChild(createIcon(atMin ? "ico-bin" : "ico-minus", { size: 17 }));
+
+      const atMax = nextLine.qty >= MAX_QTY;
+      plusBtn.disabled = atMax;
+      plusBtn.setAttribute("aria-label", `Increase quantity of ${nextLine.name}`);
+      capEl.hidden = !atMax;
+    };
+
+    update(line);
+    return { el: card, update };
+  };
+
+  const renderNoticesInto = (host, state) => {
+    host.textContent = "";
+    if (!state.storageBlocked && !state.droppedNotice) {
+      host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+
+    if (state.storageBlocked) {
+      const notice = document.createElement("div");
+      notice.className = "cart-notice";
+      notice.setAttribute("role", "status");
+      const body = document.createElement("div");
+      body.className = "cart-notice__body";
+      body.appendChild(createIcon("ico-info", { size: 18 }));
+      const span = document.createElement("span");
+      span.textContent = "Browser storage is restricted. Your tray stays active for this tab session.";
+      body.appendChild(span);
+      notice.appendChild(body);
+      host.appendChild(notice);
+    }
+
+    if (state.droppedNotice) {
+      const notice = document.createElement("div");
+      notice.className = "cart-notice cart-notice--warn";
+      notice.setAttribute("role", "status");
+      const body = document.createElement("div");
+      body.className = "cart-notice__body";
+      body.appendChild(createIcon("ico-alert", { size: 18 }));
+      const span = document.createElement("span");
+      span.textContent = state.droppedNotice;
+      body.appendChild(span);
+
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "cart-notice__dismiss";
+      dismiss.setAttribute("aria-label", "Dismiss notice");
+      dismiss.appendChild(createIcon("ico-close", { size: 16 }));
+      dismiss.addEventListener("click", () => {
+        cartStore.clearDroppedNotice();
+      });
+
+      notice.appendChild(body);
+      notice.appendChild(dismiss);
+      host.appendChild(notice);
+    }
+  };
+
+  const buildUpsellSection = (state) => {
+    const inCartIds = new Set(state.items.map((item) => item.productId));
+    const drinks = catalogItems
+      .filter((item) => item.category === "drinks" && item.available && !item.soldOut && !inCartIds.has(item.id))
+      .slice(0, 8);
+
+    if (!drinks.length) return null;
+
+    const section = document.createElement("section");
+    section.className = "cart-upsell";
+    section.setAttribute("aria-label", "Complete your meal");
+
+    const head = document.createElement("div");
+    head.className = "cart-upsell__head";
+
+    const title = document.createElement("h2");
+    title.className = "cart-section-title";
+    title.textContent = "Complete your meal";
+
+    const hint = document.createElement("span");
+    hint.className = "cart-upsell__hint";
+    hint.textContent = "Chilled & brewed drinks";
+
+    head.appendChild(title);
+    head.appendChild(hint);
+    section.appendChild(head);
+
+    const rail = document.createElement("div");
+    rail.className = "cart-upsell__rail";
+
+    for (const drink of drinks) {
+      const card = document.createElement("article");
+      card.className = "cart-upsell-card";
+
+      const stage = createProductStage(drink, { host: "sheet", size: "upsell" });
+      card.appendChild(stage);
+
+      const defaultVar = Array.isArray(drink.variants) && drink.variants.length
+        ? drink.variants.find((v) => v.isDefault) || drink.variants[0]
+        : null;
+      const displayPrice = defaultVar ? defaultVar.price : drink.price;
+      const subText = defaultVar ? defaultVar.label : (drink.sizeLabel || "Fresh pour");
+
+      const info = document.createElement("div");
+      info.className = "cart-upsell-card__info";
+
+      const name = document.createElement("h3");
+      name.className = "cart-upsell-card__name";
+      name.textContent = drink.name;
+
+      const sub = document.createElement("span");
+      sub.className = "cart-upsell-card__sub";
+      sub.textContent = subText;
+
+      info.appendChild(name);
+      info.appendChild(sub);
+      card.appendChild(info);
+
+      const foot = document.createElement("div");
+      foot.className = "cart-upsell-card__foot";
+
+      const price = document.createElement("span");
+      price.className = "cart-upsell-card__price";
+      price.textContent = formatPeso(displayPrice);
+
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "cart-upsell-card__add";
+      addBtn.setAttribute("aria-label", `Add ${drink.name} to cart`);
+      addBtn.appendChild(createIcon("ico-plus", { size: 15 }));
+      const addLbl = document.createElement("span");
+      addLbl.textContent = "Add";
+      addBtn.appendChild(addLbl);
+
+      addBtn.addEventListener("click", () => {
+        const sourceImg = stage.querySelector(".flame-stage__img");
+        const targetEl =
+          document.getElementById("mb-header-cart-link") ||
+          lastDesktopTotalEl ||
+          lastMobileTotalEl;
+        flyElementToTarget(sourceImg, targetEl);
+        cartStore.addItem({
+          productId: drink.id,
+          variantId: defaultVar ? defaultVar.id : "",
+          qty: 1,
+          branchId: activeBranch?.id || state.branchId
+        });
+        showToast(`Added ${drink.name}`);
+      });
+
+      foot.appendChild(price);
+      foot.appendChild(addBtn);
+      card.appendChild(foot);
+      rail.appendChild(card);
+    }
+
+    section.appendChild(rail);
+    return section;
+  };
+
+  const buildSummaryCard = (state) => {
+    const totals = state.totals;
+    const card = document.createElement("div");
+    card.className = "cart-summary";
+
+    const head = document.createElement("div");
+    head.className = "cart-summary__head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "cart-summary__title-wrap";
+    titleWrap.appendChild(createIcon("ico-receipt", { size: 20 }));
+    const heading = document.createElement("h2");
+    heading.className = "cart-summary__title";
+    heading.textContent = "Order Summary";
+    titleWrap.appendChild(heading);
+
+    const countSpan = document.createElement("span");
+    countSpan.className = "cart-count-pill";
+    countSpan.textContent = totals.itemCount === 1 ? "1 item" : `${totals.itemCount} items`;
+
+    head.appendChild(titleWrap);
+    head.appendChild(countSpan);
+    card.appendChild(head);
+
+    const discounts = document.createElement("div");
+    discounts.className = "cart-discounts";
+
+    const promoBlock = document.createElement("div");
+    const promoLbl = document.createElement("label");
+    promoLbl.className = "cart-discount-label";
+    promoLbl.htmlFor = "cart-promo-input";
+    promoLbl.textContent = "Promo code";
+    promoBlock.appendChild(promoLbl);
+
+    const promoRow = document.createElement("div");
+    promoRow.className = "cart-promo-row";
+
+    const promoInput = document.createElement("input");
+    promoInput.id = "cart-promo-input";
+    promoInput.type = "text";
+    promoInput.className = "cart-promo-input";
+    promoInput.placeholder = "Enter promo code";
+    promoInput.autocomplete = "off";
+    promoInput.spellcheck = false;
+    promoInput.value = state.promoCode || promoDraft;
+    promoInput.addEventListener("input", () => {
+      promoDraft = promoInput.value;
+    });
+    promoInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyPromoCode();
+      }
+    });
+
+    promoRow.appendChild(promoInput);
+
+    if (state.promoCode && totals.discountType === "promo") {
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "cart-promo-btn cart-promo-btn--remove";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
+        promoDraft = "";
+        promoStatus = null;
+        cartStore.clearPromo();
+      });
+      promoRow.appendChild(removeBtn);
+    } else {
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button";
+      applyBtn.className = "cart-promo-btn";
+      applyBtn.disabled = promoBusy;
+      applyBtn.textContent = promoBusy ? "Checking..." : "Apply";
+      applyBtn.addEventListener("click", applyPromoCode);
+      promoRow.appendChild(applyBtn);
+    }
+
+    promoBlock.appendChild(promoRow);
+
+    if (totals.discountType === "promo" && totals.discountAmount > 0) {
+      const okBox = document.createElement("div");
+      okBox.className = "cart-promo-feedback cart-promo-feedback--ok";
+      okBox.appendChild(createIcon("ico-check", { size: 16 }));
+      const txt = document.createElement("span");
+      txt.textContent = `${totals.discountLabel} applied — saving ${formatPeso(totals.discountAmount)}.`;
+      okBox.appendChild(txt);
+      promoBlock.appendChild(okBox);
+    } else if (totals.promoWarning) {
+      const errBox = document.createElement("div");
+      errBox.className = "cart-promo-feedback cart-promo-feedback--err";
+      errBox.appendChild(createIcon("ico-alert", { size: 16 }));
+      const txt = document.createElement("span");
+      txt.textContent = totals.promoWarning;
+      errBox.appendChild(txt);
+      promoBlock.appendChild(errBox);
+    } else if (promoStatus && !promoStatus.ok) {
+      const errBox = document.createElement("div");
+      errBox.className = "cart-promo-feedback cart-promo-feedback--err";
+      errBox.appendChild(createIcon("ico-alert", { size: 16 }));
+      const txt = document.createElement("span");
+      txt.textContent = promoStatus.message;
+      errBox.appendChild(txt);
+      promoBlock.appendChild(errBox);
+    }
+
+    discounts.appendChild(promoBlock);
+
+    const scBlock = document.createElement("div");
+    const scLbl = document.createElement("span");
+    scLbl.className = "cart-discount-label";
+    scLbl.id = "cart-sc-label";
+    scLbl.textContent = "Senior Citizen / PWD Discount";
+    scBlock.appendChild(scLbl);
+
+    const seg = document.createElement("div");
+    seg.className = "cart-sc-seg";
+    seg.setAttribute("role", "radiogroup");
+    seg.setAttribute("aria-labelledby", "cart-sc-label");
+
+    const scChoices = [
+      { value: "", label: "None" },
+      { value: "senior", label: "Senior Citizen" },
+      { value: "pwd", label: "PWD" }
+    ];
+
+    for (const choice of scChoices) {
+      const isSelected = (state.seniorPwdType || "") === choice.value;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `cart-sc-seg__btn${isSelected ? " is-active" : ""}`;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(isSelected));
+      btn.textContent = choice.label;
+      btn.addEventListener("click", () => {
+        if (choice.value) {
+          promoDraft = "";
+          promoStatus = null;
+        }
+        cartStore.setSeniorPwdType(choice.value);
+      });
+      seg.appendChild(btn);
+    }
+
+    scBlock.appendChild(seg);
+
+    if (state.seniorPwdType) {
+      const scNote = document.createElement("div");
+      scNote.className = "cart-sc-note";
+      scNote.textContent = totals.counterVerificationNote || "20% discount + VAT-exempt. Present valid ID upon hand-off or counter payment.";
+      scBlock.appendChild(scNote);
+    }
+
+    discounts.appendChild(scBlock);
+    card.appendChild(discounts);
+
+    const ledger = document.createElement("div");
+    ledger.className = "cart-ledger";
+
+    const addRow = (label, value, modifier = "") => {
+      const row = document.createElement("div");
+      row.className = `cart-ledger__row${modifier ? ` ${modifier}` : ""}`;
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      const val = document.createElement("span");
+      val.className = "cart-ledger__val";
+      val.textContent = value;
+      row.appendChild(lbl);
+      row.appendChild(val);
+      ledger.appendChild(row);
+    };
+
+    addRow("Subtotal", formatPeso(totals.subtotal));
+
+    if (totals.discountAmount > 0) {
+      addRow(totals.discountLabel || "Discount", `-${formatPeso(totals.discountAmount)}`, "cart-ledger__row--discount");
+    }
+
+    if (totals.vatExempt) {
+      addRow("VAT-exempt sales", formatPeso(totals.vatExemptSales), "cart-ledger__row--sub");
+      addRow("12% VAT exemption", `-${formatPeso(totals.vatExemption)}`, "cart-ledger__row--sub");
+      addRow("20% statutory discount", `-${formatPeso(totals.statutoryDiscount)}`, "cart-ledger__row--sub");
+    } else {
+      addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "cart-ledger__row--sub");
+    }
+
+    if (totals.deliveryFeePhp > 0) {
+      addRow("Delivery fee", formatPeso(totals.deliveryFeePhp));
+    } else {
+      addRow("Fulfillment", "Delivery or Pick-up next", "cart-ledger__row--sub");
+    }
+
+    const divider = document.createElement("div");
+    divider.className = "cart-ledger__divider";
+    ledger.appendChild(divider);
+
+    const totalRow = document.createElement("div");
+    totalRow.className = "cart-ledger__total";
+
+    const totalLbl = document.createElement("span");
+    totalLbl.className = "cart-ledger__total-label";
+    totalLbl.textContent = "Estimated Total";
+
+    const totalVal = document.createElement("span");
+    totalVal.className = "cart-ledger__total-val";
+    lastDesktopTotalEl = totalVal;
+    animateNumberTick(totalVal, totals.total, lastRenderedTotal, formatPeso);
+
+    totalRow.appendChild(totalLbl);
+    totalRow.appendChild(totalVal);
+    ledger.appendChild(totalRow);
+    card.appendChild(ledger);
+
+    const desktopCta = document.createElement("div");
+    desktopCta.className = "cart-desktop-cta";
+
+    const proceedBtn = document.createElement("a");
+    proceedBtn.href = "/checkout";
+    proceedBtn.className = "mb-btn mb-btn--primary";
+    const btnText = document.createElement("span");
+    btnText.textContent = "Proceed to Checkout";
+    proceedBtn.appendChild(btnText);
+    proceedBtn.appendChild(createIcon("ico-arrow-right", { size: 19 }));
+
+    const reassure = document.createElement("div");
+    reassure.className = "cart-cta-reassure";
+    reassure.textContent = "Choose Delivery or Pick-up on the next step";
+
+    desktopCta.appendChild(proceedBtn);
+    desktopCta.appendChild(reassure);
+    card.appendChild(desktopCta);
+
+    return card;
+  };
+
+  const syncMobileBar = (state) => {
+    if (!state.items.length) {
+      removeMobileBar();
+      return;
+    }
+
+    if (!mobileBarEl) {
+      mobileBarEl = document.createElement("div");
+      mobileBarEl.className = "cart-mobile-bar";
+      mobileBarEl.setAttribute("role", "region");
+      mobileBarEl.setAttribute("aria-label", "Checkout action");
+
+      const meta = document.createElement("div");
+      meta.className = "cart-mobile-bar__meta";
+
+      const label = document.createElement("span");
+      label.className = "cart-mobile-bar__label";
+
+      const total = document.createElement("span");
+      total.className = "cart-mobile-bar__total";
+
+      meta.appendChild(label);
+      meta.appendChild(total);
+
+      const cta = document.createElement("a");
+      cta.href = "/checkout";
+      cta.className = "mb-btn mb-btn--primary cart-mobile-bar__cta";
+
+      mobileBarEl.appendChild(meta);
+      mobileBarEl.appendChild(cta);
+      container.appendChild(mobileBarEl);
+    }
+
+    const labelEl = mobileBarEl.querySelector(".cart-mobile-bar__label");
+    const totalEl = mobileBarEl.querySelector(".cart-mobile-bar__total");
+    const ctaBtn = mobileBarEl.querySelector(".cart-mobile-bar__cta");
+
+    labelEl.textContent = state.totals.itemCount === 1 ? "1 item · Est. total" : `${state.totals.itemCount} items · Est. total`;
+    lastMobileTotalEl = totalEl;
+    animateNumberTick(totalEl, state.totals.total, lastRenderedTotal, formatPeso);
+
+    ctaBtn.textContent = "";
+    const txt = document.createElement("span");
+    txt.textContent = `Proceed to Checkout · ${formatPeso(state.totals.total)}`;
+    ctaBtn.appendChild(txt);
+  };
+
+  const reconcileItemsList = (state) => {
+    if (!itemsListEl) return;
+    const nextKeys = new Set(state.items.map((l) => l.lineKey));
+
+    flipReflow(itemsListEl, () => {
+      for (const [key, rec] of lineNodes.entries()) {
+        if (!nextKeys.has(key)) {
+          rec.el.remove();
+          lineNodes.delete(key);
+        }
+      }
+
+      state.items.forEach((line, idx) => {
+        let rec = lineNodes.get(line.lineKey);
+        if (!rec) {
+          rec = createLineCardRecord(line);
+          lineNodes.set(line.lineKey, rec);
+        } else {
+          rec.update(line);
+        }
+        const currentAtIdx = itemsListEl.children[idx];
+        if (currentAtIdx !== rec.el) {
+          itemsListEl.insertBefore(rec.el, currentAtIdx || null);
+        }
+      });
+    });
+  };
+
+  const mountActiveShell = (state) => {
+    resetShell();
+    shellMode = "items";
+    mainEl.textContent = "";
+
+    mainEl.appendChild(buildJourneyRail(true));
+
+    noticeHost = document.createElement("div");
+    noticeHost.className = "cart-notice-stack";
+    mainEl.appendChild(noticeHost);
+
+    const hero = document.createElement("div");
+    hero.className = "cart-hero";
+    const heroCopy = document.createElement("div");
+
+    const title = document.createElement("h1");
+    title.className = "cart-hero__title";
+    title.textContent = "Review Your Tray";
+
+    const sub = document.createElement("p");
+    sub.className = "cart-hero__sub";
+    sub.textContent = "Fine-tune your stack, add a cold drink, or apply a discount before heading to checkout.";
+
+    heroCopy.appendChild(title);
+    heroCopy.appendChild(sub);
+    hero.appendChild(heroCopy);
+    mainEl.appendChild(hero);
+
+    if (!hasAnimatedTitle) {
+      hasAnimatedTitle = true;
+      detachSplit = revealTextWithSplitType(title, { y: 20, duration: 0.54 });
+    }
+
+    if (activeBranch) {
+      mainEl.appendChild(
+        buildBranchBar(activeBranch, () => {
+          const pill = headerSlot.querySelector(".mb-branch-pill");
+          if (pill) pill.click();
+          else navigateTo("/branches?next=/cart");
+        })
+      );
+    }
+
+    const layout = document.createElement("div");
+    layout.className = "cart-layout";
+
+    const mainCol = document.createElement("div");
+    mainCol.className = "cart-main-col";
+
+    const itemsSection = document.createElement("section");
+    itemsSection.setAttribute("aria-label", "Cart items");
+
+    const secHead = document.createElement("div");
+    secHead.className = "cart-section-head";
+
+    const secLeft = document.createElement("div");
+    secLeft.className = "cart-section-head__left";
+    const secTitle = document.createElement("h2");
+    secTitle.className = "cart-section-title";
+    secTitle.textContent = "Items in your tray";
+    itemsCountBadge = document.createElement("span");
+    itemsCountBadge.className = "cart-count-pill";
+    secLeft.appendChild(secTitle);
+    secLeft.appendChild(itemsCountBadge);
+
+    const addMoreLink = document.createElement("a");
+    addMoreLink.className = "cart-add-more";
+    addMoreLink.href = "/order";
+    addMoreLink.appendChild(createIcon("ico-plus", { size: 16 }));
+    const addMoreLbl = document.createElement("span");
+    addMoreLbl.textContent = "Add more";
+    addMoreLink.appendChild(addMoreLbl);
+
+    secHead.appendChild(secLeft);
+    secHead.appendChild(addMoreLink);
+    itemsSection.appendChild(secHead);
+
+    itemsListEl = document.createElement("div");
+    itemsListEl.className = "cart-items-list";
+    itemsSection.appendChild(itemsListEl);
+    mainCol.appendChild(itemsSection);
+
+    upsellSlot = document.createElement("div");
+    mainCol.appendChild(upsellSlot);
+
+    summarySlot = document.createElement("aside");
+    summarySlot.className = "cart-summary-col";
+    summarySlot.setAttribute("aria-label", "Order summary");
+
+    layout.appendChild(mainCol);
+    layout.appendChild(summarySlot);
+    mainEl.appendChild(layout);
+  };
+
+  const render = (state) => {
+    if (disposed) return;
+
+    if (!state.items.length) {
+      resetShell();
+      shellMode = "empty";
+      removeMobileBar();
+      mainEl.textContent = "";
+
+      mainEl.appendChild(buildJourneyRail(false));
+
+      const notices = document.createElement("div");
+      notices.className = "cart-notice-stack";
+      renderNoticesInto(notices, state);
+      if (!notices.hidden) mainEl.appendChild(notices);
+
+      const hero = document.createElement("div");
+      hero.className = "cart-hero";
+      const heroCopy = document.createElement("div");
+      const title = document.createElement("h1");
+      title.className = "cart-hero__title";
+      title.textContent = "Review Your Tray";
+      const sub = document.createElement("p");
+      sub.className = "cart-hero__sub";
+      sub.textContent = "Freshly seared burgers, combos, and drinks built to order.";
+      heroCopy.appendChild(title);
+      heroCopy.appendChild(sub);
+      hero.appendChild(heroCopy);
+      mainEl.appendChild(hero);
+
+      if (!hasAnimatedTitle) {
+        hasAnimatedTitle = true;
+        detachSplit = revealTextWithSplitType(title, { y: 20, duration: 0.54 });
+      }
+
+      if (activeBranch) {
+        mainEl.appendChild(
+          buildBranchBar(activeBranch, () => {
+            const pill = headerSlot.querySelector(".mb-branch-pill");
+            if (pill) pill.click();
+            else navigateTo("/branches?next=/cart");
+          })
+        );
+      }
+
+      const empty = document.createElement("section");
+      empty.className = "mb-empty-card";
+      empty.appendChild(createSpotIllustration("empty-tray"));
+
+      const emptyTitle = document.createElement("h2");
+      emptyTitle.className = "mb-empty-card__title";
+      emptyTitle.textContent = "Your tray is empty";
+
+      const emptyCopy = document.createElement("p");
+      emptyCopy.className = "mb-empty-card__copy";
+      emptyCopy.textContent = "Pick your favorite flame-seared burgers, buddy combos, and chilled drinks from the MenuBurger menu.";
+
+      const browseBtn = document.createElement("a");
+      browseBtn.className = "mb-btn mb-btn--primary";
+      browseBtn.href = "/order";
+      browseBtn.appendChild(createIcon("ico-flame", { size: 18 }));
+      const browseLbl = document.createElement("span");
+      browseLbl.textContent = "Browse the Menu";
+      browseBtn.appendChild(browseLbl);
+
+      empty.appendChild(emptyTitle);
+      empty.appendChild(emptyCopy);
+      empty.appendChild(browseBtn);
+      mainEl.appendChild(empty);
+      lastRenderedTotal = 0;
+      return;
+    }
+
+    const focusedId = document.activeElement?.id || "";
+    const selStart = document.activeElement?.selectionStart;
+    const selEnd = document.activeElement?.selectionEnd;
+
+    if (shellMode !== "items") {
+      mountActiveShell(state);
+    }
+
+    renderNoticesInto(noticeHost, state);
+    itemsCountBadge.textContent = String(state.totals.itemCount);
+    reconcileItemsList(state);
+
+    upsellSlot.textContent = "";
+    const upsell = buildUpsellSection(state);
+    if (upsell) upsellSlot.appendChild(upsell);
+
+    summarySlot.textContent = "";
+    summarySlot.appendChild(buildSummaryCard(state));
+
+    syncMobileBar(state);
+    lastRenderedTotal = state.totals.total;
+
+    if (focusedId === "cart-promo-input") {
+      const nextInput = document.getElementById("cart-promo-input");
+      if (nextInput) {
+        nextInput.focus();
+        if (typeof selStart === "number" && typeof selEnd === "number") {
+          try {
+            nextInput.setSelectionRange(selStart, selEnd);
+          } catch {}
+        }
+      }
+    }
+  };
+
+  const loadBranchData = async (targetBranchId) => {
+    renderLoading();
+    try {
+      branches = await fetchBranches();
+      if (disposed) return;
+
+      const resolvedBranchId = targetBranchId || getSelectedBranchId() || cartStore.getState().branchId;
+      if (!resolvedBranchId) {
+        activeBranch = null;
+        catalogItems = [];
+        buildHeader();
+        render(cartStore.getState());
+        return;
+      }
+
+      const menuData = await fetchBranchMenu(resolvedBranchId);
+      if (disposed) return;
+
+      activeBranch = menuData.branch;
+      catalogItems = menuData.items || [];
+      buildHeader();
+      cartStore.setCatalog(activeBranch, catalogItems);
+      await hydratePersistedPromo();
+    } catch (err) {
+      if (disposed) return;
+      buildHeader();
+      renderLoadError(err?.message);
+    }
+  };
+
+  unsubStore = cartStore.subscribe((snap) => {
+    render(snap);
+  });
+
+  await loadBranchData(getSelectedBranchId() || cartStore.getState().branchId);
+
+  return () => {
+    disposed = true;
+    unsubStore();
+    detachHeader();
+    detachSplit();
+    detachOffline();
+    lenisCtrl.destroy();
+    removeMobileBar();
+  };
+}
+
+registerPageController("cart", { mount: mountCartPage });
+initCustomerRouter();

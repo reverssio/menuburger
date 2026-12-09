@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en" class="font-display-var font-script-var font-body-var font-mono-var">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#e8971c">
+  <title>MenuBurger — Freshly Seared Burgers</title>
+  <meta name="description" content="MenuBurger freshly seared burgers, combos, and chilled drinks across our Tunasan and Biñan branches.">
+  <meta property="og:title" content="MenuBurger — Freshly Seared Burgers">
+  <meta property="og:description" content="Freshly seared burgers crafted layer by layer across Tunasan and Biñan.">
+  <meta property="og:image" content="/assets/opengraph-image.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="icon" type="image/png" href="/assets/icon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-icon.png">
+  <link rel="preload" href="/media/bricolage-grotesque-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/media/manrope-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/styles/tokens.css">
+  <link rel="stylesheet" href="/styles/customer.css">
+  <link rel="stylesheet" href="/styles/landing.css">
+  <script type="importmap">{"imports":{"three":"/vendor/three.module.js","three/addons/loaders/GLTFLoader.js":"/vendor/GLTFLoader.js","three/addons/loaders/DRACOLoader.js":"/vendor/DRACOLoader.js"}}</script>
+</head>
+<body data-barba="wrapper">
+  <div data-barba="container" data-barba-namespace="landing">
+    <div class="loader" aria-hidden="true">
+      <div class="loader__brand">MenuBurger</div>
+      <div class="loader__tag">Fresh off the flat-top</div>
+      <canvas class="loader__figure"></canvas>
+      <div class="loader__caption">Stacking <b>01/06</b> The Base</div>
+      <div class="loader__count"><span>000</span></div>
+      <div class="loader__bar"></div>
+    </div>
+
+    <div class="backdrop" data-bg="#e8971c" aria-hidden="true">
+      <div class="backdrop__fade"></div>
+      <div class="backdrop__grid"></div>
+    </div>
+
+    <header class="nav">
+      <a class="nav__logo" href="#hero" aria-label="MenuBurger top">
+        <svg class="nav__mark" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+          <path fill="currentColor" fill-rule="evenodd" d="M 36.52 71.12 C 36.52 43.12 49.96 34.16 81.32 33.6 C 112.68 33.04 137.32 33.26 161.96 36.4 C 187.72 39.76 203.4 52.08 203.4 72.24 C 203.4 91.28 191.08 102.48 168.68 104.72 L 103.72 104.72 C 88.04 104.72 76.84 114.8 76.84 129.36 C 76.84 143.92 88.04 154 103.72 154 L 173.16 154 C 197.8 156.24 210.12 168.56 210.12 187.6 C 210.12 213.36 179.88 223.44 126.12 223.44 L 76.84 223.44 C 48.84 223.44 36.52 213.36 36.52 187.6 Z M 76.84 66.64 C 76.84 62.16 79.08 59.92 83.56 59.92 L 132.84 59.92 C 153 59.92 165.32 63.84 165.32 72.8 C 165.32 81.76 153 85.12 132.84 85.12 L 83.56 85.12 C 79.08 85.12 76.84 82.88 76.84 78.4 Z M 76.84 180.88 C 76.84 176.4 79.08 174.16 83.56 174.16 L 137.32 174.16 C 159.72 174.16 172.04 178.08 172.04 187.04 C 172.04 196 159.72 199.92 137.32 199.92 L 83.56 199.92 C 79.08 199.92 76.84 197.68 76.84 193.2 Z"/>
+          <rect x="91.4" y="117.04" width="128.8" height="24.64" rx="12.32" fill="#ffe538"/>
+        </svg>
+        <span>MenuBurger</span>
+      </a>
+      <nav class="nav__links" aria-label="Landing sections">
+        <a href="#anatomy">Ingredients</a>
+        <a href="#layers">Layers</a>
+        <a href="#spin">Standard</a>
+        <a href="#order">Featured</a>
+        <a href="/orders">My Orders</a>
+      </nav>
+      <div class="nav__actions">
+        <a id="nav-cart-link" class="nav__cart" href="/cart" aria-label="View cart, 0 items">
+          <svg class="nav__cart-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M 2.5 11.5 C 2.5 9.8 3.8 8.5 5.5 8.5 L 18.5 8.5 C 20.2 8.5 21.5 9.8 21.5 11.5 L 20.5 16.5 C 20.2 18 18.9 19 17.4 19 L 6.6 19 C 5.1 19 3.8 18 3.5 16.5 Z"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M 4.5 11.5 L 19.5 11.5 M 8 15.5 L 16 15.5"/>
+          </svg>
+          <span class="nav__cart-text">Cart</span>
+          <span id="nav-cart-count" class="nav__cart-count">0</span>
+        </a>
+        <a class="pill pill--dark magnetic" href="/order">Order now</a>
+      </div>
+    </header>
+
+    <aside class="readout" aria-hidden="true">
+      <span class="readout__sec">N°00 Welcome</span>
+      <span>ROT <b>000</b>°</span>
+      <span><span class="readout__pct">00</span>%</span>
+    </aside>
+
+    <div class="cursor" aria-hidden="true">
+      <div class="cursor__cross"></div>
+      <div class="cursor__coords">X0000 Y0000</div>
+      <div class="cursor__label">Inspect</div>
+    </div>
+
+    <div class="labels" aria-hidden="true">
+      <div class="label label--left"><div class="label__text"><strong></strong><span></span></div><div class="label__line"></div><div class="label__dot"></div></div>
+      <div class="label label--right"><div class="label__text"><strong></strong><span></span></div><div class="label__line"></div><div class="label__dot"></div></div>
+      <div class="label label--left"><div class="label__text"><strong></strong><span></span></div><div class="label__line"></div><div class="label__dot"></div></div>
+      <div class="label label--right"><div class="label__text"><strong></strong><span></span></div><div class="label__line"></div><div class="label__dot"></div></div>
+      <div class="label label--left"><div class="label__text"><strong></strong><span></span></div><div class="label__line"></div><div class="label__dot"></div></div>
+      <div class="label label--right"><div class="label__text"><strong></strong><span></span></div><div class="label__line"></div><div class="label__dot"></div></div>
+    </div>
+
+    <main class="site">
+      <section id="hero" class="hero">
+        <p class="hero__script" data-reveal>Crafted fresh, every order</p>
+        <h1 class="hero__word"><span>MENU</span><span>BURGER</span></h1>
+        <svg class="hero__outline" viewBox="0 0 700 420" aria-hidden="true" focusable="false">
+          <text x="12" y="340">MB</text>
+        </svg>
+        <div class="hero__foot">
+          <p class="hero__intro" data-reveal>Six flame-seared layers stacked to order across our Tunasan and Biñan branches.</p>
+          <div class="hero__cta" data-reveal>
+            <a class="pill pill--mustard magnetic" href="#anatomy">Inspect the 6 layers</a>
+          </div>
+          <a class="hero__scroll" href="#anatomy" data-reveal>
+            <span>Scroll</span>
+            <i></i>
+          </a>
+        </div>
+      </section>
+
+      <section id="anatomy" class="anatomy">
+        <div class="anatomy__head">
+          <p class="eyebrow" data-fade><span>01</span><span>Ingredients</span></p>
+          <h2 class="anatomy__title">Six layers.<br>Zero shortcuts.</h2>
+        </div>
+        <div class="anatomy__count" data-fade>
+          <span class="anatomy__count-num">0</span>
+          <span class="anatomy__count-unit">kcal per full stack</span>
+        </div>
+        <p class="anatomy__note" data-fade>Hover any layer to inspect<br>its exact build and calories.</p>
+      </section>
+
+      <section id="layers" class="layers">
+        <div class="layers__col">
+          <div class="layers__meta">
+            <p class="eyebrow"><span>02</span><span>Layers</span></p>
+            <div class="layers__index"><span class="layers__now">01</span> / 06</div>
+          </div>
+          <div class="layers__ticks" aria-hidden="true">
+            <div class="layers__tick is-on"></div>
+            <div class="layers__tick"></div>
+            <div class="layers__tick"></div>
+            <div class="layers__tick"></div>
+            <div class="layers__tick"></div>
+            <div class="layers__tick"></div>
+          </div>
+          <div class="layers__stack">
+            <article class="layer-copy"><div class="layer-copy__num fade">01</div><h3 class="layer-copy__title"></h3><p class="layer-copy__body fade"></p><div class="layer-copy__specs fade"><span></span><strong></strong></div></article>
+            <article class="layer-copy"><div class="layer-copy__num fade">02</div><h3 class="layer-copy__title"></h3><p class="layer-copy__body fade"></p><div class="layer-copy__specs fade"><span></span><strong></strong></div></article>
+            <article class="layer-copy"><div class="layer-copy__num fade">03</div><h3 class="layer-copy__title"></h3><p class="layer-copy__body fade"></p><div class="layer-copy__specs fade"><span></span><strong></strong></div></article>
+            <article class="layer-copy"><div class="layer-copy__num fade">04</div><h3 class="layer-copy__title"></h3><p class="layer-copy__body fade"></p><div class="layer-copy__specs fade"><span></span><strong></strong></div></article>
+            <article class="layer-copy"><div class="layer-copy__num fade">05</div><h3 class="layer-copy__title"></h3><p class="layer-copy__body fade"></p><div class="layer-copy__specs fade"><span></span><strong></strong></div></article>
+            <article class="layer-copy"><div class="layer-copy__num fade">06</div><h3 class="layer-copy__title"></h3><p class="layer-copy__body fade"></p><div class="layer-copy__specs fade"><span></span><strong></strong></div></article>
+          </div>
+        </div>
+      </section>
+
+      <section id="spin" class="spin">
+        <div class="marquee marquee--a" aria-hidden="true">
+          <div class="marquee__track">
+            <span>MENUBURGER <em>·</em> FRESHLY SEARED <em>·</em> BUILT TO ORDER <em>·</em> </span>
+            <span>MENUBURGER <em>·</em> FRESHLY SEARED <em>·</em> BUILT TO ORDER <em>·</em> </span>
+          </div>
+        </div>
+        <div class="marquee marquee--b" aria-hidden="true">
+          <div class="marquee__track">
+            <span>TUNASAN · BIÑAN · DELIVERY · PICK-UP · </span>
+            <span>TUNASAN · BIÑAN · DELIVERY · PICK-UP · </span>
+          </div>
+        </div>
+        <div class="spin__copy">
+          <p class="eyebrow spin__eyebrow"><span>03</span><span>Standard</span></p>
+          <h2 class="spin__statement">Seared hot on cast iron, stacked crisp, and packed fresh from your chosen branch.</h2>
+        </div>
+      </section>
+
+      <section id="order" class="order">
+        <div class="order-featured">
+          <div class="order-featured__copy">
+            <p class="eyebrow order__eyebrow" data-fade><span>04</span><span>New on the grill</span></p>
+            <h2 id="featured-title" class="order__title">Quadruple Monster Burger</h2>
+            <p id="featured-tagline" class="order__tagline" data-fade>Four layers of beef for the ultimate burger lover!</p>
+            <div id="featured-price" class="order__price" data-fade>₱249</div>
+            <div class="order__buy" data-fade>
+              <a id="featured-order-cta" class="pill pill--dark pill--big magnetic" href="/order?item=mb-b04">Order featured burger</a>
+              <a class="order__browse" href="/order">Browse full menu</a>
+            </div>
+            <p class="order__small" data-fade>Delivery (Cash) · Pick-up (Cash or Pay at the Counter) · Tunasan &amp; Biñan</p>
+          </div>
+          <div class="order-featured__stage" data-fade>
+            <div id="featured-stage-slot"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="finale" class="finale">
+        <div class="finale__word" aria-label="MENUBURGER">
+          <span class="finale__char"><span>M</span></span>
+          <span class="finale__char"><span>E</span></span>
+          <span class="finale__char"><span>N</span></span>
+          <span class="finale__char"><span>U</span></span>
+          <span class="finale__char"><span>B</span></span>
+          <span class="finale__char"><span>U</span></span>
+          <span class="finale__char"><span>R</span></span>
+          <span class="finale__char"><span>G</span></span>
+          <span class="finale__char"><span>E</span></span>
+          <span class="finale__char"><span>R</span></span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/vendor/gsap.min.js"></script>
+  <script src="/vendor/ScrollTrigger.min.js"></script>
+  <script src="/vendor/lenis.min.js"></script>
+  <script src="/vendor/split-type.min.js"></script>
+  <script src="/vendor/barba.umd.js"></script>
+  <script type="module" src="/scripts/landing/main.js"></script>
+</body>
+</html>

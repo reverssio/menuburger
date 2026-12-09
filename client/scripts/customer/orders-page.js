@@ -1,0 +1,714 @@
+import {
+  formatPeso,
+  ORDER_TYPE_DELIVERY,
+  ORDER_TYPE_LABELS,
+  PAYMENT_METHOD_LABELS
+} from "/shared/config.js";
+import { ORDER_STATUS_LABELS } from "/shared/statusFlow.js";
+import {
+  fetchBranches,
+  fetchBranchMenu,
+  lookupSavedOrders
+} from "/scripts/core/api.js";
+import {
+  clearSavedCustomerPrefs,
+  getCartStore,
+  getSavedOrderTokens,
+  getSelectedBranchId
+} from "/scripts/core/cart-store.js";
+import {
+  createIcon,
+  createSpotIllustration,
+  ensureIconSprite
+} from "/scripts/core/icons.js";
+import {
+  createSubpageLenis,
+  revealTextWithSplitType
+} from "/scripts/core/motion.js";
+import {
+  mountCustomerHeader,
+  mountOfflineBanner,
+  openConfirmSheet,
+  showToast
+} from "/scripts/core/ui-shell.js";
+import {
+  initCustomerRouter,
+  navigateTo,
+  registerPageController
+} from "/scripts/core/router-barba.js";
+
+function formatDateTime(iso) {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (!Number.isFinite(dt.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat("en-PH", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit"
+    }).format(dt);
+  } catch {
+    return dt.toLocaleString();
+  }
+}
+
+function normalizeOrder(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const branchObj = raw.branch && typeof raw.branch === "object" ? raw.branch : {};
+  const totalsObj = raw.totals && typeof raw.totals === "object" ? raw.totals : {};
+  const items = Array.isArray(raw.items)
+    ? raw.items.map((it) => ({
+        productId: it.productId ?? it.menuItemId ?? "",
+        productName: it.productName ?? it.name ?? "Menu Item",
+        variantId: it.variantId ?? "",
+        variantLabel: it.variantLabel ?? "",
+        excluded: Array.isArray(it.excluded)
+          ? it.excluded
+          : Array.isArray(it.excludedOptions)
+            ? it.excludedOptions
+            : [],
+        specialRequest: it.specialRequest ?? it.note ?? "",
+        qty: Math.max(1, Number(it.qty ?? it.quantity ?? 1) || 1)
+      }))
+    : [];
+
+  return {
+    orderNumber: String(raw.orderNumber || ""),
+    trackingToken: String(raw.trackingToken || ""),
+    branchId: branchObj.id ?? raw.branchId ?? "",
+    branchName: branchObj.name ?? raw.branchName ?? "MenuBurger Branch",
+    branchShortName: branchObj.shortName ?? raw.branchShortName ?? "",
+    branchAddress: branchObj.address ?? raw.branchAddress ?? "",
+    orderType: raw.orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : "pickup",
+    paymentMethod: raw.paymentMethod || "cash",
+    status: raw.status || "placed",
+    totalPhp: Number(totalsObj.total ?? raw.totalPhp ?? 0) || 0,
+    createdAt: raw.createdAt || "",
+    items
+  };
+}
+
+function isPastOrder(status) {
+  return status === "completed" || status === "cancelled";
+}
+
+function getStatusBadgeClass(status) {
+  if (status === "completed") return "po-status-badge po-status-badge--completed";
+  if (status === "cancelled") return "po-status-badge po-status-badge--cancelled";
+  if (status === "ready_for_pickup" || status === "ready_for_delivery" || status === "out_for_delivery") {
+    return "po-status-badge po-status-badge--dispatch";
+  }
+  return "po-status-badge po-status-badge--active";
+}
+
+function summarizeItems(items) {
+  const totalQty = items.reduce((sum, it) => sum + it.qty, 0);
+  const countLabel = totalQty === 1 ? "1 item" : `${totalQty} items`;
+  if (!items.length) return countLabel;
+  const preview = items
+    .slice(0, 2)
+    .map((it) => `${it.qty}× ${it.productName}`)
+    .join(", ");
+  const extra = items.length > 2 ? ` +${items.length - 2} more` : "";
+  return `${countLabel} · ${preview}${extra}`;
+}
+
+function createLookupSection(onSubmit) {
+  const card = document.createElement("section");
+  card.className = "po-lookup-card";
+  card.setAttribute("aria-label", "Track an order by number and code");
+
+  const head = document.createElement("div");
+  head.className = "po-panel__head";
+  const title = document.createElement("h2");
+  title.className = "po-panel__title";
+  title.appendChild(createIcon("ico-search", { size: 22 }));
+  const titleSpan = document.createElement("span");
+  titleSpan.textContent = "Track an order by number & code";
+  title.appendChild(titleSpan);
+  head.appendChild(title);
+  card.appendChild(head);
+
+  const form = document.createElement("form");
+  form.className = "po-lookup-form";
+  form.noValidate = true;
+
+  const fields = document.createElement("div");
+  fields.className = "po-lookup-fields";
+
+  const orderField = document.createElement("div");
+  orderField.className = "po-field";
+  const orderLabel = document.createElement("label");
+  orderLabel.className = "po-label";
+  orderLabel.htmlFor = "po-orders-lookup-num";
+  orderLabel.textContent = "Order Number";
+  const orderInput = document.createElement("input");
+  orderInput.id = "po-orders-lookup-num";
+  orderInput.type = "text";
+  orderInput.className = "po-input";
+  orderInput.autocomplete = "off";
+  orderInput.placeholder = "MB-20260401-0001";
+  const orderErr = document.createElement("div");
+  orderErr.className = "mb-field-error";
+  orderErr.hidden = true;
+  orderField.appendChild(orderLabel);
+  orderField.appendChild(orderInput);
+  orderField.appendChild(orderErr);
+
+  const tokenField = document.createElement("div");
+  tokenField.className = "po-field";
+  const tokenLabel = document.createElement("label");
+  tokenLabel.className = "po-label";
+  tokenLabel.htmlFor = "po-orders-lookup-token";
+  tokenLabel.textContent = "Tracking Code";
+  const tokenInput = document.createElement("input");
+  tokenInput.id = "po-orders-lookup-token";
+  tokenInput.type = "text";
+  tokenInput.className = "po-input";
+  tokenInput.autocomplete = "off";
+  tokenInput.placeholder = "Paste tracking code";
+  const tokenErr = document.createElement("div");
+  tokenErr.className = "mb-field-error";
+  tokenErr.hidden = true;
+  tokenField.appendChild(tokenLabel);
+  tokenField.appendChild(tokenInput);
+  tokenField.appendChild(tokenErr);
+
+  fields.appendChild(orderField);
+  fields.appendChild(tokenField);
+  form.appendChild(fields);
+
+  const btnRow = document.createElement("div");
+  btnRow.className = "po-footer-actions__group";
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "submit";
+  submitBtn.className = "mb-btn mb-btn--primary";
+  submitBtn.appendChild(createIcon("ico-arrow-right", { size: 18 }));
+  const btnSpan = document.createElement("span");
+  btnSpan.textContent = "Track Order";
+  submitBtn.appendChild(btnSpan);
+  btnRow.appendChild(submitBtn);
+  form.appendChild(btnRow);
+
+  const clearErrors = () => {
+    orderErr.hidden = true;
+    orderErr.textContent = "";
+    orderInput.classList.remove("mb-input-error");
+    tokenErr.hidden = true;
+    tokenErr.textContent = "";
+    tokenInput.classList.remove("mb-input-error");
+  };
+
+  orderInput.addEventListener("input", clearErrors);
+  tokenInput.addEventListener("input", clearErrors);
+
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    clearErrors();
+    const orderNum = orderInput.value.trim().toUpperCase();
+    const tokenVal = tokenInput.value.trim();
+    let invalid = false;
+    if (!orderNum) {
+      orderErr.textContent = "Enter an order number.";
+      orderErr.hidden = false;
+      orderInput.classList.add("mb-input-error");
+      invalid = true;
+    }
+    if (!tokenVal) {
+      tokenErr.textContent = "Enter the tracking code.";
+      tokenErr.hidden = false;
+      tokenInput.classList.add("mb-input-error");
+      invalid = true;
+    }
+    if (invalid) {
+      (orderNum ? tokenInput : orderInput).focus();
+      return;
+    }
+    onSubmit(orderNum, tokenVal);
+  });
+
+  card.appendChild(form);
+  return card;
+}
+
+function createPrivacySection() {
+  const card = document.createElement("section");
+  card.className = "po-privacy-card";
+  card.setAttribute("aria-label", "Device privacy preferences");
+
+  const copy = document.createElement("div");
+  copy.className = "po-privacy-card__copy";
+  const title = document.createElement("h2");
+  title.className = "po-privacy-card__title";
+  title.textContent = "Saved personal details on this device";
+  const desc = document.createElement("p");
+  desc.className = "po-privacy-card__desc";
+  desc.textContent = "Clear your saved name, mobile number, and delivery address from this browser at any time.";
+  copy.appendChild(title);
+  copy.appendChild(desc);
+
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "mb-btn mb-btn--secondary";
+  clearBtn.appendChild(createIcon("ico-bin", { size: 18 }));
+  const btnSpan = document.createElement("span");
+  btnSpan.textContent = "Clear saved personal details";
+  clearBtn.appendChild(btnSpan);
+
+  clearBtn.addEventListener("click", () => {
+    openConfirmSheet({
+      title: "Clear saved personal details?",
+      message: "This removes your saved name, mobile number, and delivery address from this browser. Your order history links will stay accessible.",
+      confirmLabel: "Clear details",
+      cancelLabel: "Keep details",
+      danger: true,
+      onConfirm: () => {
+        clearSavedCustomerPrefs();
+        showToast("Saved personal details cleared from this device.");
+      }
+    });
+  });
+
+  card.appendChild(copy);
+  card.appendChild(clearBtn);
+  return card;
+}
+
+registerPageController("orders", {
+  async mount(container) {
+    ensureIconSprite();
+    const detachOffline = mountOfflineBanner();
+    const lenisApi = createSubpageLenis();
+    const cartStore = getCartStore();
+    const headerHost = container.querySelector("#mb-header-host");
+    const root = container.querySelector("#po-orders-root");
+
+    let destroyed = false;
+    let detachHeader = () => {};
+    let revertSplit = () => {};
+    let hasAnimatedTitle = false;
+
+    const renderHeader = (activeBranch, branches) => {
+      detachHeader();
+      detachHeader = mountCustomerHeader(headerHost, {
+        activeRoute: "orders",
+        branch: activeBranch,
+        branches,
+        cartStore,
+        onBranchSwitched: (nextBranch) => {
+          renderHeader(nextBranch, branches);
+          showToast(`Switched branch to ${nextBranch.name}.`);
+        }
+      });
+    };
+
+    const mountHeaderWithBranches = async () => {
+      let branches = [];
+      try {
+        branches = await fetchBranches();
+      } catch {
+        branches = [];
+      }
+      if (destroyed) return;
+      const selectedId = getSelectedBranchId() || "";
+      const activeBranch = branches.find((b) => b.id === selectedId) || null;
+      renderHeader(activeBranch, branches);
+    };
+
+    detachHeader = mountCustomerHeader(headerHost, {
+      activeRoute: "orders",
+      cartStore
+    });
+    mountHeaderWithBranches();
+
+    const goTrackOrder = (orderNum, tokenVal) => {
+      const qs = new URLSearchParams({ order: orderNum, token: tokenVal }).toString();
+      navigateTo(`/order-status?${qs}`);
+    };
+
+    const addOrderItemsToCart = (order, menuData) => {
+      const menuItems = Array.isArray(menuData?.items) ? menuData.items : [];
+      const itemMap = new Map(menuItems.map((m) => [m.id, m]));
+      cartStore.setCatalog(menuData?.branch || null, menuItems);
+
+      let addedCount = 0;
+      let skippedCount = 0;
+
+      for (const line of order.items) {
+        const prod = itemMap.get(line.productId);
+        if (!prod || !prod.available || prod.soldOut) {
+          skippedCount += 1;
+          continue;
+        }
+        let variantId = "";
+        if (Array.isArray(prod.variants) && prod.variants.length > 0) {
+          const matched =
+            prod.variants.find((v) => v.id === line.variantId) ||
+            prod.variants.find((v) => v.isDefault) ||
+            prod.variants[0];
+          variantId = matched ? matched.id : "";
+        }
+        const validOptionIds = new Set((prod.options || []).map((o) => o.id));
+        const excludedOptions = (line.excluded || []).filter((k) => validOptionIds.has(k));
+
+        cartStore.addItem({
+          productId: prod.id,
+          variantId,
+          excludedOptions,
+          specialRequest: line.specialRequest || "",
+          qty: line.qty,
+          branchId: order.branchId
+        });
+        addedCount += 1;
+      }
+
+      if (addedCount === 0) {
+        showToast("None of the items from this order are currently available at this branch.");
+        return;
+      }
+      if (skippedCount > 0) {
+        showToast(`Added ${addedCount} available item${addedCount === 1 ? "" : "s"} (${skippedCount} unavailable skipped).`);
+      } else {
+        showToast(`Added items from ${order.orderNumber} to your cart.`);
+      }
+      navigateTo("/cart");
+    };
+
+    const handleReorder = async (order, triggerBtn) => {
+      if (!order.branchId || !order.items.length) {
+        showToast("This order has no items available to reorder.");
+        return;
+      }
+      triggerBtn.disabled = true;
+      try {
+        const menuData = await fetchBranchMenu(order.branchId, { force: true });
+        if (destroyed) return;
+        const state = cartStore.getState();
+        if (state.totals.itemCount > 0 && state.branchId && state.branchId !== order.branchId) {
+          openConfirmSheet({
+            title: `Switch to ${order.branchName}?`,
+            message: `Your cart currently has ${state.totals.itemCount} item${state.totals.itemCount === 1 ? "" : "s"} from another branch. Reordering from ${order.branchName} will replace your current cart.`,
+            confirmLabel: "Switch & Reorder",
+            cancelLabel: "Keep current cart",
+            danger: true,
+            onConfirm: () => {
+              cartStore.switchBranch(order.branchId, { clearCart: true });
+              addOrderItemsToCart(order, menuData);
+            }
+          });
+          return;
+        }
+        if (state.branchId !== order.branchId) {
+          cartStore.switchBranch(order.branchId, { clearCart: false });
+        }
+        addOrderItemsToCart(order, menuData);
+      } catch (err) {
+        showToast(err?.message || "Unable to load branch menu for reorder.");
+      } finally {
+        if (!destroyed) triggerBtn.disabled = false;
+      }
+    };
+
+    const buildOrderCard = (order) => {
+      const card = document.createElement("article");
+      card.className = "po-order-card";
+
+      const top = document.createElement("div");
+      top.className = "po-order-card__top";
+
+      const idBlock = document.createElement("div");
+      const numEl = document.createElement("h3");
+      numEl.className = "po-order-card__num";
+      numEl.textContent = order.orderNumber;
+      idBlock.appendChild(numEl);
+      if (order.createdAt) {
+        const timeEl = document.createElement("div");
+        timeEl.className = "po-order-card__time";
+        timeEl.textContent = formatDateTime(order.createdAt);
+        idBlock.appendChild(timeEl);
+      }
+      top.appendChild(idBlock);
+
+      const badge = document.createElement("span");
+      badge.className = getStatusBadgeClass(order.status);
+      if (!isPastOrder(order.status)) {
+        const dot = document.createElement("span");
+        dot.className = "po-live-dot";
+        dot.setAttribute("aria-hidden", "true");
+        badge.appendChild(dot);
+      }
+      const badgeTxt = document.createElement("span");
+      badgeTxt.textContent = ORDER_STATUS_LABELS[order.status] || order.status;
+      badge.appendChild(badgeTxt);
+      top.appendChild(badge);
+      card.appendChild(top);
+
+      const branchRow = document.createElement("div");
+      branchRow.className = "po-order-card__branch";
+      branchRow.appendChild(createIcon("ico-pin", { size: 17 }));
+      const branchCopy = document.createElement("div");
+      const bName = document.createElement("div");
+      bName.className = "po-order-card__branch-name";
+      bName.textContent = order.branchName;
+      branchCopy.appendChild(bName);
+      if (order.branchAddress) {
+        const bAddr = document.createElement("div");
+        bAddr.className = "po-order-card__branch-addr";
+        bAddr.textContent = order.branchAddress;
+        branchCopy.appendChild(bAddr);
+      }
+      branchRow.appendChild(branchCopy);
+      card.appendChild(branchRow);
+
+      const chips = document.createElement("div");
+      chips.className = "po-chip-row";
+      const modeChip = document.createElement("span");
+      modeChip.className = "po-chip";
+      modeChip.appendChild(createIcon(order.orderType === ORDER_TYPE_DELIVERY ? "ico-delivery" : "ico-bag", { size: 15 }));
+      const modeTxt = document.createElement("span");
+      modeTxt.textContent = ORDER_TYPE_LABELS[order.orderType] || "Pick-up";
+      modeChip.appendChild(modeTxt);
+      chips.appendChild(modeChip);
+
+      const payChip = document.createElement("span");
+      payChip.className = "po-chip";
+      payChip.appendChild(createIcon(order.paymentMethod === "pay_at_counter" ? "ico-counter" : "ico-cash", { size: 15 }));
+      const payTxt = document.createElement("span");
+      payTxt.textContent = PAYMENT_METHOD_LABELS[order.paymentMethod] || "Cash";
+      payChip.appendChild(payTxt);
+      chips.appendChild(payChip);
+      card.appendChild(chips);
+
+      const summary = document.createElement("div");
+      summary.className = "po-order-card__summary";
+      const itemsSpan = document.createElement("span");
+      itemsSpan.className = "po-order-card__items";
+      itemsSpan.textContent = summarizeItems(order.items);
+      const totalSpan = document.createElement("span");
+      totalSpan.className = "po-order-card__total";
+      totalSpan.textContent = formatPeso(order.totalPhp);
+      summary.appendChild(itemsSpan);
+      summary.appendChild(totalSpan);
+      card.appendChild(summary);
+
+      const actions = document.createElement("div");
+      actions.className = "po-order-card__actions";
+
+      const qs = new URLSearchParams({ order: order.orderNumber, token: order.trackingToken }).toString();
+      const viewLink = document.createElement("a");
+      viewLink.className = "mb-btn mb-btn--primary";
+      viewLink.href = `/order-status?${qs}`;
+      viewLink.appendChild(createIcon("ico-receipt", { size: 17 }));
+      const viewSpan = document.createElement("span");
+      viewSpan.textContent = "View Receipt & Track";
+      viewLink.appendChild(viewSpan);
+
+      const reorderBtn = document.createElement("button");
+      reorderBtn.type = "button";
+      reorderBtn.className = "mb-btn mb-btn--secondary";
+      reorderBtn.appendChild(createIcon("ico-tray", { size: 17 }));
+      const reorderSpan = document.createElement("span");
+      reorderSpan.textContent = "Reorder";
+      reorderBtn.appendChild(reorderSpan);
+      reorderBtn.addEventListener("click", () => handleReorder(order, reorderBtn));
+
+      actions.appendChild(viewLink);
+      actions.appendChild(reorderBtn);
+      card.appendChild(actions);
+
+      return card;
+    };
+
+    const renderPage = ({ orders = [], error = null } = {}) => {
+      if (destroyed || !root) return;
+      revertSplit();
+      root.textContent = "";
+
+      const wrap = document.createElement("div");
+      wrap.className = "po-container";
+
+      const pageHead = document.createElement("div");
+      pageHead.className = "po-page-head";
+
+      const headCopy = document.createElement("div");
+      headCopy.className = "po-page-head__copy";
+      const title = document.createElement("h1");
+      title.className = "po-page-title";
+      title.textContent = "My Orders";
+      const subtitle = document.createElement("p");
+      subtitle.className = "po-page-subtitle";
+      subtitle.textContent = "Track live progress across MenuBurger branches, open digital receipts, or reorder previous meals.";
+      headCopy.appendChild(title);
+      headCopy.appendChild(subtitle);
+      pageHead.appendChild(headCopy);
+
+      const headActions = document.createElement("div");
+      headActions.className = "po-page-head__actions";
+      if (orders.length > 0) {
+        const refreshBtn = document.createElement("button");
+        refreshBtn.type = "button";
+        refreshBtn.className = "po-refresh-btn";
+        refreshBtn.appendChild(createIcon("ico-refresh", { size: 17 }));
+        const rSpan = document.createElement("span");
+        rSpan.textContent = "Refresh";
+        refreshBtn.appendChild(rSpan);
+        refreshBtn.addEventListener("click", async () => {
+          refreshBtn.disabled = true;
+          refreshBtn.classList.add("is-spinning");
+          await hydrateOrders({ showSuccessToast: true });
+          if (!destroyed) {
+            refreshBtn.disabled = false;
+            refreshBtn.classList.remove("is-spinning");
+          }
+        });
+        headActions.appendChild(refreshBtn);
+      }
+
+      const menuCta = document.createElement("a");
+      menuCta.className = "mb-btn mb-btn--accent";
+      menuCta.href = "/order";
+      menuCta.appendChild(createIcon("ico-flame", { size: 18 }));
+      const menuSpan = document.createElement("span");
+      menuSpan.textContent = "Explore Menu";
+      menuCta.appendChild(menuSpan);
+      headActions.appendChild(menuCta);
+      pageHead.appendChild(headActions);
+
+      wrap.appendChild(pageHead);
+
+      if (error) {
+        const errCard = document.createElement("section");
+        errCard.className = "mb-empty-card";
+        errCard.appendChild(createSpotIllustration("offline-error", "po-empty__art"));
+        const errTitle = document.createElement("h2");
+        errTitle.className = "mb-empty-card__title";
+        errTitle.textContent = "Unable to load your orders";
+        const errCopy = document.createElement("p");
+        errCopy.className = "mb-empty-card__copy";
+        errCopy.textContent = error;
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "mb-btn mb-btn--primary";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", () => hydrateOrders({ showSuccessToast: false }));
+        errCard.appendChild(errTitle);
+        errCard.appendChild(errCopy);
+        errCard.appendChild(retryBtn);
+        wrap.appendChild(errCard);
+      } else if (orders.length === 0) {
+        const empty = document.createElement("section");
+        empty.className = "mb-empty-card";
+        empty.appendChild(createSpotIllustration("empty-orders", "po-empty__art"));
+        const emptyTitle = document.createElement("h2");
+        emptyTitle.className = "mb-empty-card__title";
+        emptyTitle.textContent = "No orders on this device yet";
+        const emptyCopy = document.createElement("p");
+        emptyCopy.className = "mb-empty-card__copy";
+        emptyCopy.textContent = "Place a Delivery or Pick-up order from Tunasan or Biñan and it will appear here automatically with live updates.";
+        const cta = document.createElement("a");
+        cta.className = "mb-btn mb-btn--primary";
+        cta.href = "/order";
+        cta.textContent = "Explore Menu";
+        empty.appendChild(emptyTitle);
+        empty.appendChild(emptyCopy);
+        empty.appendChild(cta);
+        wrap.appendChild(empty);
+      } else {
+        const activeOrders = orders.filter((o) => !isPastOrder(o.status));
+        const pastOrders = orders.filter((o) => isPastOrder(o.status));
+
+        if (activeOrders.length > 0) {
+          const activeSec = document.createElement("section");
+          activeSec.className = "po-section";
+          const secHead = document.createElement("div");
+          secHead.className = "po-section__head";
+          const secTitle = document.createElement("h2");
+          secTitle.className = "po-section__title";
+          secTitle.textContent = "Active Orders";
+          const secCount = document.createElement("span");
+          secCount.className = "po-section__count";
+          secCount.textContent = String(activeOrders.length);
+          secHead.appendChild(secTitle);
+          secHead.appendChild(secCount);
+          activeSec.appendChild(secHead);
+
+          const grid = document.createElement("div");
+          grid.className = "po-orders-grid";
+          for (const ord of activeOrders) {
+            grid.appendChild(buildOrderCard(ord));
+          }
+          activeSec.appendChild(grid);
+          wrap.appendChild(activeSec);
+        }
+
+        if (pastOrders.length > 0) {
+          const pastSec = document.createElement("section");
+          pastSec.className = "po-section";
+          const secHead = document.createElement("div");
+          secHead.className = "po-section__head";
+          const secTitle = document.createElement("h2");
+          secTitle.className = "po-section__title";
+          secTitle.textContent = "Past Orders";
+          const secCount = document.createElement("span");
+          secCount.className = "po-section__count";
+          secCount.textContent = String(pastOrders.length);
+          secHead.appendChild(secTitle);
+          secHead.appendChild(secCount);
+          pastSec.appendChild(secHead);
+
+          const grid = document.createElement("div");
+          grid.className = "po-orders-grid";
+          for (const ord of pastOrders) {
+            grid.appendChild(buildOrderCard(ord));
+          }
+          pastSec.appendChild(grid);
+          wrap.appendChild(pastSec);
+        }
+      }
+
+      wrap.appendChild(createLookupSection(goTrackOrder));
+      wrap.appendChild(createPrivacySection());
+
+      root.appendChild(wrap);
+
+      if (!hasAnimatedTitle) {
+        hasAnimatedTitle = true;
+        revertSplit = revealTextWithSplitType(title, { y: 18, duration: 0.55 });
+      }
+    };
+
+    const hydrateOrders = async ({ showSuccessToast = false } = {}) => {
+      const saved = getSavedOrderTokens();
+      if (!saved.length) {
+        renderPage({ orders: [] });
+        return;
+      }
+      try {
+        const res = await lookupSavedOrders(saved);
+        if (destroyed) return;
+        const list = Array.isArray(res?.orders) ? res.orders.map(normalizeOrder).filter(Boolean) : [];
+        renderPage({ orders: list });
+        if (showSuccessToast) {
+          showToast("Orders refreshed.");
+        }
+      } catch (err) {
+        if (destroyed) return;
+        renderPage({ error: err?.message || "Unable to reach MenuBurger server. Check your connection and try again." });
+      }
+    };
+
+    await hydrateOrders({ showSuccessToast: false });
+
+    return () => {
+      destroyed = true;
+      revertSplit();
+      detachHeader();
+      detachOffline();
+      lenisApi.destroy();
+    };
+  }
+});
+
+initCustomerRouter();

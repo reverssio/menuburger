@@ -1,0 +1,678 @@
+import { formatPeso } from "/shared/config.js";
+import { fetchBootstrap } from "../core/api.js";
+import { getCartStore } from "../core/cart-store.js";
+import { attachStageParallax } from "../core/motion.js";
+import { initCustomerRouter, registerPageController } from "../core/router-barba.js";
+import { createProductStage, mountOfflineBanner } from "../core/ui-shell.js";
+import SplitText from "../../vendor/SplitText.js";
+import {
+  appState,
+  getLayerIndex,
+  init3DExperience,
+  onHoverChange,
+  resetState
+} from "./burger3d.js";
+import { BRAND, LAYERS, PIECE_ORDER, TOTAL_CALORIES } from "./content.js";
+import { initLoader } from "./loader.js";
+
+const themes = {
+  intro: { bg: "#e8971c", ink: "#2a1205" },
+  layers: { bg: "#f6e6c8", ink: "#2a1205" },
+  recipe: { bg: "#b81f14", ink: "#fff2dc" },
+  finale: { bg: "#2a1205", ink: "#fff2dc" }
+};
+
+function switchTheme(root, theme, sectionTag) {
+  const backdrop = root.querySelector(".backdrop");
+  const fade = root.querySelector(".backdrop__fade");
+
+  if (backdrop && fade && backdrop.dataset.bg !== theme.bg) {
+    if (window.gsap) {
+      window.gsap.killTweensOf(fade);
+      if (Number(window.gsap.getProperty(fade, "opacity")) > 0.5) {
+        backdrop.style.backgroundColor = fade.style.backgroundColor;
+      }
+      backdrop.dataset.bg = theme.bg;
+      fade.style.backgroundColor = theme.bg;
+      window.gsap.fromTo(
+        fade,
+        { opacity: 0 },
+        {
+          opacity: 1,
+          duration: 0.8,
+          ease: "power2.out",
+          onComplete: () => {
+            backdrop.style.backgroundColor = theme.bg;
+            window.gsap.set(fade, { opacity: 0 });
+          }
+        }
+      );
+    } else {
+      backdrop.style.backgroundColor = theme.bg;
+    }
+  }
+
+  document.documentElement.style.setProperty("--nav-bg", theme.bg);
+  document.documentElement.classList.toggle("theme-dark", theme.ink !== themes.intro.ink);
+
+  const secEl = root.querySelector(".readout__sec");
+  if (secEl) secEl.textContent = sectionTag;
+}
+
+function hydrateContent(root) {
+  const labelsRoot = root.querySelector(".labels");
+  if (labelsRoot) {
+    const labelNodes = labelsRoot.querySelectorAll(".label");
+    LAYERS.forEach((layer, idx) => {
+      const node = labelNodes[idx];
+      if (!node) return;
+      node.className = `label label--${layer.side}`;
+      const strong = node.querySelector(".label__text strong");
+      const span = node.querySelector(".label__text span");
+      if (strong) strong.textContent = layer.label;
+      if (span) span.textContent = `${layer.kcal} kcal · ${layer.spec}`;
+    });
+  }
+
+  const layerArticles = root.querySelectorAll(".layers__stack .layer-copy");
+  LAYERS.forEach((layer, idx) => {
+    const article = layerArticles[idx];
+    if (!article) return;
+    const numEl = article.querySelector(".layer-copy__num");
+    const titleEl = article.querySelector(".layer-copy__title");
+    const bodyEl = article.querySelector(".layer-copy__body");
+    const detailEl = article.querySelector(".layer-copy__specs span");
+    const kcalEl = article.querySelector(".layer-copy__specs strong");
+    if (numEl) numEl.textContent = String(idx + 1).padStart(2, "0");
+    if (titleEl) titleEl.textContent = layer.title;
+    if (bodyEl) bodyEl.textContent = layer.copy;
+    if (detailEl) detailEl.textContent = layer.chip;
+    if (kcalEl) kcalEl.textContent = `${layer.kcal} kcal`;
+  });
+}
+
+async function hydrateFeaturedShowcase(root) {
+  let featured = null;
+  try {
+    const boot = await fetchBootstrap();
+    featured = boot.featuredItem || null;
+  } catch {
+    featured = null;
+  }
+  if (!featured) return () => {};
+
+  const titleEl = root.querySelector("#featured-title");
+  const taglineEl = root.querySelector("#featured-tagline");
+  const priceEl = root.querySelector("#featured-price");
+  const ctaEl = root.querySelector("#featured-order-cta");
+  const stageSlot = root.querySelector("#featured-stage-slot");
+  const orderSection = root.querySelector("#order");
+
+  if (titleEl) titleEl.textContent = featured.name;
+  if (taglineEl) taglineEl.textContent = featured.tagline;
+  if (priceEl) priceEl.textContent = formatPeso(featured.price);
+  if (ctaEl) {
+    ctaEl.setAttribute("href", `/order?item=${encodeURIComponent(featured.id)}`);
+    ctaEl.setAttribute("aria-label", `Order ${featured.name}`);
+  }
+  if (stageSlot) {
+    stageSlot.textContent = "";
+    const stage = createProductStage(featured, {
+      host: "canvas",
+      size: "featured",
+      showNewSticker: true,
+      lazy: false
+    });
+    stageSlot.appendChild(stage);
+  }
+  return orderSection ? attachStageParallax(orderSection) : () => {};
+}
+
+let activeTeardown = null;
+
+export function unmountLanding() {
+  if (activeTeardown) {
+    const fn = activeTeardown;
+    activeTeardown = null;
+    fn();
+  }
+}
+
+export function mountLanding(container) {
+  unmountLanding();
+  const root = container || document;
+  const siteContainer = root.querySelector(".site");
+  if (!siteContainer) return () => {};
+
+  const cleanups = [];
+  const addListener = (target, ev, fn, opts) => {
+    target.addEventListener(ev, fn, opts);
+    cleanups.push(() => target.removeEventListener(ev, fn, opts));
+  };
+
+  resetState();
+  window.__burgerReady = false;
+  window.__loaderReady = false;
+  document.documentElement.classList.remove("theme-dark", "is-scrolled", "is-model-unavailable");
+  document.documentElement.style.setProperty("--nav-bg", themes.intro.bg);
+
+  cleanups.push(mountOfflineBanner());
+  hydrateContent(root);
+
+  let parallaxCleanup = () => {};
+  hydrateFeaturedShowcase(root).then((fn) => {
+    if (typeof fn === "function") parallaxCleanup = fn;
+  });
+
+  history.scrollRestoration = "manual";
+  window.scrollTo(0, 0);
+
+  const scene3d = init3DExperience(siteContainer);
+  const isReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const lenis = new window.Lenis({
+    lerp: isReduced ? 1 : 0.085,
+    wheelMultiplier: 0.9
+  });
+  lenis.stop();
+
+  const syncScrolled = () => {
+    document.documentElement.classList.toggle("is-scrolled", window.scrollY > 12);
+  };
+  syncScrolled();
+  addListener(window, "scroll", syncScrolled, { passive: true });
+
+  const scrollPctEl = root.querySelector(".readout__pct");
+  let lastPct = "";
+  lenis.on("scroll", (e) => {
+    appState.vel = e.velocity;
+    syncScrolled();
+    window.ScrollTrigger.update();
+    const pct = String(Math.round(100 * e.progress)).padStart(2, "0");
+    if (scrollPctEl && pct !== lastPct) {
+      scrollPctEl.textContent = lastPct = pct;
+    }
+  });
+
+  const { gsap, ScrollTrigger } = window;
+  gsap.registerPlugin(ScrollTrigger, SplitText);
+  ScrollTrigger.config({ ignoreMobileResize: true });
+
+  const tickerCallback = (time) => lenis.raf(time * 1000);
+  gsap.ticker.add(tickerCallback);
+  gsap.ticker.lagSmoothing(0);
+
+  appState.rotEl = root.querySelector(".readout b");
+  appState.labelEls = LAYERS.map((_, i) => root.querySelectorAll(".label")[i]);
+
+  function updateFinaleChars() {
+    appState.finaleChars = Array.from(root.querySelectorAll(".finale__char")).map((el) => {
+      const rect = el.getBoundingClientRect();
+      return { el, cx: rect.left + rect.width / 2, w: rect.width };
+    });
+  }
+  addListener(window, "resize", updateFinaleChars);
+
+  const cursor = root.querySelector(".cursor");
+  const cursorLabel = cursor?.querySelector(".cursor__label");
+  const cursorCoords = cursor?.querySelector(".cursor__coords");
+  const quickCursorX = cursor ? gsap.quickTo(cursor, "x", { duration: 0.35, ease: "power3" }) : null;
+  const quickCursorY = cursor ? gsap.quickTo(cursor, "y", { duration: 0.35, ease: "power3" }) : null;
+
+  addListener(window, "pointermove", (e) => {
+    appState.pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+    appState.pointer.y = -((e.clientY / window.innerHeight) * 2 - 1);
+    quickCursorX?.(e.clientX);
+    quickCursorY?.(e.clientY);
+    cursor?.classList.add("is-live");
+    if (cursorCoords) {
+      cursorCoords.textContent = `X${String(Math.round(e.clientX)).padStart(4, "0")} Y${String(Math.round(e.clientY)).padStart(4, "0")}`;
+    }
+  });
+
+  cleanups.push(
+    onHoverChange((hoverIdx) => {
+      if (!cursor || !cursorLabel) return;
+      const isHovered = hoverIdx >= 0;
+      cursor.classList.toggle("is-active", isHovered);
+      document.body.style.cursor = isHovered ? "pointer" : "";
+      if (isHovered) {
+        const pieceData = LAYERS.find((item) => item.piece === PIECE_ORDER[hoverIdx]);
+        if (pieceData) {
+          cursorLabel.textContent = `${pieceData.label} · ${pieceData.kcal} cal`;
+        }
+      } else {
+        cursorLabel.textContent = "Inspect";
+      }
+    })
+  );
+
+  let heroChars = [];
+  let heroRaf = 0;
+  let mouseX = -1e4;
+  let mouseY = -1e4;
+  let heroCharCoords = null;
+
+  const updateHeroFont = () => {
+    heroRaf = 0;
+    if (!heroChars.length || appState.p.hero > 0.6) return;
+    if (!heroCharCoords) {
+      heroCharCoords = heroChars.map((el) => {
+        const rect = el.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      });
+    }
+    const radius = 0.17 * window.innerWidth;
+    heroChars.forEach((el, idx) => {
+      const o = Math.max(
+        0,
+        1 - Math.hypot(mouseX - heroCharCoords[idx].x, (mouseY - heroCharCoords[idx].y) * 1.3) / radius
+      );
+      el.style.fontVariationSettings = `"wdth" ${(75 + 25 * o * o).toFixed(1)}, "opsz" 96`;
+    });
+  };
+
+  addListener(window, "pointermove", (e) => {
+    mouseX = e.clientX;
+    mouseY = e.clientY;
+    if (!heroRaf) heroRaf = requestAnimationFrame(updateHeroFont);
+  });
+  addListener(window, "resize", () => {
+    heroCharCoords = null;
+  });
+
+  gsap.set(root.querySelectorAll(".hero [data-reveal]"), { autoAlpha: 0, y: 24 });
+
+  const heroWordEl = root.querySelector(".hero__word");
+  const heroSplit = SplitText.create(heroWordEl, { type: "chars", mask: "chars", charsClass: "char" });
+  heroChars = heroSplit.chars;
+  gsap.set(heroSplit.chars, { yPercent: 115 });
+
+  const runIntroLanding = () => {
+    try {
+      sessionStorage.setItem("menuburger_seen", "1");
+    } catch {}
+    const tl = gsap.timeline({
+      defaults: { ease: "expo.out" },
+      onComplete: () => {
+        lenis.start();
+        const initialHash = window.location.hash;
+        if (initialHash && /^#[a-zA-Z0-9_-]+$/.test(initialHash)) {
+          const targetEl = root.querySelector(initialHash);
+          if (targetEl) {
+            lenis.scrollTo(targetEl, { immediate: isReduced, duration: isReduced ? 0 : 0.9 });
+          }
+        }
+      }
+    });
+
+    tl.to(root.querySelector(".loader__count span"), { yPercent: -110, duration: isReduced ? 0.01 : 0.5, ease: "power3.in" })
+      .to(root.querySelector(".loader"), { clipPath: "inset(0% 0% 100% 0%)", duration: isReduced ? 0.01 : 1.1, ease: "expo.inOut" }, "<0.15")
+      .add("land", "<0.35");
+
+    [0, 1, 2, 3, 4, 5].forEach((_, idx) => {
+      tl.to(
+        appState.fly,
+        {
+          [idx]: 1,
+          duration: isReduced ? 0.01 : 1.5,
+          ease: "power3.out"
+        },
+        `land+=${isReduced ? 0 : 0.13 * idx}`
+      );
+    });
+
+    tl.to(heroSplit.chars, { yPercent: 0, duration: isReduced ? 0.01 : 1.2, stagger: isReduced ? 0 : 0.045 }, "land+=0.35")
+      .to(root.querySelectorAll(".hero [data-reveal]"), { autoAlpha: 1, y: 0, duration: isReduced ? 0.01 : 1, stagger: isReduced ? 0 : 0.08 }, "land+=0.8")
+      .to(appState, { seeds: 1, duration: isReduced ? 0.01 : 2, ease: "power2.out" }, "land+=0.6");
+  };
+
+  const loaderCleanup = initLoader({
+    root,
+    onReady: () => {
+      runIntroLanding();
+    }
+  });
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#hero"),
+    start: "top top",
+    end: "bottom top",
+    onUpdate: (e) => {
+      appState.p.hero = e.progress;
+    },
+    onToggle: (e) => e.isActive && switchTheme(root, themes.intro, "N°00 Welcome")
+  });
+
+  gsap.to(heroWordEl, {
+    yPercent: -30,
+    ease: "none",
+    scrollTrigger: {
+      trigger: root.querySelector("#hero"),
+      start: "top top",
+      end: "bottom top",
+      scrub: true
+    }
+  });
+
+  gsap.to(root.querySelector(".hero__outline"), {
+    yPercent: 40,
+    rotate: -6,
+    ease: "none",
+    scrollTrigger: {
+      trigger: root.querySelector("#hero"),
+      start: "top top",
+      end: "bottom top",
+      scrub: true
+    }
+  });
+
+  const calorieNumEl = root.querySelector(".anatomy__count-num");
+  ScrollTrigger.create({
+    trigger: root.querySelector("#anatomy"),
+    start: "top top",
+    end: "+=200%",
+    pin: true,
+    onUpdate: (e) => {
+      appState.p.anatomy = e.progress;
+      const valStr = String(Math.round(TOTAL_CALORIES * gsap.utils.clamp(0, 1, (e.progress - 0.3) / 0.35)));
+      if (calorieNumEl && calorieNumEl.textContent !== valStr) {
+        calorieNumEl.textContent = valStr;
+      }
+    },
+    onToggle: (e) => e.isActive && switchTheme(root, themes.intro, "N°01 Ingredients")
+  });
+
+  const anatomyTitleSplit = SplitText.create(root.querySelector(".anatomy__title"), { type: "words,chars", mask: "words" });
+  gsap.from(anatomyTitleSplit.words, {
+    yPercent: 110,
+    duration: isReduced ? 0.01 : 1,
+    stagger: isReduced ? 0 : 0.07,
+    ease: "expo.out",
+    scrollTrigger: {
+      trigger: root.querySelector("#anatomy"),
+      start: "top 60%",
+      toggleActions: "play none none reverse"
+    }
+  });
+
+  gsap.from(root.querySelectorAll(".anatomy [data-fade]"), {
+    autoAlpha: 0,
+    y: 20,
+    duration: isReduced ? 0.01 : 0.8,
+    stagger: isReduced ? 0 : 0.1,
+    ease: "power3.out",
+    scrollTrigger: {
+      trigger: root.querySelector("#anatomy"),
+      start: "top 40%",
+      toggleActions: "play none none reverse"
+    }
+  });
+
+  const layerArticles = gsap.utils.toArray(root.querySelectorAll(".layer-copy"));
+  const layerTitleSplits = layerArticles.map((el) =>
+    SplitText.create(el.querySelector(".layer-copy__title"), { type: "chars", mask: "chars" })
+  );
+  layerTitleSplits.forEach((sp) => gsap.set(sp.chars, { yPercent: 115 }));
+  gsap.set(root.querySelectorAll(".layer-copy .fade"), { autoAlpha: 0, y: 18 });
+
+  const layersNowEl = root.querySelector(".layers__now");
+  const layerTickEls = gsap.utils.toArray(root.querySelectorAll(".layers__tick"));
+  let activeLayerIndex = -1;
+
+  function showLayer(idx) {
+    if (idx === activeLayerIndex) return;
+    const prev = activeLayerIndex;
+    activeLayerIndex = idx;
+
+    if (prev >= 0) {
+      gsap.to(layerTitleSplits[prev].chars, {
+        yPercent: -115,
+        duration: isReduced ? 0.01 : 0.45,
+        stagger: isReduced ? 0 : 0.01,
+        ease: "power3.in",
+        overwrite: true
+      });
+      gsap.to(layerArticles[prev].querySelectorAll(".fade"), {
+        autoAlpha: 0,
+        y: -14,
+        duration: isReduced ? 0.01 : 0.35,
+        overwrite: true
+      });
+    }
+
+    gsap.fromTo(
+      layerTitleSplits[idx].chars,
+      { yPercent: 115 },
+      {
+        yPercent: 0,
+        duration: isReduced ? 0.01 : 0.9,
+        stagger: isReduced ? 0 : 0.022,
+        ease: "expo.out",
+        delay: isReduced ? 0 : 0.22 * (prev >= 0),
+        overwrite: true
+      }
+    );
+
+    gsap.fromTo(
+      layerArticles[idx].querySelectorAll(".fade"),
+      { autoAlpha: 0, y: 18 },
+      {
+        autoAlpha: 1,
+        y: 0,
+        duration: isReduced ? 0.01 : 0.8,
+        stagger: isReduced ? 0 : 0.07,
+        ease: "expo.out",
+        delay: isReduced ? 0 : 0.3,
+        overwrite: true
+      }
+    );
+
+    if (layersNowEl) layersNowEl.textContent = String(idx + 1).padStart(2, "0");
+    layerTickEls.forEach((tick, r) => tick.classList.toggle("is-on", r <= idx));
+  }
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#layers"),
+    start: "top top",
+    end: "+=500%",
+    pin: true,
+    onUpdate: (e) => {
+      appState.p.layers = e.progress;
+      if (e.progress > 0.03) {
+        showLayer(Math.round(getLayerIndex(e.progress).lin));
+      }
+    },
+    onToggle: (e) => e.isActive && switchTheme(root, themes.layers, "N°02 Layers")
+  });
+
+  const spinStatementSplit = SplitText.create(root.querySelector(".spin__statement"), { type: "words,chars" });
+  const isPointerCoarse = window.matchMedia("(pointer: coarse)").matches;
+
+  gsap
+    .timeline({
+      scrollTrigger: {
+        trigger: root.querySelector("#spin"),
+        start: "top top",
+        end: "+=220%",
+        pin: true,
+        scrub: isReduced ? true : 0.6,
+        onUpdate: (e) => {
+          appState.p.spin = e.progress;
+        },
+        onToggle: (e) => e.isActive && switchTheme(root, themes.recipe, "N°03 Standard")
+      }
+    })
+    .fromTo(root.querySelector(".marquee--a .marquee__track"), { xPercent: 0 }, { xPercent: -50, ease: "none", duration: 1 }, 0)
+    .fromTo(root.querySelector(".marquee--b .marquee__track"), { xPercent: -50 }, { xPercent: 0, ease: "none", duration: 1 }, 0)
+    .fromTo(
+      isPointerCoarse ? spinStatementSplit.words : spinStatementSplit.chars,
+      { opacity: 0.14 },
+      {
+        opacity: 1,
+        stagger: isPointerCoarse ? 0.06 : 0.012,
+        ease: "none",
+        duration: 0.2
+      },
+      0.25
+    )
+    .from(root.querySelector(".spin__eyebrow"), { autoAlpha: 0, y: 20, duration: 0.15 }, 0.1);
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#order"),
+    start: "top bottom",
+    end: "top top",
+    onUpdate: (e) => {
+      appState.p.order = e.progress;
+    }
+  });
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#order"),
+    start: "top 60%",
+    end: "bottom top",
+    onToggle: (e) => e.isActive && switchTheme(root, themes.intro, "N°04 Order")
+  });
+
+  const orderTitleSplit = SplitText.create(root.querySelector(".order__title"), { type: "words", mask: "words" });
+  gsap.from(orderTitleSplit.words, {
+    yPercent: 112,
+    duration: isReduced ? 0.01 : 1,
+    stagger: isReduced ? 0 : 0.06,
+    ease: "expo.out",
+    scrollTrigger: {
+      trigger: root.querySelector("#order"),
+      start: "top 65%",
+      toggleActions: "play none none reverse"
+    }
+  });
+
+  gsap.from(root.querySelectorAll(".order [data-fade]"), {
+    autoAlpha: 0,
+    y: 24,
+    duration: isReduced ? 0.01 : 0.9,
+    stagger: isReduced ? 0 : 0.08,
+    ease: "expo.out",
+    scrollTrigger: {
+      trigger: root.querySelector("#order"),
+      start: "top 58%",
+      toggleActions: "play none none reverse"
+    }
+  });
+
+  const cartStore = getCartStore();
+  const navCartLink = root.querySelector("#nav-cart-link");
+  const navCartCount = root.querySelector("#nav-cart-count");
+  let lastNavCount = null;
+
+  function syncCartUI(state) {
+    const count = state.totals.itemCount;
+    if (navCartCount) {
+      navCartCount.textContent = String(count);
+      if (lastNavCount !== null && lastNavCount !== count && !isReduced) {
+        navCartCount.classList.remove("is-tick-up", "is-tick-down");
+        void navCartCount.offsetWidth;
+        navCartCount.classList.add(count > lastNavCount ? "is-tick-up" : "is-tick-down");
+      }
+      lastNavCount = count;
+    }
+    if (navCartLink) {
+      navCartLink.setAttribute("aria-label", count === 1 ? "View cart, 1 item" : `View cart, ${count} items`);
+    }
+  }
+
+  cleanups.push(cartStore.subscribe(syncCartUI));
+  syncCartUI(cartStore.getState());
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#finale"),
+    start: "top bottom",
+    end: "top top",
+    onUpdate: (e) => {
+      appState.p.finaleIn = e.progress;
+    }
+  });
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#finale"),
+    start: "top 70%",
+    end: "+=999999",
+    onToggle: (e) =>
+      e.isActive ? switchTheme(root, themes.finale, `N°05 ${BRAND.name}`) : switchTheme(root, themes.intro, "N°04 Order")
+  });
+
+  ScrollTrigger.create({
+    trigger: root.querySelector("#finale"),
+    start: "top top",
+    end: "+=160%",
+    pin: true,
+    onUpdate: (e) => {
+      appState.p.finale = e.progress;
+    }
+  });
+
+  ScrollTrigger.addEventListener("refresh", updateFinaleChars);
+  ScrollTrigger.refresh();
+  updateFinaleChars();
+
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      heroCharCoords = null;
+      ScrollTrigger.refresh();
+      updateFinaleChars();
+    });
+  }
+
+  gsap.utils.toArray(root.querySelectorAll(".magnetic")).forEach((el) => {
+    const qX = gsap.quickTo(el, "x", { duration: isReduced ? 0.01 : 0.6, ease: "elastic.out(1, 0.4)" });
+    const qY = gsap.quickTo(el, "y", { duration: isReduced ? 0.01 : 0.6, ease: "elastic.out(1, 0.4)" });
+    addListener(el, "pointermove", (n) => {
+      const i = el.getBoundingClientRect();
+      qX((n.clientX - (i.left + i.width / 2)) * 0.35);
+      qY((n.clientY - (i.top + i.height / 2)) * 0.35);
+    });
+    addListener(el, "pointerleave", () => {
+      qX(0);
+      qY(0);
+    });
+  });
+
+  root.querySelectorAll('a[href^="#"]').forEach((anchor) => {
+    addListener(anchor, "click", (e) => {
+      e.preventDefault();
+      const target = anchor.getAttribute("href");
+      if (target && lenis) {
+        lenis.scrollTo(target, { duration: isReduced ? 0 : 1.6 });
+      }
+    });
+  });
+
+  activeTeardown = () => {
+    if (heroRaf) cancelAnimationFrame(heroRaf);
+    if (typeof loaderCleanup === "function") loaderCleanup();
+    parallaxCleanup();
+    gsap.ticker.remove(tickerCallback);
+    ScrollTrigger.removeEventListener("refresh", updateFinaleChars);
+    ScrollTrigger.getAll().forEach((t) => t.kill());
+    try {
+      lenis.destroy();
+    } catch {}
+    if (scene3d && typeof scene3d.cleanup === "function") scene3d.cleanup();
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {}
+    }
+    document.body.style.cursor = "";
+    document.documentElement.classList.remove("theme-dark", "is-scrolled");
+  };
+
+  return unmountLanding;
+}
+
+registerPageController("landing", { mount: mountLanding, unmount: unmountLanding });
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => initCustomerRouter(), { once: true });
+} else {
+  initCustomerRouter();
+}
