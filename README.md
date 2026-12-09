@@ -4,6 +4,8 @@
 
 # MenuBurger
 
+**Live Website:** [https://menuburger-liart.vercel.app](https://menuburger-liart.vercel.app)
+
 MenuBurger is a full-stack, multi-branch burger-chain ordering storefront and restaurant operations platform built with vanilla HTML, CSS, browser-native ES modules, a zero-dependency Node.js server, and Supabase PostgreSQL.
 
 It combines an interactive 3D landing showcase, a multi-branch customer ordering experience with live status tracking, and seven role-scoped staff workspaces covering front-of-house, kitchen, inventory, procurement, finance, and administration.
