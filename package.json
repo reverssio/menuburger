@@ -1,0 +1,22 @@
+{
+  "name": "menuburger",
+  "version": "2.0.0",
+  "description": "MenuBurger — Multi-Branch Burger Ordering & Restaurant Operations Platform",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "backup": "node database/scripts/backup.mjs",
+    "backup:verify": "node database/scripts/restore-verify.mjs"
+  },
+  "keywords": [
+    "menuburger",
+    "restaurant-chain",
+    "supabase",
+    "threejs",
+    "gsap",
+    "barba",
+    "lenis"
+  ],
+  "author": "MenuBurger"
+}

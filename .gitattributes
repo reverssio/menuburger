@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.glb binary
+*.woff2 binary
+*.webp binary
+*.png binary
+*.wasm binary
+*.ico binary

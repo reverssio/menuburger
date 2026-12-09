@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+database/backups/
+.vercel/
+.DS_Store
+Thumbs.db
