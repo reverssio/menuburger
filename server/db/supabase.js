@@ -1,0 +1,95 @@
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from "../config/env.js";
+
+function buildHeaders(accessToken, extra = {}) {
+  const headers = {
+    apikey: SUPABASE_PUBLISHABLE_KEY,
+    ...extra
+  };
+  if (accessToken) {
+    headers.authorization = `Bearer ${accessToken}`;
+  }
+  return headers;
+}
+
+async function parseResponse(res) {
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+export async function rpc(fnName, args = {}, accessToken = null) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${encodeURIComponent(fnName)}`, {
+    method: "POST",
+    headers: buildHeaders(accessToken, { "content-type": "application/json" }),
+    body: JSON.stringify(args)
+  });
+  return parseResponse(res);
+}
+
+export async function select(table, queryString = "select=*", accessToken = null) {
+  const qs = queryString ? `?${queryString}` : "";
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${encodeURIComponent(table)}${qs}`, {
+    method: "GET",
+    headers: buildHeaders(accessToken)
+  });
+  return parseResponse(res);
+}
+
+export async function insert(table, body, accessToken = null, prefer = "return=representation") {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${encodeURIComponent(table)}`, {
+    method: "POST",
+    headers: buildHeaders(accessToken, {
+      "content-type": "application/json",
+      prefer
+    }),
+    body: JSON.stringify(body)
+  });
+  return parseResponse(res);
+}
+
+export async function patch(table, queryString, body, accessToken = null, prefer = "return=representation") {
+  const qs = queryString ? `?${queryString}` : "";
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${encodeURIComponent(table)}${qs}`, {
+    method: "PATCH",
+    headers: buildHeaders(accessToken, {
+      "content-type": "application/json",
+      prefer
+    }),
+    body: JSON.stringify(body)
+  });
+  return parseResponse(res);
+}
+
+export async function remove(table, queryString, accessToken = null) {
+  const qs = queryString ? `?${queryString}` : "";
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${encodeURIComponent(table)}${qs}`, {
+    method: "DELETE",
+    headers: buildHeaders(accessToken, { prefer: "return=representation" })
+  });
+  return parseResponse(res);
+}
+
+export async function authSignIn(email, password) {
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: buildHeaders(null, { "content-type": "application/json" }),
+    body: JSON.stringify({ email, password })
+  });
+  return parseResponse(res);
+}
+
+export async function authRefresh(refreshToken) {
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+    method: "POST",
+    headers: buildHeaders(null, { "content-type": "application/json" }),
+    body: JSON.stringify({ refresh_token: refreshToken })
+  });
+  return parseResponse(res);
+}
