@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "mkdir -p public_empty",
+  "buildCommand": "mkdir -p public_empty && printf 'User-agent: *\\nDisallow: /staff/\\n' > public_empty/robots.txt",
   "outputDirectory": "public_empty",
   "functions": {
     "api/index.js": {
