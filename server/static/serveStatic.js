@@ -61,7 +61,25 @@ function isSafeSubpath(baseDir, candidatePath) {
   return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-function streamFile(req, res, filePath, statusCode = 200) {
+function pipeStream(stream, res) {
+  return new Promise((resolve) => {
+    const done = () => resolve();
+    res.once("finish", done);
+    res.once("close", done);
+    stream.once("error", () => {
+      if (!res.headersSent) {
+        res.statusCode = 500;
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+      resolve();
+    });
+    stream.pipe(res);
+  });
+}
+
+async function streamFile(req, res, filePath, statusCode = 200) {
   let stat;
   try {
     stat = fs.statSync(filePath);
@@ -120,7 +138,7 @@ function streamFile(req, res, filePath, statusCode = 200) {
       res.end();
       return true;
     }
-    fs.createReadStream(filePath, { start, end }).pipe(res);
+    await pipeStream(fs.createReadStream(filePath, { start, end }), res);
     return true;
   }
 
@@ -130,13 +148,13 @@ function streamFile(req, res, filePath, statusCode = 200) {
     res.end();
     return true;
   }
-  fs.createReadStream(filePath).pipe(res);
+  await pipeStream(fs.createReadStream(filePath), res);
   return true;
 }
 
-function send404(req, res) {
+async function send404(req, res) {
   const notFoundFile = path.join(CLIENT_DIR, "pages", "404.html");
-  if (streamFile(req, res, notFoundFile, 404)) return;
+  if (await streamFile(req, res, notFoundFile, 404)) return;
   applySecurityHeaders(res, { isHtml: true });
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.statusCode = 404;
@@ -189,12 +207,12 @@ export async function serveStaticOrPage(req, res, rawPathname) {
     normalized === "/package.json" ||
     normalized === "/vercel.json"
   ) {
-    return send404(req, res);
+    return await send404(req, res);
   }
 
   if (normalized === "/staff" || normalized === "/staff/login") {
     const loginPath = path.join(CLIENT_DIR, "pages", "staff", "login.html");
-    if (!streamFile(req, res, loginPath, 200)) send404(req, res);
+    if (!(await streamFile(req, res, loginPath, 200))) await send404(req, res);
     return;
   }
 
@@ -209,32 +227,32 @@ export async function serveStaticOrPage(req, res, rawPathname) {
       return redirect(res, target);
     }
     const targetFile = path.join(CLIENT_DIR, portal.file);
-    if (!streamFile(req, res, targetFile, 200)) send404(req, res);
+    if (!(await streamFile(req, res, targetFile, 200))) await send404(req, res);
     return;
   }
 
   if (CUSTOMER_ROUTES[normalized]) {
     const pagePath = path.join(CLIENT_DIR, CUSTOMER_ROUTES[normalized]);
     const status = normalized === "/404" ? 404 : 200;
-    if (!streamFile(req, res, pagePath, status)) send404(req, res);
+    if (!(await streamFile(req, res, pagePath, status))) await send404(req, res);
     return;
   }
 
   if (normalized.startsWith("/shared/")) {
     const candidate = path.resolve(SHARED_DIR, normalized.slice("/shared/".length));
-    if (isSafeSubpath(SHARED_DIR, candidate) && streamFile(req, res, candidate, 200)) {
+    if (isSafeSubpath(SHARED_DIR, candidate) && (await streamFile(req, res, candidate, 200))) {
       return;
     }
-    return send404(req, res);
+    return await send404(req, res);
   }
 
   if (ALLOWED_CLIENT_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
     const candidate = path.resolve(CLIENT_DIR, normalized.slice(1));
-    if (isSafeSubpath(CLIENT_DIR, candidate) && streamFile(req, res, candidate, 200)) {
+    if (isSafeSubpath(CLIENT_DIR, candidate) && (await streamFile(req, res, candidate, 200))) {
       return;
     }
-    return send404(req, res);
+    return await send404(req, res);
   }
 
-  send404(req, res);
+  await send404(req, res);
 }

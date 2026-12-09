@@ -14,6 +14,32 @@ export function sendJson(res, status, payload, extraHeaders = {}) {
 }
 
 export async function readJsonBody(req) {
+  if (req.readableEnded && req.body !== undefined) {
+    if (typeof req.body === "string") {
+      if (!req.body.trim()) return {};
+      let parsed;
+      try {
+        parsed = JSON.parse(req.body);
+      } catch {
+        const parseErr = new Error("Invalid JSON body.");
+        parseErr.statusCode = 400;
+        throw parseErr;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        const err = new Error("JSON body must be an object.");
+        err.statusCode = 400;
+        throw err;
+      }
+      return parsed;
+    }
+    if (req.body && typeof req.body === "object" && !Array.isArray(req.body) && !Buffer.isBuffer(req.body)) {
+      return req.body;
+    }
+    const err = new Error("JSON body must be an object.");
+    err.statusCode = 400;
+    throw err;
+  }
+
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {

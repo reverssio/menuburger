@@ -1,5 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "mkdir -p public_empty",
+  "outputDirectory": "public_empty",
   "functions": {
     "api/index.js": {
       "includeFiles": "{client,shared}/**"
