@@ -239,7 +239,7 @@
 
 .po-status-badge--active {
   background-color: var(--brand-secondary);
-  color: var(--cream);
+  color: var(--cart-ink);
   transform: rotate(-2deg);
 }
 
@@ -351,6 +351,41 @@
 
 .po-order-card--active .po-order-card__total {
   color: var(--brand-primary);
+}
+
+.po-order-card__promo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  background-color: var(--cart-well);
+  color: var(--cart-ink-brand);
+  border: 1px solid var(--cart-hairline-strong);
+}
+
+.po-order-card--active .po-order-card__promo {
+  background-color: rgba(255, 229, 56, 0.14);
+  border-color: rgba(255, 229, 56, 0.34);
+  color: var(--brand-primary);
+}
+
+.po-order-card__promo-left {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.po-order-card__promo-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .po-order-card__actions {
@@ -825,6 +860,43 @@
   font-weight: 800;
 }
 
+.po-promo-wrap {
+  display: grid;
+  gap: 3px;
+  min-inline-size: 0;
+}
+
+.po-promo-head {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.po-promo-code {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background-color: var(--cart-ink);
+  color: var(--brand-primary);
+}
+
+.po-order-card--active .po-promo-code {
+  background-color: var(--brand-primary);
+  color: var(--cart-ink);
+}
+
+.po-promo-desc {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--cart-ink-muted);
+  line-height: 1.35;
+}
+
 .po-total-row--grand {
   padding-block-start: 10px;
   border-block-start: 2px solid var(--cart-ink);
@@ -896,7 +968,7 @@
 }
 
 .po-input::placeholder {
-  color: rgba(255, 242, 220, 0.45);
+  color: rgba(255, 242, 220, 0.64);
 }
 
 .po-input:focus-visible {

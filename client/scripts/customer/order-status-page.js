@@ -4,6 +4,7 @@ import {
   ORDER_TYPE_LABELS,
   PAYMENT_METHOD_LABELS
 } from "/shared/config.js";
+import { formatPromoLine } from "/shared/discounts.js";
 import {
   canCustomerCancel,
   getStatusFlowForOrderType,
@@ -687,16 +688,46 @@ function buildReceiptSection(order) {
 
   addTotalRow("Subtotal", formatPeso(order.subtotalPhp));
 
+  if (order.discountAmountPhp > 0) {
+    const promoInfo = formatPromoLine({
+      code: order.discountCode,
+      label: order.discountLabel
+    });
+    const row = document.createElement("div");
+    row.className = "po-total-row po-total-row--discount";
+    const wrap = document.createElement("div");
+    wrap.className = "po-promo-wrap";
+    const head = document.createElement("div");
+    head.className = "po-promo-head";
+    const prefix = document.createElement("span");
+    prefix.textContent = order.discountCode ? "Promo" : (order.discountLabel || "Discount");
+    head.appendChild(prefix);
+    if (promoInfo.code) {
+      const badge = document.createElement("span");
+      badge.className = "po-promo-code";
+      badge.textContent = promoInfo.code;
+      head.appendChild(badge);
+    }
+    wrap.appendChild(head);
+    if (order.discountCode && promoInfo.description) {
+      const desc = document.createElement("span");
+      desc.className = "po-promo-desc";
+      desc.textContent = promoInfo.description;
+      wrap.appendChild(desc);
+    }
+    const v = document.createElement("span");
+    v.className = "po-total-row__val";
+    v.textContent = `-${formatPeso(order.discountAmountPhp)}`;
+    row.appendChild(wrap);
+    row.appendChild(v);
+    totals.appendChild(row);
+  }
+
   if (order.orderType === ORDER_TYPE_DELIVERY) {
     addTotalRow(
       "Delivery Fee",
       order.deliveryFeePhp > 0 ? formatPeso(order.deliveryFeePhp) : `${formatPeso(0)} (Free)`
     );
-  }
-
-  if (order.discountAmountPhp > 0) {
-    const discName = order.discountLabel || (order.discountCode ? `Promo (${order.discountCode})` : "Discount");
-    addTotalRow(discName, `-${formatPeso(order.discountAmountPhp)}`, "po-total-row--discount");
   }
 
   addTotalRow("VAT Included (12%)", formatPeso(order.vatIncludedPhp));

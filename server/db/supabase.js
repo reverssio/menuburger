@@ -127,13 +127,13 @@ export async function authSignUp({ email, password, emailRedirectTo = "", data =
 }
 
 export async function authResendVerification({ email, emailRedirectTo = "" }) {
-  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/resend`, {
+  const qs = emailRedirectTo ? `?redirect_to=${encodeURIComponent(emailRedirectTo)}` : "";
+  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/resend${qs}`, {
     method: "POST",
     headers: buildHeaders(null, { "content-type": "application/json" }),
     body: JSON.stringify({
       type: "signup",
-      email,
-      options: emailRedirectTo ? { emailRedirectTo } : undefined
+      email
     })
   });
   return parseResponse(res);

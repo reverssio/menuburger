@@ -625,12 +625,12 @@ export function mountFloatingBottomNav(cartStore) {
   const syncCount = (state) => {
     if (!cartBadgeEl) return;
     const count = state.totals.itemCount;
-    const subtotal = state.totals.subtotal || 0;
+    const displayTotal = state.totals.discountAmount > 0 ? state.totals.total : (state.totals.subtotal || 0);
     cartBadgeEl.hidden = count <= 0;
     animateNumberTick(cartBadgeEl, count, lastCount);
     if (cartLabelEl) {
-      cartLabelEl.textContent = count > 0 && subtotal > 0 ? formatPeso(subtotal) : "Cart";
-      cartLabelEl.classList.toggle("is-subtotal", count > 0 && subtotal > 0);
+      cartLabelEl.textContent = count > 0 && displayTotal >= 0 && state.totals.subtotal > 0 ? formatPeso(displayTotal) : "Cart";
+      cartLabelEl.classList.toggle("is-subtotal", count > 0 && state.totals.subtotal > 0);
     }
     const cartLink = linkMap.get("cart")?.el;
     if (cartLink) {
@@ -641,7 +641,7 @@ export function mountFloatingBottomNav(cartStore) {
       }
       cartLink.setAttribute(
         "aria-label",
-        count === 0 ? "Cart, empty" : count === 1 ? `Cart, 1 item, ${formatPeso(subtotal)}` : `Cart, ${count} items, ${formatPeso(subtotal)}`
+        count === 0 ? "Cart, empty" : count === 1 ? `Cart, 1 item, ${formatPeso(displayTotal)}` : `Cart, ${count} items, ${formatPeso(displayTotal)}`
       );
     }
     lastCount = count;

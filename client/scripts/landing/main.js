@@ -101,8 +101,8 @@ const DEFAULT_FEATURED_ITEM = {
   stageKind: "burger",
   isNew: true,
   image: {
-    sm: "/assets/products/quadruple-monster-sm.webp",
-    lg: "/assets/products/quadruple-monster-lg.webp",
+    sm: "/assets/products/quadruple-monster-sm.webp?v=7f5b8e53",
+    lg: "/assets/products/quadruple-monster-lg.webp?v=f2c28d36",
     smWidth: 300,
     smHeight: 225,
     lgWidth: 560,

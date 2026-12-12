@@ -11,6 +11,7 @@ import {
   formatPeso,
   getFixedPaymentMethod
 } from "/shared/config.js";
+import { formatPromoLine } from "/shared/discounts.js";
 import { validateCheckoutDetails } from "/shared/validation.js";
 import {
   fetchBranchMenu,
@@ -577,13 +578,55 @@ async function mountCheckoutPage(container) {
 
     addRow("Subtotal", formatPeso(totals.subtotal));
 
+    if (totals.discountAmount > 0) {
+      const promoInfo = formatPromoLine({
+        code: totals.discountCode,
+        label: totals.discountLabel,
+        ruleType: totals.discountRuleType,
+        ruleValue: totals.discountRuleValue
+      });
+      const row = document.createElement("div");
+      row.className = "co-ledger__row co-ledger__row--discount";
+      const wrap = document.createElement("div");
+      wrap.className = "co-ledger__promo-wrap";
+      const head = document.createElement("div");
+      head.className = "co-ledger__promo-head";
+      const prefix = document.createElement("span");
+      prefix.textContent = "Promo";
+      head.appendChild(prefix);
+      if (promoInfo.code) {
+        const badge = document.createElement("span");
+        badge.className = "co-ledger__promo-code";
+        badge.textContent = promoInfo.code;
+        head.appendChild(badge);
+      }
+      wrap.appendChild(head);
+      if (promoInfo.description) {
+        const desc = document.createElement("span");
+        desc.className = "co-ledger__promo-desc";
+        desc.textContent = promoInfo.description;
+        wrap.appendChild(desc);
+      }
+      const val = document.createElement("span");
+      val.className = "co-ledger__val";
+      val.textContent = `-${formatPeso(totals.discountAmount)}`;
+      row.appendChild(wrap);
+      row.appendChild(val);
+      refs.summaryLedgerHost.appendChild(row);
+    } else if (totals.promoWarning) {
+      const warn = document.createElement("div");
+      warn.className = "co-summary__promo-warn";
+      warn.setAttribute("role", "status");
+      warn.appendChild(createIcon("ico-alert", { size: 16 }));
+      const wTxt = document.createElement("span");
+      wTxt.textContent = totals.promoWarning;
+      warn.appendChild(wTxt);
+      refs.summaryLedgerHost.appendChild(warn);
+    }
+
     if (state.orderType === ORDER_TYPE_DELIVERY) {
       const fee = Number(branch?.deliveryFeePhp || 0);
       addRow("Delivery fee", formatPeso(fee));
-    }
-
-    if (totals.discountAmount > 0) {
-      addRow(totals.discountLabel || "Discount", `-${formatPeso(totals.discountAmount)}`, "co-ledger__row--discount");
     }
 
     addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "co-ledger__row--sub");
@@ -1381,7 +1424,7 @@ async function mountCheckoutPage(container) {
 
   const hydratePersistedPromo = async () => {
     const st = cartStore.getState();
-    if (!st.promoCode || st.totals.subtotal <= 0 || st.totals.discountType === "promo") {
+    if (!st.promoCode || st.totals.subtotal <= 0) {
       return;
     }
     try {
@@ -1393,6 +1436,9 @@ async function mountCheckoutPage(container) {
       if (disposed) return;
       if (res && res.valid) {
         cartStore.applyValidatedPromo(res.code || st.promoCode, mapServerPromoRule(res, st.promoCode));
+      } else if (res && res.valid === false) {
+        cartStore.clearPromo();
+        if (res.message) showToast(res.message);
       }
     } catch {}
   };

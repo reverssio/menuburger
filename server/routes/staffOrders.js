@@ -2,19 +2,10 @@ import { rpc, select } from "../db/supabase.js";
 import { requireStaff } from "../middleware/auth.js";
 import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../utils/http.js";
 import { ORDER_TYPES } from "../../shared/config.js";
+import { ALL_ORDER_STATUSES } from "../../shared/statusFlow.js";
 
 const ORDER_READ_ROLES = ["administrator", "branch_manager", "cashier", "kitchen_staff", "accountant"];
 const ORDER_WRITE_ROLES = ["administrator", "branch_manager", "cashier", "kitchen_staff"];
-const VALID_ORDER_STATUSES = [
-  "placed",
-  "confirmed",
-  "preparing",
-  "ready_for_pickup",
-  "ready_for_delivery",
-  "out_for_delivery",
-  "completed",
-  "cancelled"
-];
 
 export async function handleStaffOrderRoutes(req, res, urlObj) {
   const { pathname, searchParams } = urlObj;
@@ -29,7 +20,7 @@ export async function handleStaffOrderRoutes(req, res, urlObj) {
     const branchFilter = (searchParams.get("branchId") || "").trim();
     const typeFilter = (searchParams.get("orderType") || "").trim();
     if (statusFilter) {
-      if (!VALID_ORDER_STATUSES.includes(statusFilter)) {
+      if (!ALL_ORDER_STATUSES.includes(statusFilter)) {
         return sendJson(res, 400, { ok: false, error: "Invalid status filter." });
       }
       filters.push(`status=eq.${encodeURIComponent(statusFilter)}`);
@@ -87,7 +78,7 @@ export async function handleStaffOrderRoutes(req, res, urlObj) {
         ? Number.parseInt(String(body.amountTenderedPhp), 10)
         : null;
 
-    if (!VALID_ORDER_STATUSES.includes(nextStatus)) {
+    if (!ALL_ORDER_STATUSES.includes(nextStatus)) {
       return sendJson(res, 400, { ok: false, error: "Valid nextStatus is required." });
     }
     if (nextStatus === "cancelled" && !note) {

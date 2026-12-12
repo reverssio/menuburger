@@ -63,6 +63,37 @@ export function validatePromoRule(promo, { subtotal = 0, branchId = null, now = 
   };
 }
 
+export function formatPromoLine({ code = "", label = "", ruleType = null, ruleValue = null } = {}) {
+  const cleanCode = normalizePromoCode(code);
+  const cleanLabel = typeof label === "string" ? label.trim() : "";
+  let rateText = "";
+  const numVal = Number(ruleValue);
+  if (ruleType === "percent" && Number.isFinite(numVal) && numVal > 0) {
+    rateText = `${Math.min(100, Math.trunc(numVal))}% off`;
+  } else if (ruleType === "fixed" && Number.isFinite(numVal) && numVal > 0) {
+    rateText = `${CURRENCY_SYMBOL}${Math.trunc(numVal).toLocaleString("en-PH")} off`;
+  }
+  const descParts = [];
+  if (rateText) {
+    const labelLower = cleanLabel.toLowerCase();
+    const rateLower = rateText.toLowerCase();
+    if (!cleanLabel) {
+      descParts.push(rateText);
+    } else if (labelLower.includes(rateLower)) {
+      descParts.push(cleanLabel);
+    } else {
+      descParts.push(`${rateText} · ${cleanLabel}`);
+    }
+  } else if (cleanLabel) {
+    descParts.push(cleanLabel);
+  }
+  return {
+    code: cleanCode,
+    rateText,
+    description: descParts.join(" · ")
+  };
+}
+
 export function computeOrderPricing({
   subtotal = 0,
   deliveryFeePhp = 0,
@@ -80,12 +111,16 @@ export function computeOrderPricing({
     if (res.valid) {
       const netFood = Math.max(0, safeSub - res.discountAmount);
       const vatIncluded = Math.round((netFood * VAT_RATE_PERCENT) / (100 + VAT_RATE_PERCENT));
+      const ruleType = promo.discount_type || promo.type || null;
+      const ruleValue = Number(promo.discount_value ?? promo.value ?? 0) || null;
       return {
         subtotal: safeSub,
         deliveryFeePhp: safeFee,
         discountType: "promo",
         discountLabel: promo.label || `Promo (${normalizedCode})`,
         discountCode: normalizedCode,
+        discountRuleType: ruleType,
+        discountRuleValue: ruleValue,
         discountAmount: res.discountAmount,
         promoWarning: null,
         vatRatePercent: VAT_RATE_PERCENT,
@@ -100,6 +135,8 @@ export function computeOrderPricing({
       discountType: null,
       discountLabel: "",
       discountCode: normalizedCode,
+      discountRuleType: null,
+      discountRuleValue: null,
       discountAmount: 0,
       promoWarning: res.message,
       vatRatePercent: VAT_RATE_PERCENT,
@@ -115,6 +152,8 @@ export function computeOrderPricing({
     discountType: null,
     discountLabel: "",
     discountCode: "",
+    discountRuleType: null,
+    discountRuleValue: null,
     discountAmount: 0,
     promoWarning: null,
     vatRatePercent: VAT_RATE_PERCENT,

@@ -89,8 +89,9 @@
 
 .acct-hero__email {
   font-family: var(--font-mono);
-  font-size: 0.82rem;
-  color: rgba(255, 242, 220, 0.8);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--cream);
   word-break: break-all;
 }
 

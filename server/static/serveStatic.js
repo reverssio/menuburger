@@ -109,6 +109,7 @@ async function streamFile(req, res, filePath, statusCode = 200, { isStaff = fals
   res.setHeader("Content-Type", mime);
   res.setHeader("Accept-Ranges", "bytes");
 
+  const hasVersionQuery = /[?&]v=[a-z0-9_-]+/i.test(String(req.url || ""));
   if (isHtml) {
     res.setHeader("Cache-Control", "no-store");
   } else if (
@@ -120,7 +121,13 @@ async function streamFile(req, res, filePath, statusCode = 200, { isStaff = fals
     ext === ".svg" ||
     ext === ".ico"
   ) {
-    res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800");
+    if (!IS_VERCEL && ext === ".webp") {
+      res.setHeader("Cache-Control", "no-cache");
+    } else if (hasVersionQuery) {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+      res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800");
+    }
   } else if (IS_VERCEL) {
     res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
   } else {

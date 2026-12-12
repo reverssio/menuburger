@@ -1021,6 +1021,19 @@ async function renderDiscountsTab(panel) {
     el("option", { value: "", textContent: "All Branches (Chain-Wide)" }),
     ...state.branches.map((b) => el("option", { value: b.id, textContent: b.name }))
   ]);
+  const previewLine = el("div", { className: "staff-muted staff-mono", style: { fontSize: "0.82rem" } });
+  const syncPromoPreview = () => {
+    const v = Number.parseInt(valInput.value || "0", 10);
+    const min = Number.parseInt(minInput.value || "0", 10);
+    const eff = Number.isFinite(v) && v > 0
+      ? (typeSelect.value === "fixed" ? `${formatPeso(v)} off` : `${v}% off`)
+      : "Enter a positive discount value";
+    previewLine.textContent = `Actual discount applied: ${eff}${Number.isFinite(min) && min > 0 ? ` (min spend ${formatPeso(min)})` : ""}`;
+  };
+  typeSelect.addEventListener("change", syncPromoPreview);
+  valInput.addEventListener("input", syncPromoPreview);
+  minInput.addEventListener("input", syncPromoPreview);
+  syncPromoPreview();
   const createBtn = el("button", { type: "submit", className: "staff-btn", textContent: "Create Promo" });
 
   const createForm = el(
@@ -1056,6 +1069,7 @@ async function renderDiscountsTab(panel) {
         el("div", { className: "staff-field" }, [el("label", { htmlFor: "promo-min", textContent: "Min Spend (PHP)" }), minInput]),
         el("div", { className: "staff-field" }, [el("label", { htmlFor: "promo-branch", textContent: "Branch Scope" }), branchSelect])
       ]),
+      previewLine,
       el("div", {}, [createBtn])
     ]
   );

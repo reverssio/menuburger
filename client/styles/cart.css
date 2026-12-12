@@ -674,7 +674,7 @@
 }
 
 .cart-promo-input::placeholder {
-  color: rgba(255, 242, 220, 0.45);
+  color: rgba(255, 242, 220, 0.64);
   text-transform: none;
 }
 
@@ -746,6 +746,38 @@
 .cart-ledger__row--discount {
   color: var(--brand-primary);
   font-weight: 800;
+}
+
+.cart-ledger__promo-wrap {
+  display: grid;
+  gap: 3px;
+  min-inline-size: 0;
+}
+
+.cart-ledger__promo-head {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cart-ledger__promo-code {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background-color: var(--brand-primary);
+  color: var(--cart-ink);
+}
+
+.cart-ledger__promo-desc {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: rgba(255, 242, 220, 0.86);
+  line-height: 1.35;
 }
 
 .cart-ledger__val {

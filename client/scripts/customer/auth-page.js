@@ -765,11 +765,25 @@ async function mountAuthPage(container) {
 
   const handleAuthCallbacks = async () => {
     const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+    const callbackError = hashParams.get("error") || params.get("error") || "";
+    const callbackErrorCode = hashParams.get("error_code") || params.get("error_code") || "";
+    const callbackErrorDesc = hashParams.get("error_description") || params.get("error_description") || "";
     const accessToken = hashParams.get("access_token") || "";
     const refreshToken = hashParams.get("refresh_token") || "";
     const expiresIn = hashParams.get("expires_in") || "";
     const hashType = hashParams.get("type") || params.get("type") || "";
     const tokenHash = params.get("token_hash") || "";
+
+    if (callbackError || callbackErrorCode) {
+      try {
+        window.history.replaceState(null, "", window.location.pathname + (params.get("next") ? `?next=${encodeURIComponent(params.get("next"))}` : ""));
+      } catch {}
+      const cleanDesc = callbackErrorDesc
+        ? callbackErrorDesc.replace(/\+/g, " ").trim()
+        : "This email link is invalid or has expired. Request a new link and try again.";
+      banner = { type: "error", message: cleanDesc };
+      return false;
+    }
 
     if (accessToken || tokenHash) {
       try {
@@ -792,7 +806,12 @@ async function mountAuthPage(container) {
           return true;
         }
         if (res?.ok && res?.customer) {
-          showToast("Email verified. You are now signed in.");
+          const toastText = res.mode === "email_change"
+            ? "Email address updated. You are signed in."
+            : res.mode === "magiclink"
+              ? "Signed in to MenuBurger."
+              : "Email verified. You are now signed in.";
+          showToast(toastText);
           await completeSignedInNavigation();
           return true;
         }

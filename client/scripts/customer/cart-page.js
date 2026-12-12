@@ -5,6 +5,7 @@ import {
   SPECIAL_REQUEST_COUNTER_SHOW_AT,
   formatPeso
 } from "/shared/config.js";
+import { formatPromoLine } from "/shared/discounts.js";
 import {
   fetchBranchMenu,
   fetchBranches,
@@ -963,11 +964,20 @@ async function mountCartPage(container) {
     promoBlock.appendChild(promoRow);
 
     if (totals.discountType === "promo" && totals.discountAmount > 0) {
+      const promoInfo = formatPromoLine({
+        code: totals.discountCode,
+        label: totals.discountLabel,
+        ruleType: totals.discountRuleType,
+        ruleValue: totals.discountRuleValue
+      });
       const okBox = document.createElement("div");
       okBox.className = "cart-promo-feedback cart-promo-feedback--ok";
       okBox.appendChild(createIcon("ico-check", { size: 16 }));
       const txt = document.createElement("span");
-      txt.textContent = `${totals.discountLabel} applied — saving ${formatPeso(totals.discountAmount)}.`;
+      const summaryName = promoInfo.code
+        ? (promoInfo.description ? `${promoInfo.code} (${promoInfo.description})` : promoInfo.code)
+        : (promoInfo.description || totals.discountLabel);
+      txt.textContent = `${summaryName} applied — saving ${formatPeso(totals.discountAmount)}.`;
       okBox.appendChild(txt);
       promoBlock.appendChild(okBox);
     } else if (totals.promoWarning) {
@@ -1010,7 +1020,40 @@ async function mountCartPage(container) {
     addRow("Subtotal", formatPeso(totals.subtotal));
 
     if (totals.discountAmount > 0) {
-      addRow(totals.discountLabel || "Discount", `-${formatPeso(totals.discountAmount)}`, "cart-ledger__row--discount");
+      const promoInfo = formatPromoLine({
+        code: totals.discountCode,
+        label: totals.discountLabel,
+        ruleType: totals.discountRuleType,
+        ruleValue: totals.discountRuleValue
+      });
+      const row = document.createElement("div");
+      row.className = "cart-ledger__row cart-ledger__row--discount";
+      const wrap = document.createElement("div");
+      wrap.className = "cart-ledger__promo-wrap";
+      const head = document.createElement("div");
+      head.className = "cart-ledger__promo-head";
+      const prefix = document.createElement("span");
+      prefix.textContent = "Promo";
+      head.appendChild(prefix);
+      if (promoInfo.code) {
+        const badge = document.createElement("span");
+        badge.className = "cart-ledger__promo-code";
+        badge.textContent = promoInfo.code;
+        head.appendChild(badge);
+      }
+      wrap.appendChild(head);
+      if (promoInfo.description) {
+        const desc = document.createElement("span");
+        desc.className = "cart-ledger__promo-desc";
+        desc.textContent = promoInfo.description;
+        wrap.appendChild(desc);
+      }
+      const val = document.createElement("span");
+      val.className = "cart-ledger__val";
+      val.textContent = `-${formatPeso(totals.discountAmount)}`;
+      row.appendChild(wrap);
+      row.appendChild(val);
+      ledger.appendChild(row);
     }
 
     addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "cart-ledger__row--sub");

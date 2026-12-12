@@ -1,9 +1,30 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { CLIENT_DIR } from "../config/env.js";
 import { rpc, select } from "../db/supabase.js";
 import { requireCustomer } from "../middleware/customerAuth.js";
 import { consumeRateLimit } from "../middleware/rateLimit.js";
 import { isValidSlugId, readJsonBody, sendJson } from "../utils/http.js";
 import { ORDER_TYPE_PICKUP } from "../../shared/config.js";
 import { validateCheckoutDetails } from "../../shared/validation.js";
+
+const PRODUCT_ASSET_VERSIONS = new Map();
+try {
+  const productsDir = path.join(CLIENT_DIR, "assets", "products");
+  for (const name of fs.readdirSync(productsDir)) {
+    if (!name.endsWith(".webp")) continue;
+    const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(productsDir, name))).digest("hex").slice(0, 8);
+    PRODUCT_ASSET_VERSIONS.set(`/assets/products/${name}`, hash);
+  }
+} catch {}
+
+function versionAssetUrl(urlPath) {
+  if (typeof urlPath !== "string" || !urlPath) return urlPath;
+  const clean = urlPath.split("?")[0];
+  const hash = PRODUCT_ASSET_VERSIONS.get(clean);
+  return hash ? `${clean}?v=${hash}` : urlPath;
+}
 
 function mapBranch(row) {
   return {
@@ -26,6 +47,8 @@ export function normalizeCustomerOrder(raw) {
   const items = Array.isArray(raw.items)
     ? raw.items.map((item) => ({
         ...item,
+        imageSm: item.imageSm ? versionAssetUrl(item.imageSm) : item.imageSm,
+        imageLg: item.imageLg ? versionAssetUrl(item.imageLg) : item.imageLg,
         productName: item.productName || item.name || "",
         specialRequest: item.specialRequest !== undefined ? item.specialRequest : (item.note || ""),
         unitPricePhp: item.unitPricePhp !== undefined ? item.unitPricePhp : (item.unitPrice || 0),
@@ -106,8 +129,8 @@ function mapMenuItem(row, branchEntry, variants, options) {
     variants: itemVariants,
     options: itemOptions,
     image: {
-      sm: row.image_sm,
-      lg: row.image_lg,
+      sm: versionAssetUrl(row.image_sm),
+      lg: versionAssetUrl(row.image_lg),
       ...(row.image_meta && typeof row.image_meta === "object" ? row.image_meta : {})
     },
     sortOrder: Number(row.sort_order) || 0

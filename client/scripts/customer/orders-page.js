@@ -67,6 +67,7 @@ function normalizeOrder(raw) {
   if (!raw || typeof raw !== "object") return null;
   const branchObj = raw.branch && typeof raw.branch === "object" ? raw.branch : {};
   const totalsObj = raw.totals && typeof raw.totals === "object" ? raw.totals : {};
+  const discountObj = raw.discount && typeof raw.discount === "object" ? raw.discount : {};
   const items = Array.isArray(raw.items)
     ? raw.items.map((it) => ({
         productId: it.productId ?? it.menuItemId ?? "",
@@ -94,6 +95,10 @@ function normalizeOrder(raw) {
     orderType: raw.orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : "pickup",
     paymentMethod: raw.paymentMethod || (raw.orderType === ORDER_TYPE_DELIVERY ? "cash" : "pay_at_counter"),
     status: raw.status || "placed",
+    discountCode: discountObj.code ?? raw.discountCode ?? "",
+    discountLabel: discountObj.label ?? raw.discountLabel ?? "",
+    discountAmountPhp: Number(totalsObj.discountAmount ?? discountObj.amount ?? raw.discountAmountPhp ?? 0) || 0,
+    subtotalPhp: Number(totalsObj.subtotal ?? raw.subtotalPhp ?? 0) || 0,
     totalPhp: Number(totalsObj.total ?? raw.totalPhp ?? 0) || 0,
     createdAt: raw.createdAt || "",
     items
@@ -508,6 +513,33 @@ registerPageController("orders", {
       summary.appendChild(itemsSpan);
       summary.appendChild(totalSpan);
       inner.appendChild(summary);
+
+      if (order.discountAmountPhp > 0) {
+        const promoBar = document.createElement("div");
+        promoBar.className = "po-order-card__promo";
+        const pLeft = document.createElement("div");
+        pLeft.className = "po-order-card__promo-left";
+        const pLbl = document.createElement("span");
+        pLbl.textContent = order.discountCode ? "Promo" : (order.discountLabel || "Discount");
+        pLeft.appendChild(pLbl);
+        if (order.discountCode) {
+          const pCode = document.createElement("span");
+          pCode.className = "po-promo-code";
+          pCode.textContent = order.discountCode;
+          pLeft.appendChild(pCode);
+          if (order.discountLabel) {
+            const pDesc = document.createElement("span");
+            pDesc.textContent = order.discountLabel;
+            pLeft.appendChild(pDesc);
+          }
+        }
+        const pVal = document.createElement("span");
+        pVal.className = "po-order-card__promo-val";
+        pVal.textContent = `-${formatPeso(order.discountAmountPhp)}`;
+        promoBar.appendChild(pLeft);
+        promoBar.appendChild(pVal);
+        inner.appendChild(promoBar);
+      }
 
       const actions = document.createElement("div");
       actions.className = "po-order-card__actions";
