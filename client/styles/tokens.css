@@ -62,8 +62,8 @@
   --cart-cta-disabled: #8f775d;
   --cart-error: #b81f14;
   --cart-error-surface: #f7dfd4;
-  --cart-success: #2a5c1d;
-  --cart-success-surface: #e3ecd8;
+  --cart-success: #6d3400;
+  --cart-success-surface: #f3e2c4;
   --cart-hairline: rgba(42, 18, 5, 0.14);
   --cart-hairline-strong: rgba(42, 18, 5, 0.28);
   --cart-focus: #2a1205;
@@ -71,13 +71,20 @@
   --cart-shadow-core: rgba(42, 18, 5, 0.18);
   --cart-overlay-divider: rgba(42, 18, 5, 0.1);
 
-  --flame-stage-bg: #fff2dc;
+  --flame-stage-bg: transparent;
   --flame-stage-canvas: #f6e6c8;
   --flame-orange: #f6821f;
   --flame-gold: #ffe538;
   --flame-brown: #6d3400;
   --flame-ink: #2a1205;
   --flame-band-line: rgba(109, 52, 0, 0.26);
+  --slab-gold: #e8971c;
+  --slab-flame: #f6821f;
+  --slab-grill: #6d3400;
+  --slab-crimson: #b81f14;
+  --slab-espresso: #2a1205;
+  --grid-hairline: rgba(42, 18, 5, 0.065);
+  --grid-hairline-dark: rgba(255, 242, 220, 0.08);
 
   --cart-gutter: 16px;
   --cart-max-width: 1200px;
@@ -115,4 +122,45 @@
     --dur-cinematic: 1ms;
     --stagger-step: 0ms;
   }
+}
+
+html[data-motion-pref="reduce"] {
+  --dur-instant: 1ms;
+  --dur-micro: 1ms;
+  --dur-standard: 1ms;
+  --dur-emphasized: 1ms;
+  --dur-cinematic: 1ms;
+  --stagger-step: 0ms;
+}
+
+html,
+body,
+a,
+button,
+input,
+select,
+textarea,
+summary,
+label,
+[role="button"],
+[tabindex] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+a,
+button,
+summary,
+[role="button"] {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2.5px solid var(--ink);
+  outline-offset: 2px;
 }

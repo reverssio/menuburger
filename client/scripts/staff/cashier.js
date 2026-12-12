@@ -782,11 +782,7 @@ function buildOrderTicket(order) {
     );
   }
 
-  if (order.vat_exempt) {
-    totalsBox.appendChild(makeLabeledRow("VAT Status", "VAT-Exempt (SC/PWD)"));
-  } else {
-    totalsBox.appendChild(makeLabeledRow("VAT Included (12%)", formatPeso(order.vat_included_php)));
-  }
+  totalsBox.appendChild(makeLabeledRow("VAT Included (12%)", formatPeso(order.vat_included_php)));
 
   const totalLine = makeLabeledRow("Total Due", formatPeso(order.total_php), {
     bold: true,

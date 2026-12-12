@@ -33,12 +33,14 @@ import {
 } from "/scripts/core/router-barba.js";
 import {
   createProductStage,
+  disposeStageCleanups,
   mountCustomerHeader,
   mountOfflineBanner,
   openBranchInfoSheet,
   openSheet,
   showToast
 } from "/scripts/core/ui-shell.js";
+import { getCustomerAuthState } from "/scripts/core/customer-auth.js";
 
 function mapServerPromoRule(res, fallbackCode) {
   const code = res?.code || fallbackCode || "";
@@ -247,9 +249,10 @@ function openEditItemSheet(line, cartStore) {
   if (options.length > 0) {
     const group = document.createElement("div");
     group.className = "cart-edit-group";
+    const hasAddins = options.some((o) => o.group === "addin");
     const heading = document.createElement("div");
     heading.className = "cart-edit-group__title";
-    heading.textContent = "Remove ingredients";
+    heading.textContent = hasAddins ? "Customize drink" : "Customize ingredients";
     group.appendChild(heading);
 
     const list = document.createElement("div");
@@ -268,7 +271,12 @@ function openEditItemSheet(line, cartStore) {
       });
 
       const txt = document.createElement("span");
-      txt.textContent = `No ${opt.label.toLowerCase()}`;
+      const rawLbl = String(opt.label || opt.id || "").trim();
+      txt.textContent = opt.summaryText
+        ? opt.summaryText
+        : opt.group === "addin"
+          ? `With ${rawLbl.toLowerCase()}`
+          : `No ${rawLbl.toLowerCase()}`;
 
       label.appendChild(checkbox);
       label.appendChild(txt);
@@ -409,8 +417,6 @@ async function mountCartPage(container) {
   let promoBusy = false;
   let lastRenderedTotal = null;
   let lastDesktopTotalEl = null;
-  let lastMobileTotalEl = null;
-  let mobileBarEl = null;
   let hasAnimatedTitle = false;
 
   let shellMode = "none";
@@ -420,14 +426,6 @@ async function mountCartPage(container) {
   let upsellSlot = null;
   let summarySlot = null;
   const lineNodes = new Map();
-
-  const removeMobileBar = () => {
-    if (mobileBarEl) {
-      mobileBarEl.remove();
-      mobileBarEl = null;
-      lastMobileTotalEl = null;
-    }
-  };
 
   const resetShell = () => {
     shellMode = "none";
@@ -454,7 +452,6 @@ async function mountCartPage(container) {
 
   const renderLoadError = (message) => {
     resetShell();
-    removeMobileBar();
     mainEl.textContent = "";
     const card = document.createElement("section");
     card.className = "mb-empty-card";
@@ -502,7 +499,7 @@ async function mountCartPage(container) {
 
   const hydratePersistedPromo = async () => {
     const st = cartStore.getState();
-    if (!st.promoCode || st.seniorPwdType || st.totals.subtotal <= 0 || st.totals.discountType === "promo") {
+    if (!st.promoCode || st.totals.subtotal <= 0 || st.totals.discountType === "promo") {
       return;
     }
     try {
@@ -618,10 +615,10 @@ async function mountCartPage(container) {
       meta.appendChild(varTag);
     }
 
-    for (const exLabel of line.excludedLabels || []) {
+    for (const summaryLabel of line.optionSummaries || []) {
       const exTag = document.createElement("span");
       exTag.className = "cart-line__tag";
-      exTag.textContent = `No ${exLabel.toLowerCase()}`;
+      exTag.textContent = summaryLabel;
       meta.appendChild(exTag);
     }
     body.appendChild(meta);
@@ -860,8 +857,8 @@ async function mountCartPage(container) {
         const sourceImg = stage.querySelector(".flame-stage__img");
         const targetEl =
           document.getElementById("mb-header-cart-link") ||
-          lastDesktopTotalEl ||
-          lastMobileTotalEl;
+          document.querySelector('#mb-bottom-nav [data-nav-id="cart"]') ||
+          lastDesktopTotalEl;
         flyElementToTarget(sourceImg, targetEl);
         cartStore.addItem({
           productId: drink.id,
@@ -888,19 +885,22 @@ async function mountCartPage(container) {
     card.className = "cart-summary";
 
     const head = document.createElement("div");
-    head.className = "cart-summary__head";
+    head.className = "mb-rivet-head cart-summary__head";
 
     const titleWrap = document.createElement("div");
-    titleWrap.className = "cart-summary__title-wrap";
-    titleWrap.appendChild(createIcon("ico-receipt", { size: 20 }));
+    titleWrap.className = "mb-rivet-head__label";
+    const dot = document.createElement("span");
+    dot.className = "mb-rivet-head__dot";
+    dot.setAttribute("aria-hidden", "true");
     const heading = document.createElement("h2");
     heading.className = "cart-summary__title";
-    heading.textContent = "Order Summary";
+    heading.textContent = "ORDER SUMMARY";
+    titleWrap.appendChild(dot);
     titleWrap.appendChild(heading);
 
     const countSpan = document.createElement("span");
-    countSpan.className = "cart-count-pill";
-    countSpan.textContent = totals.itemCount === 1 ? "1 item" : `${totals.itemCount} items`;
+    countSpan.className = "cart-count-pill cart-count-pill--gold";
+    countSpan.textContent = totals.itemCount === 1 ? "1 ITEM" : `${totals.itemCount} ITEMS`;
 
     head.appendChild(titleWrap);
     head.appendChild(countSpan);
@@ -989,53 +989,6 @@ async function mountCartPage(container) {
     }
 
     discounts.appendChild(promoBlock);
-
-    const scBlock = document.createElement("div");
-    const scLbl = document.createElement("span");
-    scLbl.className = "cart-discount-label";
-    scLbl.id = "cart-sc-label";
-    scLbl.textContent = "Senior Citizen / PWD Discount";
-    scBlock.appendChild(scLbl);
-
-    const seg = document.createElement("div");
-    seg.className = "cart-sc-seg";
-    seg.setAttribute("role", "radiogroup");
-    seg.setAttribute("aria-labelledby", "cart-sc-label");
-
-    const scChoices = [
-      { value: "", label: "None" },
-      { value: "senior", label: "Senior Citizen" },
-      { value: "pwd", label: "PWD" }
-    ];
-
-    for (const choice of scChoices) {
-      const isSelected = (state.seniorPwdType || "") === choice.value;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `cart-sc-seg__btn${isSelected ? " is-active" : ""}`;
-      btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", String(isSelected));
-      btn.textContent = choice.label;
-      btn.addEventListener("click", () => {
-        if (choice.value) {
-          promoDraft = "";
-          promoStatus = null;
-        }
-        cartStore.setSeniorPwdType(choice.value);
-      });
-      seg.appendChild(btn);
-    }
-
-    scBlock.appendChild(seg);
-
-    if (state.seniorPwdType) {
-      const scNote = document.createElement("div");
-      scNote.className = "cart-sc-note";
-      scNote.textContent = totals.counterVerificationNote || "20% discount + VAT-exempt. Present valid ID upon hand-off or counter payment.";
-      scBlock.appendChild(scNote);
-    }
-
-    discounts.appendChild(scBlock);
     card.appendChild(discounts);
 
     const ledger = document.createElement("div");
@@ -1060,13 +1013,7 @@ async function mountCartPage(container) {
       addRow(totals.discountLabel || "Discount", `-${formatPeso(totals.discountAmount)}`, "cart-ledger__row--discount");
     }
 
-    if (totals.vatExempt) {
-      addRow("VAT-exempt sales", formatPeso(totals.vatExemptSales), "cart-ledger__row--sub");
-      addRow("12% VAT exemption", `-${formatPeso(totals.vatExemption)}`, "cart-ledger__row--sub");
-      addRow("20% statutory discount", `-${formatPeso(totals.statutoryDiscount)}`, "cart-ledger__row--sub");
-    } else {
-      addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "cart-ledger__row--sub");
-    }
+    addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "cart-ledger__row--sub");
 
     if (totals.deliveryFeePhp > 0) {
       addRow("Delivery fee", formatPeso(totals.deliveryFeePhp));
@@ -1100,68 +1047,24 @@ async function mountCartPage(container) {
 
     const proceedBtn = document.createElement("a");
     proceedBtn.href = "/checkout";
-    proceedBtn.className = "mb-btn mb-btn--primary";
+    proceedBtn.className = "mb-btn mb-btn--accent cart-checkout-btn";
     const btnText = document.createElement("span");
-    btnText.textContent = "Proceed to Checkout";
+    btnText.textContent = `Proceed to Checkout · ${formatPeso(totals.total)}`;
     proceedBtn.appendChild(btnText);
     proceedBtn.appendChild(createIcon("ico-arrow-right", { size: 19 }));
 
+    const auth = getCustomerAuthState();
     const reassure = document.createElement("div");
     reassure.className = "cart-cta-reassure";
-    reassure.textContent = "Choose Delivery or Pick-up on the next step";
+    reassure.textContent = auth.authenticated
+      ? "Choose Delivery (Cash) or Pick-up (Pay at the Counter) next"
+      : "Sign in on the next step to place and track your order";
 
     desktopCta.appendChild(proceedBtn);
     desktopCta.appendChild(reassure);
     card.appendChild(desktopCta);
 
     return card;
-  };
-
-  const syncMobileBar = (state) => {
-    if (!state.items.length) {
-      removeMobileBar();
-      return;
-    }
-
-    if (!mobileBarEl) {
-      mobileBarEl = document.createElement("div");
-      mobileBarEl.className = "cart-mobile-bar";
-      mobileBarEl.setAttribute("role", "region");
-      mobileBarEl.setAttribute("aria-label", "Checkout action");
-
-      const meta = document.createElement("div");
-      meta.className = "cart-mobile-bar__meta";
-
-      const label = document.createElement("span");
-      label.className = "cart-mobile-bar__label";
-
-      const total = document.createElement("span");
-      total.className = "cart-mobile-bar__total";
-
-      meta.appendChild(label);
-      meta.appendChild(total);
-
-      const cta = document.createElement("a");
-      cta.href = "/checkout";
-      cta.className = "mb-btn mb-btn--primary cart-mobile-bar__cta";
-
-      mobileBarEl.appendChild(meta);
-      mobileBarEl.appendChild(cta);
-      container.appendChild(mobileBarEl);
-    }
-
-    const labelEl = mobileBarEl.querySelector(".cart-mobile-bar__label");
-    const totalEl = mobileBarEl.querySelector(".cart-mobile-bar__total");
-    const ctaBtn = mobileBarEl.querySelector(".cart-mobile-bar__cta");
-
-    labelEl.textContent = state.totals.itemCount === 1 ? "1 item · Est. total" : `${state.totals.itemCount} items · Est. total`;
-    lastMobileTotalEl = totalEl;
-    animateNumberTick(totalEl, state.totals.total, lastRenderedTotal, formatPeso);
-
-    ctaBtn.textContent = "";
-    const txt = document.createElement("span");
-    txt.textContent = `Proceed to Checkout · ${formatPeso(state.totals.total)}`;
-    ctaBtn.appendChild(txt);
   };
 
   const reconcileItemsList = (state) => {
@@ -1205,19 +1108,48 @@ async function mountCartPage(container) {
 
     const hero = document.createElement("div");
     hero.className = "cart-hero";
+    hero.setAttribute("data-enter", "");
     const heroCopy = document.createElement("div");
+    heroCopy.className = "cart-hero__copy";
+
+    const ribbon = document.createElement("span");
+    ribbon.className = "mb-ribbon";
+    ribbon.textContent = activeBranch ? `${activeBranch.shortName || activeBranch.name} · STEP 02` : "STEP 02 · REVIEW";
 
     const title = document.createElement("h1");
     title.className = "cart-hero__title";
-    title.textContent = "Review Your Tray";
+    title.textContent = "YOUR TRAY";
 
     const sub = document.createElement("p");
     sub.className = "cart-hero__sub";
-    sub.textContent = "Fine-tune your stack, add a cold drink, or apply a discount before heading to checkout.";
+    sub.textContent = "Fine-tune your stack, pair a cold drink, or apply a promo code before checkout.";
 
+    heroCopy.appendChild(ribbon);
     heroCopy.appendChild(title);
     heroCopy.appendChild(sub);
     hero.appendChild(heroCopy);
+
+    const heroStats = document.createElement("div");
+    heroStats.className = "cart-hero__stats";
+    const hRows = [
+      { k: "Branch", v: activeBranch ? activeBranch.shortName || activeBranch.name : "Not selected" },
+      { k: "Items", v: `${state.totals.itemCount} in tray` },
+      { k: "Payment", v: state.orderType === "delivery" ? "Delivery · Cash" : "Pick-up · Counter" }
+    ];
+    for (const r of hRows) {
+      const row = document.createElement("div");
+      row.className = "cart-hero__stat-row";
+      const k = document.createElement("span");
+      k.className = "cart-hero__stat-k";
+      k.textContent = r.k;
+      const v = document.createElement("span");
+      v.className = "cart-hero__stat-v";
+      v.textContent = r.v;
+      row.appendChild(k);
+      row.appendChild(v);
+      heroStats.appendChild(row);
+    }
+    hero.appendChild(heroStats);
     mainEl.appendChild(hero);
 
     if (!hasAnimatedTitle) {
@@ -1292,7 +1224,6 @@ async function mountCartPage(container) {
     if (!state.items.length) {
       resetShell();
       shellMode = "empty";
-      removeMobileBar();
       mainEl.textContent = "";
 
       mainEl.appendChild(buildJourneyRail(false));
@@ -1305,15 +1236,42 @@ async function mountCartPage(container) {
       const hero = document.createElement("div");
       hero.className = "cart-hero";
       const heroCopy = document.createElement("div");
+      heroCopy.className = "cart-hero__copy";
+      const ribbon = document.createElement("span");
+      ribbon.className = "mb-ribbon";
+      ribbon.textContent = activeBranch ? `${activeBranch.shortName || activeBranch.name} · STEP 02` : "STEP 02 · REVIEW";
       const title = document.createElement("h1");
       title.className = "cart-hero__title";
-      title.textContent = "Review Your Tray";
+      title.textContent = "YOUR TRAY";
       const sub = document.createElement("p");
       sub.className = "cart-hero__sub";
       sub.textContent = "Freshly seared burgers, combos, and drinks built to order.";
+      heroCopy.appendChild(ribbon);
       heroCopy.appendChild(title);
       heroCopy.appendChild(sub);
       hero.appendChild(heroCopy);
+
+      const heroStats = document.createElement("div");
+      heroStats.className = "cart-hero__stats";
+      const eRows = [
+        { k: "Branch", v: activeBranch ? activeBranch.shortName || activeBranch.name : "Pick a branch" },
+        { k: "Items", v: "0 in tray" },
+        { k: "Modes", v: "Delivery · Pick-up" }
+      ];
+      for (const r of eRows) {
+        const row = document.createElement("div");
+        row.className = "cart-hero__stat-row";
+        const k = document.createElement("span");
+        k.className = "cart-hero__stat-k";
+        k.textContent = r.k;
+        const v = document.createElement("span");
+        v.className = "cart-hero__stat-v";
+        v.textContent = r.v;
+        row.appendChild(k);
+        row.appendChild(v);
+        heroStats.appendChild(row);
+      }
+      hero.appendChild(heroStats);
       mainEl.appendChild(hero);
 
       if (!hasAnimatedTitle) {
@@ -1378,7 +1336,6 @@ async function mountCartPage(container) {
     summarySlot.textContent = "";
     summarySlot.appendChild(buildSummaryCard(state));
 
-    syncMobileBar(state);
     lastRenderedTotal = state.totals.total;
 
     if (focusedId === "cart-promo-input") {
@@ -1433,11 +1390,11 @@ async function mountCartPage(container) {
   return () => {
     disposed = true;
     unsubStore();
+    disposeStageCleanups(mainEl);
     detachHeader();
     detachSplit();
     detachOffline();
     lenisCtrl.destroy();
-    removeMobileBar();
   };
 }
 

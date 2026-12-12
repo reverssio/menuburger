@@ -62,6 +62,20 @@ function openChangePasswordModal() {
   hint.textContent = "Minimum 12 characters with uppercase, lowercase, number, and symbol. Cannot reuse your last 5 passwords.";
   wrap.appendChild(hint);
 
+  const currField = document.createElement("div");
+  currField.className = "staff-field";
+  const currLbl = document.createElement("label");
+  currLbl.htmlFor = "staff-current-pw";
+  currLbl.textContent = "Current password";
+  const currInput = document.createElement("input");
+  currInput.id = "staff-current-pw";
+  currInput.type = "password";
+  currInput.className = "staff-input";
+  currInput.autocomplete = "current-password";
+  currField.appendChild(currLbl);
+  currField.appendChild(currInput);
+  wrap.appendChild(currField);
+
   const field = document.createElement("div");
   field.className = "staff-field";
   const lbl = document.createElement("label");
@@ -89,6 +103,13 @@ function openChangePasswordModal() {
         className: "staff-btn",
         onClick: async () => {
           statusBox.textContent = "";
+          if (!currInput.value) {
+            const alert = document.createElement("div");
+            alert.className = "staff-alert";
+            alert.textContent = "Enter your current password.";
+            statusBox.appendChild(alert);
+            return true;
+          }
           const check = validatePasswordPolicy(input.value);
           if (!check.valid) {
             const alert = document.createElement("div");
@@ -98,7 +119,10 @@ function openChangePasswordModal() {
             return true;
           }
           try {
-            await changeStaffPassword(input.value);
+            const res = await changeStaffPassword(currInput.value, input.value);
+            if (res?.reauthRequired) {
+              window.location.href = "/staff/login";
+            }
             return false;
           } catch (err) {
             const alert = document.createElement("div");
@@ -121,7 +145,10 @@ export async function initStaffWorkspace(expectedRole) {
     return null;
   }
   if (expectedRole && me.user.roleCode !== expectedRole) {
-    window.location.href = me.user.homePath || "/staff/login";
+    const safeHome = typeof me.user.homePath === "string" && me.user.homePath.startsWith("/staff/")
+      ? me.user.homePath
+      : "/staff/login";
+    window.location.href = safeHome;
     return null;
   }
 

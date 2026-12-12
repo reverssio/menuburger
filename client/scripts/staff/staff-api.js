@@ -72,11 +72,18 @@ export async function logoutStaff() {
   setCsrfToken("");
 }
 
-export async function changeStaffPassword(newPassword) {
-  return staffFetch("/api/auth/change-password", {
+export async function changeStaffPassword(currentPassword, newPassword) {
+  const data = await staffFetch("/api/auth/change-password", {
     method: "POST",
-    body: JSON.stringify({ newPassword })
+    body: JSON.stringify({ currentPassword, newPassword })
   });
+  if (data?.csrfToken) setCsrfToken(data.csrfToken);
+  return data;
+}
+
+export async function logoutAllStaffSessions() {
+  await staffFetch("/api/auth/logout-all", { method: "POST" });
+  setCsrfToken("");
 }
 
 export const staffApi = {

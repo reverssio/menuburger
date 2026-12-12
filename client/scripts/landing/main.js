@@ -1,9 +1,10 @@
 import { formatPeso } from "/shared/config.js";
 import { fetchBootstrap } from "../core/api.js";
 import { getCartStore } from "../core/cart-store.js";
-import { attachStageParallax } from "../core/motion.js";
+import { attachStageParallax, isReducedMotion } from "../core/motion.js";
 import { initCustomerRouter, registerPageController } from "../core/router-barba.js";
-import { createProductStage, mountOfflineBanner } from "../core/ui-shell.js";
+import { registerLenis } from "../core/scroll-lock.js";
+import { createProductStage, disposeStageCleanups, mountOfflineBanner } from "../core/ui-shell.js";
 import SplitText from "../../vendor/SplitText.js";
 import {
   appState,
@@ -91,14 +92,26 @@ function hydrateContent(root) {
   });
 }
 
-async function hydrateFeaturedShowcase(root) {
-  let featured = null;
-  try {
-    const boot = await fetchBootstrap();
-    featured = boot.featuredItem || null;
-  } catch {
-    featured = null;
+const DEFAULT_FEATURED_ITEM = {
+  id: "mb-b04",
+  code: "N°04",
+  name: "Quadruple Monster Burger",
+  tagline: "Four layers of beef for the ultimate burger lover!",
+  price: 249,
+  stageKind: "burger",
+  isNew: true,
+  image: {
+    sm: "/assets/products/quadruple-monster-sm.webp",
+    lg: "/assets/products/quadruple-monster-lg.webp",
+    smWidth: 300,
+    smHeight: 225,
+    lgWidth: 560,
+    lgHeight: 420,
+    alt: "Quadruple Monster Burger"
   }
+};
+
+function renderFeaturedItem(root, featured) {
   if (!featured) return () => {};
 
   const titleEl = root.querySelector("#featured-title");
@@ -116,6 +129,7 @@ async function hydrateFeaturedShowcase(root) {
     ctaEl.setAttribute("aria-label", `Order ${featured.name}`);
   }
   if (stageSlot) {
+    disposeStageCleanups(stageSlot);
     stageSlot.textContent = "";
     const stage = createProductStage(featured, {
       host: "canvas",
@@ -126,6 +140,19 @@ async function hydrateFeaturedShowcase(root) {
     stageSlot.appendChild(stage);
   }
   return orderSection ? attachStageParallax(orderSection) : () => {};
+}
+
+async function hydrateFeaturedShowcase(root, onUpdated) {
+  let featured = null;
+  try {
+    const boot = await fetchBootstrap();
+    featured = boot.featuredItem || null;
+  } catch {
+    featured = null;
+  }
+  if (!featured) return null;
+  if (typeof onUpdated === "function") onUpdated(featured);
+  return featured;
 }
 
 let activeTeardown = null;
@@ -153,27 +180,50 @@ export function mountLanding(container) {
   resetState();
   window.__burgerReady = false;
   window.__loaderReady = false;
+  let seenSession = false;
+  try {
+    seenSession = sessionStorage.getItem("menuburger_seen") === "1";
+  } catch {
+    seenSession = false;
+  }
   document.documentElement.classList.remove("theme-dark", "is-scrolled", "is-model-unavailable");
+  if (!seenSession) {
+    document.documentElement.classList.add("mb-loader-active");
+  } else {
+    document.documentElement.classList.remove("mb-loader-active");
+    const loaderEl = root.querySelector(".loader");
+    if (loaderEl) loaderEl.style.display = "none";
+  }
   document.documentElement.style.setProperty("--nav-bg", themes.intro.bg);
 
   cleanups.push(mountOfflineBanner());
   hydrateContent(root);
 
-  let parallaxCleanup = () => {};
-  hydrateFeaturedShowcase(root).then((fn) => {
-    if (typeof fn === "function") parallaxCleanup = fn;
+  let disposed = false;
+  let introTl = null;
+  let introRevealed = false;
+  let parallaxCleanup = renderFeaturedItem(root, DEFAULT_FEATURED_ITEM);
+  hydrateFeaturedShowcase(root, (serverFeatured) => {
+    if (disposed || !serverFeatured) return;
+    parallaxCleanup();
+    parallaxCleanup = renderFeaturedItem(root, serverFeatured);
+    if (window.ScrollTrigger) {
+      window.ScrollTrigger.refresh();
+    }
   });
 
   history.scrollRestoration = "manual";
   window.scrollTo(0, 0);
 
   const scene3d = init3DExperience(siteContainer);
-  const isReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const isReduced = isReducedMotion();
 
   const lenis = new window.Lenis({
     lerp: isReduced ? 1 : 0.085,
-    wheelMultiplier: 0.9
+    wheelMultiplier: 0.9,
+    smoothTouch: false
   });
+  const unregisterLenis = registerLenis(lenis);
   lenis.stop();
 
   const syncScrolled = () => {
@@ -289,12 +339,14 @@ export function mountLanding(container) {
   gsap.set(heroSplit.chars, { yPercent: 115 });
 
   const runIntroLanding = () => {
+    if (disposed) return;
     try {
       sessionStorage.setItem("menuburger_seen", "1");
     } catch {}
     const tl = gsap.timeline({
       defaults: { ease: "expo.out" },
       onComplete: () => {
+        if (disposed) return;
         lenis.start();
         const initialHash = window.location.hash;
         if (initialHash && /^#[a-zA-Z0-9_-]+$/.test(initialHash)) {
@@ -305,10 +357,16 @@ export function mountLanding(container) {
         }
       }
     });
+    introTl = tl;
 
     tl.to(root.querySelector(".loader__count span"), { yPercent: -110, duration: isReduced ? 0.01 : 0.5, ease: "power3.in" })
       .to(root.querySelector(".loader"), { clipPath: "inset(0% 0% 100% 0%)", duration: isReduced ? 0.01 : 1.1, ease: "expo.inOut" }, "<0.15")
-      .add("land", "<0.35");
+      .add("land", "<0.35")
+      .call(() => {
+        if (!disposed) {
+          document.documentElement.classList.remove("mb-loader-active");
+        }
+      }, null, "land+=0.15");
 
     [0, 1, 2, 3, 4, 5].forEach((_, idx) => {
       tl.to(
@@ -324,15 +382,24 @@ export function mountLanding(container) {
 
     tl.to(heroSplit.chars, { yPercent: 0, duration: isReduced ? 0.01 : 1.2, stagger: isReduced ? 0 : 0.045 }, "land+=0.35")
       .to(root.querySelectorAll(".hero [data-reveal]"), { autoAlpha: 1, y: 0, duration: isReduced ? 0.01 : 1, stagger: isReduced ? 0 : 0.08 }, "land+=0.8")
+      .call(() => {
+        introRevealed = true;
+      }, null, "land+=0.85")
       .to(appState, { seeds: 1, duration: isReduced ? 0.01 : 2, ease: "power2.out" }, "land+=0.6");
   };
 
-  const loaderCleanup = initLoader({
-    root,
-    onReady: () => {
-      runIntroLanding();
-    }
-  });
+  let loaderCleanup = () => {};
+  if (seenSession) {
+    window.__loaderReady = true;
+    runIntroLanding();
+  } else {
+    loaderCleanup = initLoader({
+      root,
+      onReady: () => {
+        runIntroLanding();
+      }
+    });
+  }
 
   ScrollTrigger.create({
     trigger: root.querySelector("#hero"),
@@ -549,14 +616,14 @@ export function mountLanding(container) {
 
   gsap.from(root.querySelectorAll(".order [data-fade]"), {
     autoAlpha: 0,
-    y: 24,
-    duration: isReduced ? 0.01 : 0.9,
-    stagger: isReduced ? 0 : 0.08,
+    y: 22,
+    duration: isReduced ? 0.01 : 0.75,
+    stagger: isReduced ? 0 : 0.07,
     ease: "expo.out",
     scrollTrigger: {
       trigger: root.querySelector("#order"),
-      start: "top 58%",
-      toggleActions: "play none none reverse"
+      start: "top 88%",
+      once: true
     }
   });
 
@@ -617,43 +684,134 @@ export function mountLanding(container) {
 
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {
+      if (disposed) return;
       heroCharCoords = null;
       ScrollTrigger.refresh();
       updateFinaleChars();
     });
   }
 
-  gsap.utils.toArray(root.querySelectorAll(".magnetic")).forEach((el) => {
+  const heroFootEl = root.querySelector(".hero__foot");
+  const heroCtaEl = root.querySelector(".hero__cta");
+  const heroScrollAnchor = root.querySelector(".hero__scroll");
+  const mobileCtaMql = window.matchMedia("(max-width: 767px) and (min-height: 501px)");
+  let detachHeroCtaListeners = () => {};
+
+  const bindMagnetic = (el, registerCleanup) => {
     const qX = gsap.quickTo(el, "x", { duration: isReduced ? 0.01 : 0.6, ease: "elastic.out(1, 0.4)" });
     const qY = gsap.quickTo(el, "y", { duration: isReduced ? 0.01 : 0.6, ease: "elastic.out(1, 0.4)" });
-    addListener(el, "pointermove", (n) => {
+    const onMove = (n) => {
       const i = el.getBoundingClientRect();
       qX((n.clientX - (i.left + i.width / 2)) * 0.35);
       qY((n.clientY - (i.top + i.height / 2)) * 0.35);
-    });
-    addListener(el, "pointerleave", () => {
+    };
+    const onLeave = () => {
       qX(0);
       qY(0);
+    };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerleave", onLeave);
+    registerCleanup(() => {
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerleave", onLeave);
+      gsap.set(el, { clearProps: "x,y" });
     });
-  });
+  };
 
-  root.querySelectorAll('a[href^="#"]').forEach((anchor) => {
-    addListener(anchor, "click", (e) => {
+  const bindAnchorScroll = (anchor, registerCleanup) => {
+    const onClick = (e) => {
       e.preventDefault();
       const target = anchor.getAttribute("href");
       if (target && lenis) {
         lenis.scrollTo(target, { duration: isReduced ? 0 : 1.6 });
       }
-    });
+    };
+    anchor.addEventListener("click", onClick);
+    registerCleanup(() => anchor.removeEventListener("click", onClick));
+  };
+
+  const syncHeroCta = () => {
+    if (!heroCtaEl || !heroFootEl) return;
+    detachHeroCtaListeners();
+    detachHeroCtaListeners = () => {};
+
+    if (mobileCtaMql.matches) {
+      if (heroCtaEl.isConnected) {
+        heroCtaEl.remove();
+      }
+      heroFootEl.classList.add("is-cta-removed");
+      return;
+    }
+
+    heroFootEl.classList.remove("is-cta-removed");
+    if (!heroCtaEl.isConnected) {
+      if (heroScrollAnchor && heroScrollAnchor.parentNode === heroFootEl) {
+        heroFootEl.insertBefore(heroCtaEl, heroScrollAnchor);
+      } else {
+        heroFootEl.appendChild(heroCtaEl);
+      }
+    }
+    if (introRevealed) {
+      gsap.set(heroCtaEl, { autoAlpha: 1, y: 0 });
+    }
+    const localCleanups = [];
+    const reg = (fn) => localCleanups.push(fn);
+    const ctaLink = heroCtaEl.querySelector("a");
+    if (ctaLink) {
+      if (ctaLink.classList.contains("magnetic")) bindMagnetic(ctaLink, reg);
+      if (ctaLink.getAttribute("href")?.startsWith("#")) bindAnchorScroll(ctaLink, reg);
+    }
+    detachHeroCtaListeners = () => {
+      while (localCleanups.length) {
+        try {
+          localCleanups.pop()();
+        } catch {}
+      }
+    };
+  };
+
+  syncHeroCta();
+  mobileCtaMql.addEventListener("change", syncHeroCta);
+  cleanups.push(() => {
+    mobileCtaMql.removeEventListener("change", syncHeroCta);
+    detachHeroCtaListeners();
+    detachHeroCtaListeners = () => {};
+  });
+
+  gsap.utils.toArray(root.querySelectorAll(".magnetic")).forEach((el) => {
+    if (heroCtaEl && heroCtaEl.contains(el)) return;
+    bindMagnetic(el, (fn) => cleanups.push(fn));
+  });
+
+  root.querySelectorAll('a[href^="#"]').forEach((anchor) => {
+    if (heroCtaEl && heroCtaEl.contains(anchor)) return;
+    bindAnchorScroll(anchor, (fn) => cleanups.push(fn));
   });
 
   activeTeardown = () => {
+    disposed = true;
     if (heroRaf) cancelAnimationFrame(heroRaf);
+    if (introTl) {
+      try {
+        introTl.kill();
+      } catch {}
+      introTl = null;
+    }
     if (typeof loaderCleanup === "function") loaderCleanup();
     parallaxCleanup();
+    disposeStageCleanups(root);
+    unregisterLenis();
     gsap.ticker.remove(tickerCallback);
     ScrollTrigger.removeEventListener("refresh", updateFinaleChars);
     ScrollTrigger.getAll().forEach((t) => t.kill());
+    const splits = [heroSplit, anatomyTitleSplit, ...layerTitleSplits, spinStatementSplit, orderTitleSplit];
+    for (const sp of splits) {
+      if (sp && typeof sp.revert === "function") {
+        try {
+          sp.revert();
+        } catch {}
+      }
+    }
     try {
       lenis.destroy();
     } catch {}
@@ -664,7 +822,7 @@ export function mountLanding(container) {
       } catch {}
     }
     document.body.style.cursor = "";
-    document.documentElement.classList.remove("theme-dark", "is-scrolled");
+    document.documentElement.classList.remove("theme-dark", "is-scrolled", "mb-loader-active");
   };
 
   return unmountLanding;

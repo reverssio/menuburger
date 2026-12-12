@@ -169,7 +169,7 @@ function ensureFilterToolbar() {
       el("h1", { className: "staff-card__title", textContent: "Financial, Tax & Audit Console" }),
       el("p", {
         className: "staff-muted",
-        textContent: "Chain-wide sales reconciliation, 12% VAT & SC/PWD tracking, price change history, and system audit logs."
+        textContent: "Chain-wide sales reconciliation, 12% VAT & promo tracking, price change history, and system audit logs."
       })
     ]),
     el("div", { style: { display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "center" } }, [
@@ -218,7 +218,7 @@ function renderKpis() {
     { label: "Completed Revenue", value: formatPeso(totals.completedRevenuePhp || 0) },
     { label: "Total Discounts Granted", value: formatPeso(totals.discountsPhp || 0) },
     { label: "12% VAT Included", value: formatPeso(totals.vatIncludedPhp || 0) },
-    { label: "SC / PWD Exempt Orders", value: String(totals.scPwdCount || 0) },
+    { label: "Promo Discount Orders", value: String(totals.promoCount || 0) },
     { label: "Approved / Received PO Spend", value: formatPeso(procurement.approvedOrReceivedPhp || 0) }
   ];
 
@@ -372,7 +372,7 @@ function renderSummaryTab() {
     el("div", { className: "staff-card__head" }, [
       el("div", {}, [
         el("h2", { className: "staff-card__title", textContent: "VAT, Discount & Procurement Summary" }),
-        el("p", { className: "staff-muted", textContent: "Promo vs Senior Citizen / PWD VAT-exempt breakdown and procurement expenditure." })
+        el("p", { className: "staff-muted", textContent: "Promotional discount breakdown, 12% VAT output, and procurement expenditure." })
       ])
     ])
   );
@@ -380,10 +380,9 @@ function renderSummaryTab() {
   const taxRows = [
     ["Gross Subtotal (Active Orders)", formatPeso(totals.grossSubtotalPhp || 0), `${totals.activeOrderCount || 0} active orders (${totals.completedOrderCount || 0} completed, ${totals.cancelledOrderCount || 0} cancelled)`],
     ["Delivery Fees Collected", formatPeso(totals.deliveryFeesPhp || 0), "Delivery fulfillment charges"],
-    ["Promo Discount Orders", String(totals.promoCount || 0), "Standard promotional codes (12% VAT inclusive)"],
-    ["SC / PWD VAT-Exempt Orders", String(totals.scPwdCount || 0), "20% statutory discount + 12% VAT exemption"],
-    ["Total Discounts Granted", formatPeso(totals.discountsPhp || 0), "Combined Promo and SC / PWD discounts"],
-    ["12% VAT Included", formatPeso(totals.vatIncludedPhp || 0), "Output VAT across non-exempt active orders"],
+    ["Promo Discount Orders", String(totals.promoCount || 0), "Promotional codes applied (12% VAT inclusive)"],
+    ["Total Discounts Granted", formatPeso(totals.discountsPhp || 0), "Total promotional code discounts"],
+    ["12% VAT Included", formatPeso(totals.vatIncludedPhp || 0), "Output VAT across active orders"],
     ["Net Sales", formatPeso(totals.netSalesPhp || 0), `Completed revenue: ${formatPeso(totals.completedRevenuePhp || 0)}`],
     ["Approved / Received PO Spend", formatPeso(procurement.approvedOrReceivedPhp || 0), `Received POs: ${formatPeso(procurement.receivedPhp || 0)} across ${procurement.totalCount || 0} POs`]
   ].map(([metric, val, detail]) =>
@@ -472,9 +471,7 @@ function renderOrderLedgerTab() {
         ? `${formatPeso(o.discount_amount_php)}${o.discount_code ? ` (${o.discount_code})` : o.discount_type ? ` (${o.discount_type.toUpperCase()})` : ""}`
         : formatPeso(0);
 
-      const vatCell = o.vat_exempt
-        ? el("span", { className: "staff-chip staff-chip--gold", textContent: "VAT-Exempt" })
-        : el("span", { className: "staff-mono", textContent: formatPeso(o.vat_included_php || 0) });
+      const vatCell = el("span", { className: "staff-mono", textContent: formatPeso(o.vat_included_php || 0) });
 
       return el("tr", {}, [
         el("td", { className: "staff-mono", style: { fontWeight: "800" }, textContent: o.order_number }),

@@ -248,7 +248,7 @@ async function renderOverviewTab(panel) {
       makeKpi("Net Sales", formatPeso(totals.netSalesPhp || 0), `Gross subtotal ${formatPeso(totals.grossSubtotalPhp || 0)}`),
       makeKpi("Completed Revenue", formatPeso(totals.completedRevenuePhp || 0), `${totals.completedOrderCount || 0} completed orders`),
       makeKpi("Active / Total Orders", `${totals.activeOrderCount || 0} / ${totals.orderCount || 0}`, `${totals.cancelledOrderCount || 0} cancelled`),
-      makeKpi("Discounts Granted", formatPeso(totals.discountsPhp || 0), `${totals.scPwdCount || 0} SC/PWD · ${totals.promoCount || 0} Promo`),
+      makeKpi("Discounts Granted", formatPeso(totals.discountsPhp || 0), `${totals.promoCount || 0} promo code orders`),
       makeKpi("VAT Included (12%)", formatPeso(totals.vatIncludedPhp || 0), "Philippine VAT inclusive"),
       makeKpi("Delivery Fees", formatPeso(totals.deliveryFeesPhp || 0), "Delivery channel fees"),
       makeKpi("Low Stock Alerts", String(report.lowStockCount || 0), "Ingredients at or below reorder level"),
@@ -303,7 +303,7 @@ async function renderOverviewTab(panel) {
     ]),
     el("section", { className: "staff-card" }, [
       el("h2", { className: "staff-card__title", textContent: "Payment Method Split" }),
-      el("p", { className: "staff-muted", textContent: "Delivery uses Cash; Pick-up accepts Cash or Pay at the Counter." }),
+      el("p", { className: "staff-muted", textContent: "Delivery uses Cash; Pick-up uses Pay at the Counter." }),
       buildTable(["Payment Method", "Orders", "Revenue"], paymentRows)
     ])
   ]);

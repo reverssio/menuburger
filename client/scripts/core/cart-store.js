@@ -12,12 +12,12 @@ import {
   ORDER_TOKENS_STORAGE_KEY,
   ORDER_TYPE_DELIVERY,
   ORDER_TYPE_PICKUP,
-  PAYMENT_METHOD_CASH,
-  PAYMENT_METHOD_COUNTER,
   PREFS_STORAGE_KEY,
-  UNDO_WINDOW_MS
+  UNDO_WINDOW_MS,
+  getFixedPaymentMethod
 } from "/shared/config.js";
 import { computeOrderPricing, normalizePromoCode } from "/shared/discounts.js";
+import { getCustomerAuthState, saveServerCart } from "./customer-auth.js";
 
 function safeStorageGet(key) {
   try {
@@ -80,6 +80,10 @@ export function saveOrderToken(orderNumber, trackingToken) {
   safeStorageSet(ORDER_TOKENS_STORAGE_KEY, JSON.stringify(current.slice(0, MAX_SAVED_ORDER_TOKENS)));
 }
 
+export function clearSavedOrderTokens() {
+  safeStorageRemove(ORDER_TOKENS_STORAGE_KEY);
+}
+
 export function getSavedCustomerPrefs() {
   const raw = safeStorageGet(PREFS_STORAGE_KEY);
   if (!raw) return {};
@@ -124,11 +128,59 @@ function defaultRawCart() {
     branchId: getSelectedBranchId(),
     items: [],
     promoCode: "",
-    seniorPwdType: "",
     orderNote: "",
     orderType: DEFAULT_ORDER_TYPE,
-    paymentMethod: PAYMENT_METHOD_CASH
+    paymentMethod: getFixedPaymentMethod(DEFAULT_ORDER_TYPE),
+    syncedCustomerId: null,
+    dirtyGuest: false
   };
+}
+
+function itemsSignature(items) {
+  if (!Array.isArray(items) || items.length === 0) return "";
+  return items
+    .map((item) => `${item.lineKey}=${item.qty}`)
+    .sort()
+    .join(";");
+}
+
+function sanitizeItemsArray(inputItems) {
+  const seen = new Map();
+  if (!Array.isArray(inputItems)) return [];
+  for (const raw of inputItems) {
+    if (!raw || typeof raw !== "object" || typeof raw.productId !== "string" || !raw.productId.trim()) continue;
+    const productId = raw.productId.trim();
+    const variantId = typeof raw.variantId === "string" ? raw.variantId.trim() : "";
+    const excludedSource = Array.isArray(raw.excludedOptions)
+      ? raw.excludedOptions
+      : Array.isArray(raw.excluded)
+        ? raw.excluded
+        : [];
+    const excludedOptions = [...new Set(excludedSource.map((s) => String(s).trim()).filter(Boolean))].sort();
+    const rawNote = typeof raw.specialRequest === "string"
+      ? raw.specialRequest
+      : typeof raw.note === "string"
+        ? raw.note
+        : "";
+    const specialRequest = rawNote.trim().slice(0, MAX_SPECIAL_REQUEST_LENGTH);
+    const qtyNum = Math.trunc(Number(raw.qty) || 0);
+    if (qtyNum < MIN_QTY) continue;
+    const lineKey = buildLineKey({ productId, variantId, excludedOptions, specialRequest });
+    const prev = seen.get(lineKey);
+    if (prev) {
+      prev.qty = Math.min(MAX_QTY, prev.qty + qtyNum);
+    } else {
+      seen.set(lineKey, {
+        lineKey,
+        productId,
+        variantId,
+        excludedOptions,
+        specialRequest,
+        qty: Math.min(MAX_QTY, qtyNum)
+      });
+    }
+  }
+  return Array.from(seen.values());
 }
 
 function sanitizeRawCart(input) {
@@ -136,49 +188,23 @@ function sanitizeRawCart(input) {
   if (!input || typeof input !== "object") return base;
   const branchId = typeof input.branchId === "string" && /^[a-z0-9_-]+$/.test(input.branchId) ? input.branchId : base.branchId;
   const orderType = input.orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP;
-  let paymentMethod = input.paymentMethod === PAYMENT_METHOD_COUNTER ? PAYMENT_METHOD_COUNTER : PAYMENT_METHOD_CASH;
-  if (orderType === ORDER_TYPE_DELIVERY) paymentMethod = PAYMENT_METHOD_CASH;
+  const paymentMethod = getFixedPaymentMethod(orderType);
 
-  const seen = new Map();
-  if (Array.isArray(input.items)) {
-    for (const raw of input.items) {
-      if (!raw || typeof raw !== "object" || typeof raw.productId !== "string" || !raw.productId.trim()) continue;
-      const productId = raw.productId.trim();
-      const variantId = typeof raw.variantId === "string" ? raw.variantId.trim() : "";
-      const excludedOptions = Array.isArray(raw.excludedOptions)
-        ? [...new Set(raw.excludedOptions.map((s) => String(s).trim()).filter(Boolean))].sort()
-        : [];
-      const specialRequest = typeof raw.specialRequest === "string"
-        ? raw.specialRequest.trim().slice(0, MAX_SPECIAL_REQUEST_LENGTH)
-        : "";
-      const qtyNum = Math.trunc(Number(raw.qty) || 0);
-      if (qtyNum < MIN_QTY) continue;
-      const lineKey = buildLineKey({ productId, variantId, excludedOptions, specialRequest });
-      const prev = seen.get(lineKey);
-      if (prev) {
-        prev.qty = Math.min(MAX_QTY, prev.qty + qtyNum);
-      } else {
-        seen.set(lineKey, {
-          lineKey,
-          productId,
-          variantId,
-          excludedOptions,
-          specialRequest,
-          qty: Math.min(MAX_QTY, qtyNum)
-        });
-      }
-    }
-  }
+  const syncedCustomerId = typeof input.syncedCustomerId === "string" && input.syncedCustomerId.trim()
+    ? input.syncedCustomerId.trim().slice(0, 80)
+    : null;
+  const dirtyGuest = Boolean(input.dirtyGuest);
 
   return {
     version: CART_SCHEMA_VERSION,
     branchId,
-    items: Array.from(seen.values()),
+    items: sanitizeItemsArray(input.items),
     promoCode: normalizePromoCode(input.promoCode || ""),
-    seniorPwdType: input.seniorPwdType === "senior" || input.seniorPwdType === "pwd" ? input.seniorPwdType : "",
     orderNote: typeof input.orderNote === "string" ? input.orderNote.trim().slice(0, MAX_ORDER_NOTE_LENGTH) : "",
     orderType,
-    paymentMethod
+    paymentMethod,
+    syncedCustomerId,
+    dirtyGuest
   };
 }
 
@@ -195,6 +221,7 @@ export function getCartStore() {
   let droppedNotice = null;
   let undoRecord = null;
   let undoTimer = null;
+  let serverSyncTimer = null;
   const listeners = new Set();
 
   let bc = null;
@@ -231,7 +258,53 @@ export function getCartStore() {
     }
   }
 
-  function persist() {
+  function scheduleServerSync() {
+    const auth = getCustomerAuthState();
+    if (!auth.authenticated) return;
+    if (serverSyncTimer) clearTimeout(serverSyncTimer);
+    serverSyncTimer = setTimeout(() => {
+      serverSyncTimer = null;
+      pushToServerNow();
+    }, 450);
+  }
+
+  async function pushToServerNow() {
+    const auth = getCustomerAuthState();
+    if (!auth.authenticated) return;
+    try {
+      await saveServerCart({
+        branchId: raw.branchId || null,
+        items: raw.items.map((item) => ({
+          lineId: item.lineKey,
+          productId: item.productId,
+          variantId: item.variantId || null,
+          excluded: item.excludedOptions || [],
+          note: item.specialRequest || "",
+          qty: item.qty
+        })),
+        promoCode: raw.promoCode || "",
+        orderNote: raw.orderNote || "",
+        orderType: raw.orderType || ORDER_TYPE_PICKUP
+      });
+      if (auth.customer?.id) {
+        raw.syncedCustomerId = auth.customer.id;
+        raw.dirtyGuest = false;
+        safeStorageSet(CART_STORAGE_KEY, JSON.stringify(raw));
+      }
+    } catch {}
+  }
+
+  function persist({ syncServer = true } = {}) {
+    raw.paymentMethod = getFixedPaymentMethod(raw.orderType);
+    if (syncServer) {
+      const auth = getCustomerAuthState();
+      if (auth.authenticated && auth.customer?.id) {
+        raw.syncedCustomerId = auth.customer.id;
+        raw.dirtyGuest = false;
+      } else {
+        raw.dirtyGuest = true;
+      }
+    }
     const ok = safeStorageSet(CART_STORAGE_KEY, JSON.stringify(raw));
     storageBlocked = !ok;
     if (bc) {
@@ -239,6 +312,7 @@ export function getCartStore() {
         bc.postMessage({ type: "cart-updated" });
       } catch {}
     }
+    if (syncServer) scheduleServerSync();
   }
 
   function hydrate() {
@@ -259,6 +333,7 @@ export function getCartStore() {
           lineTotal: 0,
           variantLabel: entry.variantId || "",
           excludedLabels: entry.excludedOptions,
+          optionSummaries: entry.excludedOptions.map((k) => `No ${k}`),
           unavailable: hasCatalog
         });
         continue;
@@ -277,8 +352,25 @@ export function getCartStore() {
         }
       }
 
-      const optionMap = new Map((product.options || []).map((o) => [o.id, o.label]));
-      const excludedLabels = entry.excludedOptions.map((k) => optionMap.get(k) || k);
+      const optionMap = new Map((product.options || []).map((o) => [o.id, o]));
+      const excludedLabels = [];
+      const optionSummaries = [];
+      for (const key of entry.excludedOptions) {
+        const opt = optionMap.get(key);
+        if (opt) {
+          excludedLabels.push(opt.label);
+          if (opt.summaryText) {
+            optionSummaries.push(opt.summaryText);
+          } else if (opt.group === "addin") {
+            optionSummaries.push(`With ${opt.label.toLowerCase()}`);
+          } else {
+            optionSummaries.push(`No ${opt.label.toLowerCase()}`);
+          }
+        } else {
+          excludedLabels.push(key);
+          optionSummaries.push(`No ${key}`);
+        }
+      }
       const lineTotal = unitPrice * entry.qty;
       subtotal += lineTotal;
 
@@ -290,6 +382,7 @@ export function getCartStore() {
         lineTotal,
         variantLabel,
         excludedLabels,
+        optionSummaries,
         unavailable: !product.available || Boolean(product.soldOut)
       });
     }
@@ -302,7 +395,6 @@ export function getCartStore() {
       deliveryFeePhp,
       promo: validatedPromoRule,
       promoCode: raw.promoCode,
-      seniorPwdType: raw.seniorPwdType,
       branchId: raw.branchId
     });
 
@@ -311,9 +403,8 @@ export function getCartStore() {
       branch: catalogBranch,
       items: lines,
       orderType: raw.orderType,
-      paymentMethod: raw.orderType === ORDER_TYPE_DELIVERY ? PAYMENT_METHOD_CASH : raw.paymentMethod,
+      paymentMethod: getFixedPaymentMethod(raw.orderType),
       promoCode: raw.promoCode,
-      seniorPwdType: raw.seniorPwdType,
       orderNote: raw.orderNote,
       storageBlocked,
       droppedNotice,
@@ -341,10 +432,10 @@ export function getCartStore() {
 
     if (branch && raw.branchId && raw.branchId !== branch.id && raw.items.length === 0) {
       raw.branchId = branch.id;
-      persist();
+      persist({ syncServer: false });
     } else if (branch && !raw.branchId) {
       raw.branchId = branch.id;
-      persist();
+      persist({ syncServer: false });
     }
 
     if (catalogItems.size > 0 && raw.items.length > 0 && (!branch || raw.branchId === branch.id)) {
@@ -498,9 +589,9 @@ export function getCartStore() {
     return true;
   }
 
-  function switchBranch(nextBranchId, { clearCart = false } = {}) {
+  function switchBranch(nextBranchId, { clearCart: shouldClear = false } = {}) {
     setSelectedBranchId(nextBranchId);
-    if (clearCart || raw.branchId !== nextBranchId) {
+    if (shouldClear) {
       raw.items = [];
       raw.promoCode = "";
       validatedPromoRule = null;
@@ -512,19 +603,13 @@ export function getCartStore() {
 
   function setOrderType(orderType) {
     raw.orderType = orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP;
-    if (raw.orderType === ORDER_TYPE_DELIVERY) {
-      raw.paymentMethod = PAYMENT_METHOD_CASH;
-    }
+    raw.paymentMethod = getFixedPaymentMethod(raw.orderType);
     persist();
     notify();
   }
 
-  function setPaymentMethod(paymentMethod) {
-    if (raw.orderType === ORDER_TYPE_DELIVERY) {
-      raw.paymentMethod = PAYMENT_METHOD_CASH;
-    } else {
-      raw.paymentMethod = paymentMethod === PAYMENT_METHOD_COUNTER ? PAYMENT_METHOD_COUNTER : PAYMENT_METHOD_CASH;
-    }
+  function setPaymentMethod() {
+    raw.paymentMethod = getFixedPaymentMethod(raw.orderType);
     persist();
     notify();
   }
@@ -538,7 +623,6 @@ export function getCartStore() {
   function applyValidatedPromo(code, promoObj) {
     raw.promoCode = normalizePromoCode(code || "");
     validatedPromoRule = promoObj || null;
-    if (raw.promoCode) raw.seniorPwdType = "";
     persist();
     notify();
   }
@@ -550,30 +634,145 @@ export function getCartStore() {
     notify();
   }
 
-  function setSeniorPwdType(type) {
-    raw.seniorPwdType = type === "senior" || type === "pwd" ? type : "";
-    if (raw.seniorPwdType) {
-      raw.promoCode = "";
-      validatedPromoRule = null;
-    }
-    persist();
-    notify();
-  }
-
   function clearDroppedNotice() {
     droppedNotice = null;
     notify();
   }
 
-  function clearCart({ keepBranch = true } = {}) {
+  function clearCart({ keepBranch = true, syncServer = true } = {}) {
     raw = {
       ...defaultRawCart(),
       branchId: keepBranch ? raw.branchId : null
     };
     validatedPromoRule = null;
     undoRecord = null;
-    persist();
+    persist({ syncServer });
     notify();
+  }
+
+  function applyServerCartSnapshot(serverCart) {
+    if (!serverCart || typeof serverCart !== "object") return;
+    const nextBranch = serverCart.branchId || raw.branchId || getSelectedBranchId();
+    if (nextBranch) setSelectedBranchId(nextBranch);
+    const auth = getCustomerAuthState();
+    raw = sanitizeRawCart({
+      branchId: nextBranch,
+      items: serverCart.items || [],
+      promoCode: serverCart.promoCode || "",
+      orderNote: serverCart.orderNote || "",
+      orderType: serverCart.orderType || ORDER_TYPE_PICKUP,
+      syncedCustomerId: auth.customer?.id || null,
+      dirtyGuest: false
+    });
+    validatedPromoRule = null;
+    persist({ syncServer: false });
+    notify();
+  }
+
+  function reconcileWithAccountCart(serverCart, { preferLocal = false } = {}) {
+    const serverItems = sanitizeItemsArray(serverCart?.items || []);
+    const localItems = raw.items || [];
+    const auth = getCustomerAuthState();
+    const currentCustomerId = auth.customer?.id || null;
+
+    if (serverItems.length === 0 && localItems.length > 0) {
+      raw.syncedCustomerId = currentCustomerId;
+      raw.dirtyGuest = false;
+      persist({ syncServer: false });
+      pushToServerNow();
+      return { action: "pushed-local", conflict: false };
+    }
+    if (localItems.length === 0 && serverItems.length > 0) {
+      applyServerCartSnapshot(serverCart);
+      return { action: "hydrated-server", conflict: false };
+    }
+    if (localItems.length === 0 && serverItems.length === 0) {
+      if (serverCart?.branchId && !raw.branchId) {
+        setSelectedBranchId(serverCart.branchId);
+        raw.branchId = serverCart.branchId;
+      }
+      raw.syncedCustomerId = currentCustomerId;
+      raw.dirtyGuest = false;
+      persist({ syncServer: false });
+      notify();
+      return { action: "empty", conflict: false };
+    }
+
+    const localBranch = raw.branchId || getSelectedBranchId();
+    const serverBranch = serverCart?.branchId || null;
+    const sameAccount = Boolean(currentCustomerId && raw.syncedCustomerId && raw.syncedCustomerId === currentCustomerId);
+
+    if (sameAccount && !raw.dirtyGuest) {
+      applyServerCartSnapshot(serverCart);
+      return { action: "hydrated-same-account", conflict: false };
+    }
+
+    if (
+      (!localBranch || !serverBranch || localBranch === serverBranch) &&
+      itemsSignature(serverItems) === itemsSignature(localItems)
+    ) {
+      applyServerCartSnapshot({
+        ...serverCart,
+        branchId: localBranch || serverBranch,
+        promoCode: raw.promoCode || serverCart?.promoCode || "",
+        orderNote: raw.orderNote || serverCart?.orderNote || ""
+      });
+      return { action: "matched-existing", conflict: false };
+    }
+
+    if (!localBranch || !serverBranch || localBranch === serverBranch) {
+      const mergedMap = new Map();
+      if (sameAccount) {
+        for (const item of serverItems) {
+          mergedMap.set(item.lineKey, { ...item });
+        }
+        for (const item of localItems) {
+          mergedMap.set(item.lineKey, { ...item });
+        }
+      } else {
+        for (const item of [...serverItems, ...localItems]) {
+          const prev = mergedMap.get(item.lineKey);
+          if (prev) {
+            prev.qty = Math.min(MAX_QTY, prev.qty + item.qty);
+          } else {
+            mergedMap.set(item.lineKey, { ...item });
+          }
+        }
+      }
+      raw.branchId = localBranch || serverBranch;
+      if (raw.branchId) setSelectedBranchId(raw.branchId);
+      raw.items = Array.from(mergedMap.values());
+      if (!raw.promoCode && serverCart?.promoCode) {
+        raw.promoCode = normalizePromoCode(serverCart.promoCode);
+      }
+      if (!raw.orderNote && serverCart?.orderNote) {
+        raw.orderNote = String(serverCart.orderNote).trim().slice(0, MAX_ORDER_NOTE_LENGTH);
+      }
+      raw.syncedCustomerId = currentCustomerId;
+      raw.dirtyGuest = false;
+      persist({ syncServer: false });
+      pushToServerNow();
+      notify();
+      return { action: "merged", conflict: false };
+    }
+
+    if (preferLocal) {
+      raw.syncedCustomerId = currentCustomerId;
+      raw.dirtyGuest = false;
+      persist({ syncServer: false });
+      pushToServerNow();
+      return { action: "kept-local", conflict: false };
+    }
+
+    return {
+      action: "conflict",
+      conflict: true,
+      localBranchId: localBranch,
+      localCount: localItems.reduce((s, i) => s + i.qty, 0),
+      serverBranchId: serverBranch,
+      serverCount: serverItems.reduce((s, i) => s + i.qty, 0),
+      serverCart
+    };
   }
 
   function syncFromStorage() {
@@ -601,10 +800,12 @@ export function getCartStore() {
     setOrderNote,
     applyValidatedPromo,
     clearPromo,
-    setSeniorPwdType,
     clearDroppedNotice,
     clearCart,
-    syncFromStorage
+    syncFromStorage,
+    applyServerCartSnapshot,
+    reconcileWithAccountCart,
+    pushToServerNow
   };
   return singletonStore;
 }

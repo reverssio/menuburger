@@ -22,7 +22,7 @@
 
       <div id="login-error" role="alert" aria-live="polite"></div>
 
-      <form id="staff-login-form" style="display:grid;gap:14px;" novalidate>
+      <form id="staff-login-form" class="staff-login-form" novalidate>
         <div class="staff-field">
           <label for="staff-identifier">Username or Email</label>
           <input id="staff-identifier" name="identifier" type="text" class="staff-input" autocomplete="username" required>
@@ -31,7 +31,7 @@
           <label for="staff-password">Password</label>
           <input id="staff-password" name="password" type="password" class="staff-input" autocomplete="current-password" required>
         </div>
-        <button id="staff-login-submit" type="submit" class="staff-btn" style="inline-size:100%;min-block-size:50px;">Sign in to workspace</button>
+        <button id="staff-login-submit" type="submit" class="staff-btn staff-login-submit">Sign in to workspace</button>
       </form>
 
       <p class="staff-muted">Authorized branch and chain personnel only. All sign-in attempts are recorded in the security audit log.</p>

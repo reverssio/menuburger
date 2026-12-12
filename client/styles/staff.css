@@ -550,3 +550,13 @@ button { cursor: pointer; border: 0; background: none; }
   justify-content: flex-end;
   gap: 10px;
 }
+
+.staff-login-form {
+  display: grid;
+  gap: 14px;
+}
+
+.staff-login-submit {
+  inline-size: 100%;
+  min-block-size: 50px;
+}

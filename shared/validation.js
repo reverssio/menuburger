@@ -16,6 +16,16 @@ const NAME_ALLOWED_RE = /^[\p{L}\p{M} .'\u2019-]+$/u;
 const HAS_LETTER_RE = /\p{L}/u;
 const PH_LOCAL_MOBILE_RE = /^09\d{9}$/;
 const PH_INTL_MOBILE_RE = /^\+639\d{9}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function validateEmail(raw) {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!value) return { valid: false, value: "", error: "Enter your email address." };
+  if (value.length > 160 || !EMAIL_RE.test(value)) {
+    return { valid: false, value, error: "Enter a valid email address." };
+  }
+  return { valid: true, value, error: "" };
+}
 
 export function validateCustomerName(raw) {
   const value = typeof raw === "string" ? raw.trim() : "";
@@ -60,7 +70,7 @@ export function validatePaymentMethod(raw, orderType) {
   if (!allowed.includes(value)) {
     const msg = orderType === ORDER_TYPE_DELIVERY
       ? "Delivery orders use Cash payment only."
-      : "Choose Cash or Pay at the Counter for Pick-up.";
+      : "Pick-up orders use Pay at the Counter only.";
     return { valid: false, value: "", error: msg };
   }
   return { valid: true, value, error: "" };
@@ -144,7 +154,11 @@ export function validateCheckoutDetails(details, orderTotal = 0) {
   const mobileRes = validatePhilippineMobile(input.mobile);
   const addressRes = validateDeliveryAddress(input.deliveryAddress, orderType);
   const landmarkRes = validateDeliveryLandmark(input.deliveryLandmark, orderType);
-  const cashRes = validateCashChangeFor(input.cashChangeFor, paymentRes.value, orderTotal);
+  const cashRes = validateCashChangeFor(
+    orderType === ORDER_TYPE_DELIVERY ? input.cashChangeFor : null,
+    paymentRes.value,
+    orderTotal
+  );
   const noteRes = validateOrderNote(input.orderNote);
 
   const errors = {};
@@ -178,17 +192,94 @@ export function validateCheckoutDetails(details, orderTotal = 0) {
       paymentMethod: paymentRes.value,
       customerName: nameRes.value,
       mobile: mobileRes.value,
-      deliveryAddress: addressRes.value,
-      deliveryLandmark: landmarkRes.value,
-      cashChangeFor: cashRes.value,
+      deliveryAddress: orderType === ORDER_TYPE_DELIVERY ? addressRes.value : "",
+      deliveryLandmark: orderType === ORDER_TYPE_DELIVERY ? landmarkRes.value : "",
+      cashChangeFor: orderType === ORDER_TYPE_DELIVERY ? cashRes.value : null,
       orderNote: noteRes.value
     }
   };
 }
 
+export function validateCustomerProfile(input = {}) {
+  const errors = {};
+  const out = {};
+
+  if (input.fullName !== undefined) {
+    const res = validateCustomerName(input.fullName);
+    if (!res.valid) errors.fullName = res.error;
+    else out.fullName = res.value;
+  }
+
+  if (input.contactNumber !== undefined) {
+    const raw = typeof input.contactNumber === "string" ? input.contactNumber.trim() : "";
+    if (!raw) {
+      out.contactNumber = "";
+    } else {
+      const res = validatePhilippineMobile(raw);
+      if (!res.valid) errors.contactNumber = res.error;
+      else out.contactNumber = res.value;
+    }
+  }
+
+  if (input.defaultDeliveryAddress !== undefined) {
+    const raw = typeof input.defaultDeliveryAddress === "string" ? input.defaultDeliveryAddress.trim().replace(/\s+/g, " ") : "";
+    if (!raw) {
+      out.defaultDeliveryAddress = null;
+    } else if (raw.length < 10) {
+      errors.defaultDeliveryAddress = "Include house/unit number, street, barangay, and city (at least 10 characters).";
+    } else if (raw.length > MAX_DELIVERY_ADDRESS_LENGTH) {
+      errors.defaultDeliveryAddress = `Delivery address must be ${MAX_DELIVERY_ADDRESS_LENGTH} characters or fewer.`;
+    } else {
+      out.defaultDeliveryAddress = raw;
+    }
+  }
+
+  if (input.defaultDeliveryLandmark !== undefined) {
+    const raw = typeof input.defaultDeliveryLandmark === "string" ? input.defaultDeliveryLandmark.trim() : "";
+    if (raw.length > MAX_DELIVERY_LANDMARK_LENGTH) {
+      errors.defaultDeliveryLandmark = `Landmark must be ${MAX_DELIVERY_LANDMARK_LENGTH} characters or fewer.`;
+    } else {
+      out.defaultDeliveryLandmark = raw || null;
+    }
+  }
+
+  if (input.preferredBranchId !== undefined) {
+    const raw = input.preferredBranchId === null || input.preferredBranchId === "" ? null : String(input.preferredBranchId).trim();
+    if (raw !== null && !/^[a-z0-9_-]{1,40}$/.test(raw)) {
+      errors.preferredBranchId = "Choose a valid branch.";
+    } else {
+      out.preferredBranchId = raw;
+    }
+  }
+
+  if (input.preferredServiceMode !== undefined) {
+    const raw = String(input.preferredServiceMode || "").trim().toLowerCase();
+    if (!ORDER_TYPES.includes(raw)) {
+      errors.preferredServiceMode = "Choose Delivery or Pick-up.";
+    } else {
+      out.preferredServiceMode = raw;
+    }
+  }
+
+  if (input.reducedMotionPref !== undefined) {
+    const raw = String(input.reducedMotionPref || "").trim().toLowerCase();
+    if (!["system", "reduce", "no-preference"].includes(raw)) {
+      errors.reducedMotionPref = "Choose a valid motion preference.";
+    } else {
+      out.reducedMotionPref = raw;
+    }
+  }
+
+  const firstErrorField = Object.keys(errors)[0] || null;
+  return { valid: !firstErrorField, firstErrorField, errors, normalized: out };
+}
+
 export function validatePasswordPolicy(password) {
   if (typeof password !== "string" || password.length < PASSWORD_MIN_LENGTH) {
     return { valid: false, error: `Password must be at least ${PASSWORD_MIN_LENGTH} characters.` };
+  }
+  if (new TextEncoder().encode(password).length > 72) {
+    return { valid: false, error: "Password must be 72 bytes or fewer." };
   }
   if (/\s/.test(password)) {
     return { valid: false, error: "Password must not contain spaces." };

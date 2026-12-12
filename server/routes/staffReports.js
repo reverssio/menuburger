@@ -1,7 +1,9 @@
-import { select } from "../db/supabase.js";
+import { SESSION_SECRET } from "../config/env.js";
+import { rpc, select } from "../db/supabase.js";
 import { requireStaff } from "../middleware/auth.js";
+import { getClientIp } from "../middleware/rateLimit.js";
 import { applySecurityHeaders } from "../middleware/securityHeaders.js";
-import { escapeCsvCell, sendJson } from "../utils/http.js";
+import { escapeCsvCell, isValidSlugId, sendJson } from "../utils/http.js";
 
 export async function handleStaffReportRoutes(req, res, urlObj) {
   const { pathname, searchParams } = urlObj;
@@ -11,10 +13,14 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "branch_manager", "accountant"] });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const branchParam = !auth.user.branchId ? searchParams.get("branchId") : null;
+    const rawBranch = !auth.user.branchId ? (searchParams.get("branchId") || "").trim() : "";
+    if (rawBranch && !isValidSlugId(rawBranch)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid branchId filter." });
+    }
+    const branchParam = rawBranch || null;
     const orderQuery = branchParam
-      ? `select=id,order_number,branch_id,order_type,payment_method,status,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,vat_exempt,total_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=500`
-      : "select=id,order_number,branch_id,order_type,payment_method,status,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,vat_exempt,total_php,created_at&order=created_at.desc&limit=500";
+      ? `select=id,order_number,branch_id,order_type,payment_method,status,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,total_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=500`
+      : "select=id,order_number,branch_id,order_type,payment_method,status,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,total_php,created_at&order=created_at.desc&limit=500";
     const poQuery = branchParam
       ? `select=id,po_number,branch_id,status,total_cost_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=200`
       : "select=id,po_number,branch_id,status,total_cost_php,created_at&order=created_at.desc&limit=200";
@@ -49,7 +55,6 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
       vatIncludedPhp: activeOrders.reduce((s, o) => s + Number(o.vat_included_php || 0), 0),
       netSalesPhp: activeOrders.reduce((s, o) => s + Number(o.total_php || 0), 0),
       completedRevenuePhp: completedOrders.reduce((s, o) => s + Number(o.total_php || 0), 0),
-      scPwdCount: activeOrders.filter((o) => o.discount_type === "senior" || o.discount_type === "pwd").length,
       promoCount: activeOrders.filter((o) => o.discount_type === "promo").length
     };
 
@@ -115,13 +120,29 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "branch_manager", "accountant"] });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const branchParam = !auth.user.branchId ? searchParams.get("branchId") : null;
+    const rawBranch = !auth.user.branchId ? (searchParams.get("branchId") || "").trim() : "";
+    if (rawBranch && !isValidSlugId(rawBranch)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid branchId filter." });
+    }
+    const branchParam = rawBranch || null;
     const orderQuery = branchParam
-      ? `select=order_number,branch_id,order_type,payment_method,status,customer_name,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,vat_exempt,total_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=1000`
-      : "select=order_number,branch_id,order_type,payment_method,status,customer_name,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,vat_exempt,total_php,created_at&order=created_at.desc&limit=1000";
+      ? `select=order_number,branch_id,order_type,payment_method,status,customer_name,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,total_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=1000`
+      : "select=order_number,branch_id,order_type,payment_method,status,customer_name,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,total_php,created_at&order=created_at.desc&limit=1000";
 
     const ordersRes = await select("orders", orderQuery, auth.token);
     if (!ordersRes.ok) return sendJson(res, 502, { ok: false, error: "Unable to export orders CSV." });
+
+    await rpc("server_record_staff_audit", {
+      p_server_secret: SESSION_SECRET,
+      p_actor_user_id: auth.user.id,
+      p_actor_role: auth.user.roleCode,
+      p_branch_id: branchParam || auth.user.branchId || null,
+      p_event_type: "sales_report_exported",
+      p_target_table: "orders",
+      p_target_id: branchParam || "all",
+      p_details: { rowCount: (ordersRes.data || []).length },
+      p_ip: getClientIp(req)
+    });
 
     const headers = [
       "Order Number",
@@ -136,7 +157,6 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
       "Discount Code",
       "Discount PHP",
       "VAT Included PHP",
-      "VAT Exempt",
       "Total PHP",
       "Placed At"
     ];
@@ -156,7 +176,6 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
           o.discount_code || "",
           o.discount_amount_php,
           o.vat_included_php,
-          o.vat_exempt ? "Yes" : "No",
           o.total_php,
           o.created_at
         ]
@@ -165,7 +184,7 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
       );
     }
 
-    applySecurityHeaders(res, { isHtml: false });
+    applySecurityHeaders(res, { isHtml: false, isStaff: true, req });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="menuburger-sales-report.csv"');
     res.setHeader("Cache-Control", "no-store");

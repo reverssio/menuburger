@@ -31,21 +31,6 @@ function resolveSafeNextUrl() {
   }
 }
 
-function ensureBranchesStylesheet() {
-  const existing = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).some((link) => {
-    try {
-      return new URL(link.href, window.location.origin).pathname === "/styles/branches.css";
-    } catch {
-      return false;
-    }
-  });
-  if (existing) return;
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = "/styles/branches.css";
-  document.head.appendChild(link);
-}
-
 function createCheckeredBand() {
   const band = document.createElement("div");
   band.className = "branch-card__band";
@@ -271,7 +256,7 @@ function createBranchCard(branch, index, { isSelected, onChoose }) {
     createSpecRow({
       iconId: "ico-counter",
       title: "Pick-up",
-      subtitle: "Cash or Pay at the Counter"
+      subtitle: "Pay at the Counter"
     })
   );
 
@@ -319,7 +304,6 @@ function updateCartNotice(noticeEl, cartState, branches) {
 }
 
 async function mountBranchesPage(container) {
-  ensureBranchesStylesheet();
   ensureIconSprite();
 
   let disposed = false;
@@ -447,7 +431,6 @@ async function mountBranchesPage(container) {
 }
 
 async function mountNotFoundPage(container) {
-  ensureBranchesStylesheet();
   ensureIconSprite();
 
   let disposed = false;

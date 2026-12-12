@@ -2,13 +2,15 @@ export const CART_STORAGE_KEY = "menuburger_cart_v3";
 export const PREFS_STORAGE_KEY = "menuburger_prefs_v3";
 export const ORDER_TOKENS_STORAGE_KEY = "menuburger_order_tokens_v3";
 export const BRANCH_STORAGE_KEY = "menuburger_branch_v2";
+export const CUSTOMER_CACHE_ORDERS_KEY = "menuburger_orders_cache_v1";
+export const CUSTOMER_UI_PREFS_KEY = "menuburger_ui_prefs_v1";
+export const CUSTOMER_PROFILE_CACHE_KEY = "menuburger_customer_cache_v1";
 export const BROADCAST_CHANNEL_NAME = "menuburger_sync_v3";
-export const CART_SCHEMA_VERSION = 3;
+export const CART_SCHEMA_VERSION = 4;
 
 export const MIN_QTY = 1;
 export const MAX_QTY = 20;
 export const VAT_RATE_PERCENT = 12;
-export const SC_PWD_DISCOUNT_PERCENT = 20;
 
 export const MAX_SPECIAL_REQUEST_LENGTH = 100;
 export const SPECIAL_REQUEST_COUNTER_SHOW_AT = 75;
@@ -33,7 +35,7 @@ export const PAYMENT_METHOD_COUNTER = "pay_at_counter";
 
 export const PAYMENT_METHODS_BY_TYPE = {
   delivery: [PAYMENT_METHOD_CASH],
-  pickup: [PAYMENT_METHOD_CASH, PAYMENT_METHOD_COUNTER]
+  pickup: [PAYMENT_METHOD_COUNTER]
 };
 
 export const PAYMENT_METHOD_LABELS = {
@@ -60,6 +62,10 @@ export const PASSWORD_MIN_LENGTH = 12;
 export const PASSWORD_HISTORY_DEPTH = 5;
 export const MAX_FAILED_LOGINS = 5;
 export const LOCKOUT_MINUTES = 15;
+
+export function getFixedPaymentMethod(orderType) {
+  return orderType === ORDER_TYPE_DELIVERY ? PAYMENT_METHOD_CASH : PAYMENT_METHOD_COUNTER;
+}
 
 export function formatPeso(amount) {
   const whole = Math.round(Number(amount) || 0);

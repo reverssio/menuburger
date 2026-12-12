@@ -1,6 +1,22 @@
+import { SESSION_SECRET } from "../config/env.js";
 import { insert, patch, rpc, select } from "../db/supabase.js";
 import { requireStaff } from "../middleware/auth.js";
-import { readJsonBody, sendJson } from "../utils/http.js";
+import { getClientIp } from "../middleware/rateLimit.js";
+import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../utils/http.js";
+
+async function auditStaffAction(req, auth, eventType, targetTable, targetId, details = {}) {
+  await rpc("server_record_staff_audit", {
+    p_server_secret: SESSION_SECRET,
+    p_actor_user_id: auth.user.id,
+    p_actor_role: auth.user.roleCode,
+    p_branch_id: auth.user.branchId || null,
+    p_event_type: eventType,
+    p_target_table: targetTable,
+    p_target_id: String(targetId || ""),
+    p_details: details,
+    p_ip: getClientIp(req)
+  });
+}
 
 export async function handleStaffProcurementRoutes(req, res, urlObj) {
   const { pathname } = urlObj;
@@ -40,6 +56,7 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
       auth.token
     );
     if (!created.ok) return sendJson(res, 400, { ok: false, error: "Could not create supplier." });
+    await auditStaffAction(req, auth, "supplier_created", "suppliers", slug, { name });
     return sendJson(res, 201, { ok: true, supplier: created.data?.[0] || null });
   }
 
@@ -57,8 +74,13 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     if (typeof body.address === "string") updates.address = body.address.trim().slice(0, 240) || null;
     if (typeof body.is_active === "boolean") updates.is_active = body.is_active;
 
+    if (Object.keys(updates).length === 0) {
+      return sendJson(res, 400, { ok: false, error: "No valid supplier fields provided." });
+    }
+
     const updated = await patch("suppliers", `id=eq.${encodeURIComponent(supPatchMatch[1])}`, updates, auth.token);
     if (!updated.ok || !updated.data?.length) return sendJson(res, 400, { ok: false, error: "Could not update supplier." });
+    await auditStaffAction(req, auth, "supplier_updated", "suppliers", supPatchMatch[1], { fields: Object.keys(updates) });
     return sendJson(res, 200, { ok: true, supplier: updated.data[0] });
   }
 
@@ -86,53 +108,42 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     const supplierId = String(body.supplierId || "").trim();
     const notes = String(body.notes || "").trim().slice(0, 240);
     const items = Array.isArray(body.items) ? body.items : [];
-    const status = body.approveImmediately ? "approved" : "submitted";
+    const approveImmediately = Boolean(body.approveImmediately);
 
-    if (!branchId || !supplierId || items.length === 0) {
-      return sendJson(res, 400, { ok: false, error: "Branch, supplier, and at least one ingredient line are required." });
+    if (!isValidSlugId(branchId) || !isValidSlugId(supplierId, 60) || items.length === 0 || items.length > 50) {
+      return sendJson(res, 400, { ok: false, error: "Valid branch, supplier, and 1-50 ingredient lines are required." });
     }
 
     const normalizedItems = [];
-    let totalCost = 0;
     for (const line of items) {
       const ingredientId = String(line.ingredientId || "").trim();
       const qty = Number(line.quantity);
       const unitCost = Number(line.unitCostPhp);
-      if (!ingredientId || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(unitCost) || unitCost < 0) {
+      if (!isValidSlugId(ingredientId, 60) || !Number.isFinite(qty) || qty <= 0 || qty > 100000 || !Number.isFinite(unitCost) || unitCost < 0 || unitCost > 1000000) {
         return sendJson(res, 400, { ok: false, error: "Every PO line needs a valid ingredient, positive quantity, and non-negative unit cost." });
       }
-      const lineTotal = Math.round(qty * unitCost * 100) / 100;
-      totalCost += lineTotal;
-      normalizedItems.push({ ingredient_id: ingredientId, quantity: qty, unit_cost_php: unitCost, line_total_php: lineTotal });
+      normalizedItems.push({ ingredientId, quantity: qty, unitCostPhp: unitCost });
     }
 
-    const poNumber = `PO-${new Date().getUTCFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
-    const poCreate = await insert(
-      "purchase_orders",
+    const resRpc = await rpc(
+      "staff_create_purchase_order",
       {
-        po_number: poNumber,
-        branch_id: branchId,
-        supplier_id: supplierId,
-        status,
-        total_cost_php: Math.round(totalCost * 100) / 100,
-        notes: notes || null,
-        created_by: auth.user.id,
-        approved_by: status === "approved" ? auth.user.id : null
+        p_branch_id: branchId,
+        p_supplier_id: supplierId,
+        p_notes: notes,
+        p_approve_immediately: approveImmediately,
+        p_items: normalizedItems
       },
       auth.token
     );
-    if (!poCreate.ok || !poCreate.data?.[0]) {
-      return sendJson(res, 400, { ok: false, error: "Failed to create purchase order." });
+    if (!resRpc.ok) {
+      return sendJson(res, 502, { ok: false, error: "Failed to create purchase order." });
     }
-    const poRow = poCreate.data[0];
-
-    const itemsPayload = normalizedItems.map((l) => ({ ...l, purchase_order_id: poRow.id }));
-    const itemsCreate = await insert("purchase_order_items", itemsPayload, auth.token);
-    if (!itemsCreate.ok) {
-      return sendJson(res, 400, { ok: false, error: "PO header created, but line items failed to save." });
+    if (!resRpc.data?.ok) {
+      const code = resRpc.data?.reason === "forbidden" ? 403 : 400;
+      return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Failed to create purchase order." });
     }
-
-    return sendJson(res, 201, { ok: true, purchaseOrder: { ...poRow, purchase_order_items: itemsCreate.data || [] } });
+    return sendJson(res, 201, { ok: true, purchaseOrder: resRpc.data.purchaseOrder });
   }
 
   const poStatusMatch = pathname.match(/^\/api\/staff\/purchase-orders\/(\d+)\/status$/);
@@ -140,17 +151,25 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "procurement_officer"], requireCsrf: true });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const poId = Number.parseInt(poStatusMatch[1], 10);
+    const poId = parsePositiveInt32(poStatusMatch[1]);
+    if (!poId) return sendJson(res, 400, { ok: false, error: "Invalid purchase order ID." });
+
     const body = await readJsonBody(req);
     const nextStatus = String(body.status || "").trim();
     if (!["submitted", "approved", "cancelled"].includes(nextStatus)) {
       return sendJson(res, 400, { ok: false, error: "Status must be submitted, approved, or cancelled." });
     }
-    const updates = { status: nextStatus };
-    if (nextStatus === "approved") updates.approved_by = auth.user.id;
-    const updated = await patch("purchase_orders", `id=eq.${poId}`, updates, auth.token);
-    if (!updated.ok || !updated.data?.length) return sendJson(res, 400, { ok: false, error: "Could not update PO status." });
-    return sendJson(res, 200, { ok: true, purchaseOrder: updated.data[0] });
+    const resRpc = await rpc(
+      "staff_update_purchase_order_status",
+      { p_po_id: poId, p_next_status: nextStatus },
+      auth.token
+    );
+    if (!resRpc.ok) return sendJson(res, 502, { ok: false, error: "Could not update PO status." });
+    if (!resRpc.data?.ok) {
+      const code = resRpc.data?.reason === "forbidden" ? 403 : 400;
+      return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Could not update PO status." });
+    }
+    return sendJson(res, 200, { ok: true, purchaseOrder: resRpc.data.purchaseOrder });
   }
 
   const poReceiveMatch = pathname.match(/^\/api\/staff\/purchase-orders\/(\d+)\/receive$/);
@@ -161,7 +180,9 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const poId = Number.parseInt(poReceiveMatch[1], 10);
+    const poId = parsePositiveInt32(poReceiveMatch[1]);
+    if (!poId) return sendJson(res, 400, { ok: false, error: "Invalid purchase order ID." });
+
     const resRpc = await rpc("staff_receive_purchase_order", { p_po_id: poId }, auth.token);
     if (!resRpc.ok) return sendJson(res, 502, { ok: false, error: "Failed to receive purchase order." });
     if (!resRpc.data?.ok) {

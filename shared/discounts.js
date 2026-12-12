@@ -1,6 +1,5 @@
 import {
   CURRENCY_SYMBOL,
-  SC_PWD_DISCOUNT_PERCENT,
   VAT_RATE_PERCENT
 } from "./config.js";
 
@@ -64,62 +63,17 @@ export function validatePromoRule(promo, { subtotal = 0, branchId = null, now = 
   };
 }
 
-export function computeSeniorPwdDiscount(subtotal) {
-  const safeSub = Math.max(0, Math.trunc(Number(subtotal) || 0));
-  const vatExemptSales = safeSub / (1 + VAT_RATE_PERCENT / 100);
-  const roundedVatExemptSales = Math.round(vatExemptSales);
-  const netFoodPayable = Math.round(vatExemptSales * (1 - SC_PWD_DISCOUNT_PERCENT / 100));
-  const vatExemption = safeSub - roundedVatExemptSales;
-  const statutoryDiscount = roundedVatExemptSales - netFoodPayable;
-  const totalDiscount = safeSub - netFoodPayable;
-
-  return {
-    subtotal: safeSub,
-    vatExemptSales: roundedVatExemptSales,
-    vatExemption,
-    statutoryDiscount,
-    totalDiscount,
-    netFoodPayable,
-    vatIncluded: 0
-  };
-}
-
 export function computeOrderPricing({
   subtotal = 0,
   deliveryFeePhp = 0,
   promo = null,
   promoCode = "",
-  seniorPwdType = "",
   branchId = null,
   now = new Date()
 } = {}) {
   const safeSub = Math.max(0, Math.trunc(Number(subtotal) || 0));
   const safeFee = Math.max(0, Math.trunc(Number(deliveryFeePhp) || 0));
   const normalizedCode = normalizePromoCode(promoCode || (promo && promo.code) || "");
-  const normalizedScPwd = seniorPwdType === "senior" || seniorPwdType === "pwd" ? seniorPwdType : "";
-
-  if (normalizedScPwd) {
-    const sc = computeSeniorPwdDiscount(safeSub);
-    return {
-      subtotal: safeSub,
-      deliveryFeePhp: safeFee,
-      discountType: normalizedScPwd,
-      discountLabel: normalizedScPwd === "senior"
-        ? `Senior Citizen (${SC_PWD_DISCOUNT_PERCENT}% + VAT-exempt)`
-        : `PWD (${SC_PWD_DISCOUNT_PERCENT}% + VAT-exempt)`,
-      discountCode: "",
-      discountAmount: sc.totalDiscount,
-      vatExemptSales: sc.vatExemptSales,
-      vatExemption: sc.vatExemption,
-      statutoryDiscount: sc.statutoryDiscount,
-      promoWarning: normalizedCode ? "Senior Citizen / PWD discounts cannot be combined with promo codes." : null,
-      vatRatePercent: VAT_RATE_PERCENT,
-      vatIncluded: 0,
-      vatExempt: true,
-      total: sc.netFoodPayable + safeFee,
-      counterVerificationNote: "Senior Citizen / PWD ID verified upon hand-off or counter payment"
-    };
-  }
 
   if (normalizedCode && promo) {
     const res = validatePromoRule(promo, { subtotal: safeSub, branchId, now });
@@ -133,15 +87,10 @@ export function computeOrderPricing({
         discountLabel: promo.label || `Promo (${normalizedCode})`,
         discountCode: normalizedCode,
         discountAmount: res.discountAmount,
-        vatExemptSales: 0,
-        vatExemption: 0,
-        statutoryDiscount: 0,
         promoWarning: null,
         vatRatePercent: VAT_RATE_PERCENT,
         vatIncluded,
-        vatExempt: false,
-        total: netFood + safeFee,
-        counterVerificationNote: null
+        total: netFood + safeFee
       };
     }
     const vatIncluded = Math.round((safeSub * VAT_RATE_PERCENT) / (100 + VAT_RATE_PERCENT));
@@ -152,15 +101,10 @@ export function computeOrderPricing({
       discountLabel: "",
       discountCode: normalizedCode,
       discountAmount: 0,
-      vatExemptSales: 0,
-      vatExemption: 0,
-      statutoryDiscount: 0,
       promoWarning: res.message,
       vatRatePercent: VAT_RATE_PERCENT,
       vatIncluded,
-      vatExempt: false,
-      total: safeSub + safeFee,
-      counterVerificationNote: null
+      total: safeSub + safeFee
     };
   }
 
@@ -172,14 +116,9 @@ export function computeOrderPricing({
     discountLabel: "",
     discountCode: "",
     discountAmount: 0,
-    vatExemptSales: 0,
-    vatExemption: 0,
-    statutoryDiscount: 0,
     promoWarning: null,
     vatRatePercent: VAT_RATE_PERCENT,
     vatIncluded,
-    vatExempt: false,
-    total: safeSub + safeFee,
-    counterVerificationNote: null
+    total: safeSub + safeFee
   };
 }

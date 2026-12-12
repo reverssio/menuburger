@@ -11,6 +11,12 @@ import {
   ORDER_STATUS_LABELS
 } from "/shared/statusFlow.js";
 import {
+  cancelAccountOrder,
+  fetchCustomerOrder,
+  fetchCustomerOrders,
+  initCustomerAuth
+} from "/scripts/core/customer-auth.js";
+import {
   cancelCustomerOrder,
   fetchBranches,
   fetchOrderStatus
@@ -43,7 +49,7 @@ import {
   registerPageController
 } from "/scripts/core/router-barba.js";
 
-const POLL_INTERVAL_MS = 8000;
+const POLL_INTERVAL_MS = 15000;
 
 function formatDateTime(iso) {
   if (!iso) return "";
@@ -133,7 +139,6 @@ function normalizeOrder(raw, fallbackToken = "") {
     subtotalPhp: Number(totalsObj.subtotal ?? raw.subtotalPhp ?? 0) || 0,
     deliveryFeePhp: Number(totalsObj.deliveryFeePhp ?? raw.deliveryFeePhp ?? 0) || 0,
     discountAmountPhp: Number(totalsObj.discountAmount ?? discountObj.amount ?? raw.discountAmountPhp ?? 0) || 0,
-    vatExempt: Boolean(totalsObj.vatExempt ?? discountObj.vatExempt ?? raw.vatExempt ?? false),
     vatIncludedPhp: Number(totalsObj.vatIncluded ?? raw.vatIncludedPhp ?? 0) || 0,
     totalPhp: Number(totalsObj.total ?? raw.totalPhp ?? 0) || 0,
     cancelledReason: raw.cancelledReason || "",
@@ -147,7 +152,7 @@ function getPaymentStatusLabel(order) {
   if (order.paymentStatus === "paid") return "Paid";
   if (order.paymentStatus === "voided" || order.status === "cancelled") return "Voided";
   if (order.orderType === ORDER_TYPE_DELIVERY) return "Cash on Delivery";
-  return order.paymentMethod === "pay_at_counter" ? "Settle at Counter" : "Cash on Pick-up";
+  return "Settle at Counter";
 }
 
 function getStatusBadgeClass(status) {
@@ -694,21 +699,10 @@ function buildReceiptSection(order) {
     addTotalRow(discName, `-${formatPeso(order.discountAmountPhp)}`, "po-total-row--discount");
   }
 
-  if (order.vatExempt) {
-    addTotalRow("VAT Status", "VAT-Exempt");
-  } else {
-    addTotalRow("VAT Included (12%)", formatPeso(order.vatIncludedPhp));
-  }
+  addTotalRow("VAT Included (12%)", formatPeso(order.vatIncludedPhp));
 
   addTotalRow("Total", formatPeso(order.totalPhp), "po-total-row--grand");
   panel.appendChild(totals);
-
-  if (order.vatExempt && (order.discountType === "senior" || order.discountType === "pwd")) {
-    const vatNote = document.createElement("p");
-    vatNote.className = "po-vat-note";
-    vatNote.textContent = "Senior Citizen / PWD ID verified upon hand-off or counter payment.";
-    panel.appendChild(vatNote);
-  }
 
   return panel;
 }
@@ -733,6 +727,7 @@ registerPageController("order-status", {
     let lastSyncedAt = null;
     let showInlineLookup = false;
     let hasAnimatedHero = false;
+    let usingAccountApi = false;
 
     const renderHeader = (activeBranch, branches) => {
       detachHeader();
@@ -792,8 +787,11 @@ registerPageController("order-status", {
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     const navigateToOrder = (orderNum, tokenVal) => {
-      const qs = new URLSearchParams({ order: orderNum, token: tokenVal }).toString();
+      const qs = new URLSearchParams({ order: orderNum }).toString();
       const targetUrl = `/order-status?${qs}`;
+      if (tokenVal) {
+        saveOrderToken(orderNum, tokenVal);
+      }
       if (window.location.pathname === "/order-status") {
         window.history.replaceState(null, "", targetUrl);
         showInlineLookup = false;
@@ -956,7 +954,7 @@ registerPageController("order-status", {
       const syncedStr = lastSyncedAt ? `Updated ${formatClockTime(lastSyncedAt)}` : "Synced";
       syncMeta.textContent = isTerminalStatus(order.status)
         ? `Final status · ${syncedStr}`
-        : `Live updates every 8s · ${syncedStr}`;
+        : `Live updates every 15s · ${syncedStr}`;
       syncBar.appendChild(syncMeta);
 
       const refreshBtn = document.createElement("button");
@@ -1005,7 +1003,9 @@ registerPageController("order-status", {
               danger: true,
               onConfirm: async () => {
                 try {
-                  const res = await cancelCustomerOrder(order.orderNumber, activeToken);
+                  const res = usingAccountApi
+                    ? await cancelAccountOrder(order.orderNumber)
+                    : await cancelCustomerOrder(order.orderNumber, activeToken);
                   if (destroyed) return;
                   if (res && res.ok && res.order) {
                     currentOrder = normalizeOrder(res.order, activeToken);
@@ -1099,16 +1099,21 @@ registerPageController("order-status", {
     };
 
     const refreshOrder = async ({ silent = true } = {}) => {
-      if (destroyed || inFlight || !activeOrderNumber || !activeToken) return;
+      if (destroyed || inFlight || !activeOrderNumber) return;
+      if (!usingAccountApi && !activeToken) return;
       inFlight = true;
       try {
-        const res = await fetchOrderStatus(activeOrderNumber, activeToken);
+        const res = usingAccountApi
+          ? await fetchCustomerOrder(activeOrderNumber)
+          : await fetchOrderStatus(activeOrderNumber, activeToken);
         if (destroyed) return;
         if (res && res.ok && res.order) {
           const prevStatus = currentOrder?.status;
           currentOrder = normalizeOrder(res.order, activeToken);
           lastSyncedAt = new Date();
-          saveOrderToken(currentOrder.orderNumber, currentOrder.trackingToken || activeToken);
+          if (!usingAccountApi && activeToken) {
+            saveOrderToken(currentOrder.orderNumber, currentOrder.trackingToken || activeToken);
+          }
           renderOrderView();
           if (prevStatus && prevStatus !== currentOrder.status) {
             const label = ORDER_STATUS_LABELS[currentOrder.status] || currentOrder.status;
@@ -1131,17 +1136,36 @@ registerPageController("order-status", {
       }
     };
 
-    const loadOrder = async (orderNum, tokenVal) => {
+    const loadOrder = async (orderNum, tokenVal = "", preferAccount = false) => {
       activeOrderNumber = orderNum;
-      activeToken = tokenVal;
+      activeToken = tokenVal || "";
+      usingAccountApi = Boolean(preferAccount && !tokenVal);
       inFlight = true;
       try {
-        const res = await fetchOrderStatus(orderNum, tokenVal);
+        let res = null;
+        if (preferAccount) {
+          try {
+            res = await fetchCustomerOrder(orderNum);
+            usingAccountApi = true;
+          } catch (acctErr) {
+            if (tokenVal) {
+              usingAccountApi = false;
+              res = await fetchOrderStatus(orderNum, tokenVal);
+            } else {
+              throw acctErr;
+            }
+          }
+        } else {
+          usingAccountApi = false;
+          res = await fetchOrderStatus(orderNum, tokenVal);
+        }
         if (destroyed) return;
         if (res && res.ok && res.order) {
           currentOrder = normalizeOrder(res.order, tokenVal);
           lastSyncedAt = new Date();
-          saveOrderToken(currentOrder.orderNumber, currentOrder.trackingToken || tokenVal);
+          if (!usingAccountApi && tokenVal) {
+            saveOrderToken(currentOrder.orderNumber, currentOrder.trackingToken || tokenVal);
+          }
           renderOrderView();
           startPolling();
         } else {
@@ -1159,18 +1183,43 @@ registerPageController("order-status", {
       }
     };
 
+    const auth = await initCustomerAuth();
+    if (destroyed) return () => {};
+
     const params = new URLSearchParams(window.location.search);
     const paramOrder = (params.get("order") || "").trim();
     const paramToken = (params.get("token") || "").trim();
-
     if (paramOrder && paramToken) {
-      await loadOrder(paramOrder, paramToken);
+      saveOrderToken(paramOrder, paramToken);
+      try {
+        window.history.replaceState(null, "", `/order-status?order=${encodeURIComponent(paramOrder)}`);
+      } catch {}
+    }
+    const savedList = getSavedOrderTokens();
+    const storedForParam = paramOrder
+      ? savedList.find((entry) => entry.orderNumber === paramOrder)?.trackingToken || ""
+      : "";
+    const resolvedToken = paramToken || storedForParam;
+
+    if (paramOrder && (resolvedToken || auth.authenticated)) {
+      await loadOrder(paramOrder, resolvedToken, auth.authenticated);
+    } else if (auth.authenticated) {
+      try {
+        const listRes = await fetchCustomerOrders();
+        const latest = Array.isArray(listRes?.orders) ? listRes.orders[0] : null;
+        if (latest?.orderNumber) {
+          await loadOrder(latest.orderNumber, "", true);
+        } else {
+          renderLookupOnly("", paramOrder, resolvedToken);
+        }
+      } catch {
+        renderLookupOnly("", paramOrder, resolvedToken);
+      }
     } else {
-      const saved = getSavedOrderTokens();
-      if (saved.length > 0) {
-        await loadOrder(saved[0].orderNumber, saved[0].trackingToken);
+      if (savedList.length > 0) {
+        await loadOrder(savedList[0].orderNumber, savedList[0].trackingToken, false);
       } else {
-        renderLookupOnly("", paramOrder, paramToken);
+        renderLookupOnly("", paramOrder, resolvedToken);
       }
     }
 

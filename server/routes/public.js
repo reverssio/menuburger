@@ -1,6 +1,8 @@
 import { rpc, select } from "../db/supabase.js";
-import { checkRateLimit } from "../middleware/rateLimit.js";
-import { readJsonBody, sendJson } from "../utils/http.js";
+import { requireCustomer } from "../middleware/customerAuth.js";
+import { consumeRateLimit } from "../middleware/rateLimit.js";
+import { isValidSlugId, readJsonBody, sendJson } from "../utils/http.js";
+import { ORDER_TYPE_PICKUP } from "../../shared/config.js";
 import { validateCheckoutDetails } from "../../shared/validation.js";
 
 function mapBranch(row) {
@@ -15,7 +17,7 @@ function mapBranch(row) {
   };
 }
 
-function normalizeCustomerOrder(raw) {
+export function normalizeCustomerOrder(raw) {
   if (!raw || typeof raw !== "object") return raw;
   const branch = raw.branch || {};
   const customer = raw.customer || {};
@@ -47,7 +49,6 @@ function normalizeCustomerOrder(raw) {
     subtotalPhp: raw.subtotalPhp !== undefined ? raw.subtotalPhp : Number(totals.subtotal || 0),
     deliveryFeePhp: raw.deliveryFeePhp !== undefined ? raw.deliveryFeePhp : Number(totals.deliveryFeePhp || 0),
     discountAmountPhp: raw.discountAmountPhp !== undefined ? raw.discountAmountPhp : Number(totals.discountAmount || 0),
-    vatExempt: raw.vatExempt !== undefined ? raw.vatExempt : Boolean(totals.vatExempt),
     vatIncludedPhp: raw.vatIncludedPhp !== undefined ? raw.vatIncludedPhp : Number(totals.vatIncluded || 0),
     totalPhp: raw.totalPhp !== undefined ? raw.totalPhp : Number(totals.total || 0),
     items
@@ -76,7 +77,8 @@ function mapMenuItem(row, branchEntry, variants, options) {
     .map((o) => ({
       id: o.option_key,
       label: o.label,
-      group: o.option_group
+      group: o.option_type || "removable",
+      summaryText: o.summary_text || ""
     }));
 
   const defaultVariant = itemVariants.find((v) => v.isDefault) || itemVariants[0] || null;
@@ -110,6 +112,113 @@ function mapMenuItem(row, branchEntry, variants, options) {
     },
     sortOrder: Number(row.sort_order) || 0
   };
+}
+
+export async function handlePlaceCustomerOrder(req, res) {
+  const auth = await requireCustomer(req, { requireCsrf: true });
+  if (!auth.ok) {
+    return sendJson(res, auth.status, {
+      ok: false,
+      reason: auth.reason || "auth-required",
+      error: auth.error,
+      message: auth.error
+    });
+  }
+
+  const limit = await consumeRateLimit(req, "orders", { accountKey: auth.customer.id });
+  if (!limit.allowed) {
+    return sendJson(
+      res,
+      limit.status,
+      { ok: false, error: "Too many order attempts. Please wait a moment and try again." },
+      { "Retry-After": String(limit.retryAfterSec) }
+    );
+  }
+
+  const body = await readJsonBody(req);
+  const rawBranchId = typeof body.branchId === "string" ? body.branchId.trim() : "";
+  if (!isValidSlugId(rawBranchId)) {
+    return sendJson(res, 400, { ok: false, reason: "invalid-branch", message: "Choose a valid branch." });
+  }
+  if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 30) {
+    return sendJson(res, 400, { ok: false, reason: "invalid-items", message: "Orders must contain between 1 and 30 item lines." });
+  }
+  if (typeof body.seniorPwdType === "string" && body.seniorPwdType.trim() !== "") {
+    return sendJson(res, 400, {
+      ok: false,
+      reason: "discount-not-supported",
+      message: "Only promo codes are supported for discounts."
+    });
+  }
+
+  const rawType = typeof body.orderType === "string" ? body.orderType.trim().toLowerCase() : "";
+  if (rawType === ORDER_TYPE_PICKUP) {
+    const hasAddr = typeof body.deliveryAddress === "string" && body.deliveryAddress.trim() !== "";
+    const hasLandmark = typeof body.deliveryLandmark === "string" && body.deliveryLandmark.trim() !== "";
+    if (hasAddr || hasLandmark) {
+      return sendJson(res, 400, {
+        ok: false,
+        reason: "invalid-pickup-fields",
+        message: "Delivery address fields are not accepted for Pick-up orders."
+      });
+    }
+  }
+
+  const validation = validateCheckoutDetails(
+    {
+      orderType: body.orderType,
+      paymentMethod: body.paymentMethod,
+      customerName: body.customerName,
+      mobile: body.customerMobile || body.mobile,
+      deliveryAddress: body.deliveryAddress,
+      deliveryLandmark: body.deliveryLandmark,
+      cashChangeFor: body.cashChangeFor,
+      orderNote: body.orderNote
+    },
+    0
+  );
+  if (!validation.valid) {
+    return sendJson(res, 400, {
+      ok: false,
+      reason: "validation-error",
+      errors: validation.errors,
+      firstErrorField: validation.firstErrorField,
+      message: validation.errors[validation.firstErrorField] || "Check your checkout details."
+    });
+  }
+
+  const sanitizedPayload = {
+    idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim().slice(0, 80) : "",
+    branchId: typeof body.branchId === "string" ? body.branchId.trim() : "",
+    orderType: validation.normalized.orderType,
+    paymentMethod: validation.normalized.paymentMethod,
+    customerName: validation.normalized.customerName,
+    customerMobile: validation.normalized.mobile,
+    deliveryAddress: validation.normalized.deliveryAddress,
+    deliveryLandmark: validation.normalized.deliveryLandmark,
+    cashChangeFor: validation.normalized.cashChangeFor,
+    orderNote: validation.normalized.orderNote,
+    promoCode: typeof body.promoCode === "string" ? body.promoCode.trim().toUpperCase() : "",
+    items: Array.isArray(body.items) ? body.items : []
+  };
+
+  const rpcRes = await rpc("place_customer_order", { p_payload: sanitizedPayload }, auth.token);
+  if (!rpcRes.ok) {
+    return sendJson(res, 502, { ok: false, message: "Could not submit order to database." });
+  }
+  if (!rpcRes.data?.ok) {
+    return sendJson(res, 400, rpcRes.data);
+  }
+  const order = normalizeCustomerOrder(rpcRes.data.order);
+  const responsePayload = {
+    ok: true,
+    orderNumber: order.orderNumber,
+    order
+  };
+  if (order.trackingToken) {
+    responsePayload.trackingToken = order.trackingToken;
+  }
+  return sendJson(res, 201, responsePayload);
 }
 
 export async function handlePublicRoutes(req, res, urlObj) {
@@ -186,13 +295,23 @@ export async function handlePublicRoutes(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/public/discounts/validate") {
+    const limit = await consumeRateLimit(req, "promo");
+    if (!limit.allowed) {
+      return sendJson(
+        res,
+        limit.status,
+        { ok: false, error: "Too many promo checks. Wait a moment before trying again." },
+        { "Retry-After": String(limit.retryAfterSec) }
+      );
+    }
     const body = await readJsonBody(req);
-    const code = typeof body.code === "string" ? body.code.trim() : "";
-    const branchId = typeof body.branchId === "string" ? body.branchId.trim() : null;
-    const subtotal = Math.max(0, Math.trunc(Number(body.subtotal) || 0));
+    const code = typeof body.code === "string" ? body.code.trim().slice(0, 40) : "";
+    const rawBranch = typeof body.branchId === "string" ? body.branchId.trim() : "";
+    const branchId = rawBranch && isValidSlugId(rawBranch) ? rawBranch : null;
+    const subtotal = Math.max(0, Math.min(10000000, Math.trunc(Number(body.subtotal) || 0)));
     const rpcRes = await rpc("validate_promo_public", {
       p_code: code,
-      p_branch_id: branchId || null,
+      p_branch_id: branchId,
       p_subtotal: subtotal
     });
     if (!rpcRes.ok) {
@@ -202,75 +321,50 @@ export async function handlePublicRoutes(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/public/orders") {
-    const limit = checkRateLimit(req, "orders");
+    return await handlePlaceCustomerOrder(req, res);
+  }
+
+  if (method === "POST" && pathname === "/api/public/orders/track") {
+    const limit = await consumeRateLimit(req, "track");
     if (!limit.allowed) {
       return sendJson(
         res,
-        429,
-        { ok: false, error: "Too many order attempts. Please wait a moment and try again." },
+        limit.status,
+        { ok: false, message: "Too many tracking requests. Wait a moment before retrying." },
         { "Retry-After": String(limit.retryAfterSec) }
       );
     }
-
     const body = await readJsonBody(req);
-    const validation = validateCheckoutDetails(
-      {
-        orderType: body.orderType,
-        paymentMethod: body.paymentMethod,
-        customerName: body.customerName,
-        mobile: body.customerMobile || body.mobile,
-        deliveryAddress: body.deliveryAddress,
-        deliveryLandmark: body.deliveryLandmark,
-        cashChangeFor: body.cashChangeFor,
-        orderNote: body.orderNote
-      },
-      0
-    );
-    if (!validation.valid) {
-      return sendJson(res, 400, {
-        ok: false,
-        reason: "validation-error",
-        errors: validation.errors,
-        firstErrorField: validation.firstErrorField,
-        message: validation.errors[validation.firstErrorField] || "Check your checkout details."
-      });
+    const orderNumber = typeof body.orderNumber === "string" ? body.orderNumber.trim().slice(0, 40) : "";
+    const token = typeof body.trackingToken === "string" ? body.trackingToken.trim().slice(0, 120) : "";
+    if (!orderNumber || !token || !/^[A-Za-z0-9-]+$/.test(orderNumber)) {
+      return sendJson(res, 404, { ok: false, reason: "not-found", message: "Order not found." });
     }
-
-    const sanitizedPayload = {
-      idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim().slice(0, 80) : "",
-      branchId: typeof body.branchId === "string" ? body.branchId.trim() : "",
-      orderType: validation.normalized.orderType,
-      paymentMethod: validation.normalized.paymentMethod,
-      customerName: validation.normalized.customerName,
-      customerMobile: validation.normalized.mobile,
-      deliveryAddress: validation.normalized.deliveryAddress,
-      deliveryLandmark: validation.normalized.deliveryLandmark,
-      cashChangeFor: validation.normalized.cashChangeFor,
-      orderNote: validation.normalized.orderNote,
-      promoCode: typeof body.promoCode === "string" ? body.promoCode.trim().toUpperCase() : "",
-      seniorPwdType: body.seniorPwdType === "senior" || body.seniorPwdType === "pwd" ? body.seniorPwdType : "",
-      items: Array.isArray(body.items) ? body.items : []
-    };
-
-    const rpcRes = await rpc("place_customer_order", { p_payload: sanitizedPayload });
+    const rpcRes = await rpc("get_customer_order", {
+      p_order_number: orderNumber,
+      p_tracking_token: token
+    });
     if (!rpcRes.ok) {
-      return sendJson(res, 502, { ok: false, message: "Could not submit order to database." });
+      return sendJson(res, 502, { ok: false, message: "Unable to load order." });
     }
     if (!rpcRes.data?.ok) {
-      return sendJson(res, 400, rpcRes.data);
+      return sendJson(res, 404, { ok: false, reason: "not-found", message: "Order not found." });
     }
-    const order = normalizeCustomerOrder(rpcRes.data.order);
-    return sendJson(res, 201, {
-      ok: true,
-      orderNumber: order.orderNumber,
-      trackingToken: order.trackingToken,
-      order
-    });
+    return sendJson(res, 200, { ok: true, order: normalizeCustomerOrder(rpcRes.data.order) });
   }
 
   if (method === "POST" && pathname === "/api/public/orders/lookup") {
     const body = await readJsonBody(req);
     const tokens = Array.isArray(body.tokens) ? body.tokens.slice(0, 20) : [];
+    const limit = await consumeRateLimit(req, "track", { cost: Math.max(1, tokens.length) });
+    if (!limit.allowed) {
+      return sendJson(
+        res,
+        limit.status,
+        { ok: false, orders: [], error: "Too many lookup requests. Wait a moment." },
+        { "Retry-After": String(limit.retryAfterSec) }
+      );
+    }
     const rpcRes = await rpc("get_customer_orders_by_tokens", { p_tokens: tokens });
     if (!rpcRes.ok) {
       return sendJson(res, 502, { ok: false, orders: [] });
@@ -281,6 +375,15 @@ export async function handlePublicRoutes(req, res, urlObj) {
 
   const orderStatusMatch = pathname.match(/^\/api\/public\/orders\/([A-Za-z0-9-]+)$/);
   if (method === "GET" && orderStatusMatch) {
+    const limit = await consumeRateLimit(req, "track");
+    if (!limit.allowed) {
+      return sendJson(
+        res,
+        limit.status,
+        { ok: false, message: "Too many tracking requests. Wait a moment before retrying." },
+        { "Retry-After": String(limit.retryAfterSec) }
+      );
+    }
     const orderNumber = orderStatusMatch[1];
     const token = (searchParams.get("token") || "").trim();
     if (!token) {
@@ -301,6 +404,15 @@ export async function handlePublicRoutes(req, res, urlObj) {
 
   const cancelMatch = pathname.match(/^\/api\/public\/orders\/([A-Za-z0-9-]+)\/cancel$/);
   if (method === "POST" && cancelMatch) {
+    const limit = await consumeRateLimit(req, "track");
+    if (!limit.allowed) {
+      return sendJson(
+        res,
+        limit.status,
+        { ok: false, message: "Too many requests. Wait a moment before retrying." },
+        { "Retry-After": String(limit.retryAfterSec) }
+      );
+    }
     const orderNumber = cancelMatch[1];
     const body = await readJsonBody(req);
     const token = typeof body.trackingToken === "string" ? body.trackingToken.trim() : "";

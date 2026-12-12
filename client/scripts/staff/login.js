@@ -8,10 +8,14 @@ if (brandHost) {
   brandHost.appendChild(createIcon("icon-mb-symbol", { size: 42 }));
 }
 
+function safeStaffHome(candidate) {
+  return typeof candidate === "string" && candidate.startsWith("/staff/") ? candidate : "/staff/login";
+}
+
 fetchAuthMe()
   .then((me) => {
     if (me.authenticated && me.user?.homePath) {
-      window.location.href = me.user.homePath;
+      window.location.href = safeStaffHome(me.user.homePath);
     }
   })
   .catch(() => {});
@@ -47,7 +51,7 @@ form?.addEventListener("submit", async (ev) => {
   submitBtn.textContent = "Verifying credentials...";
   try {
     const res = await loginStaff(identifier, password);
-    window.location.href = res.homePath || "/staff/login";
+    window.location.href = safeStaffHome(res.homePath);
   } catch (err) {
     showError(err.message || "Sign-in failed.");
     submitBtn.disabled = false;

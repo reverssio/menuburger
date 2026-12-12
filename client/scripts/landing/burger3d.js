@@ -112,7 +112,7 @@ function getTargetDpr(mult = 1, w = window.innerWidth, h = window.innerHeight) {
 export function init3DExperience(container) {
   const scene = new THREE.Scene();
 
-  let webglContainer = document.querySelector(".webgl");
+  let webglContainer = container ? container.querySelector(".webgl") : document.querySelector(".webgl");
   if (!webglContainer) {
     webglContainer = document.createElement("div");
     webglContainer.className = "webgl";
@@ -671,7 +671,15 @@ export function init3DExperience(container) {
           }
         }
       });
+      if (renderer.renderLists && typeof renderer.renderLists.dispose === "function") {
+        renderer.renderLists.dispose();
+      }
       renderer.dispose();
+      if (typeof renderer.forceContextLoss === "function") {
+        try {
+          renderer.forceContextLoss();
+        } catch {}
+      }
       if (webglContainer) webglContainer.innerHTML = "";
       window.__burgerReady = false;
       window.__loaderReady = false;

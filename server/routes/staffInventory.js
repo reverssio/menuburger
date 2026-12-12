@@ -1,6 +1,6 @@
 import { rpc, select } from "../db/supabase.js";
 import { requireStaff } from "../middleware/auth.js";
-import { readJsonBody, sendJson } from "../utils/http.js";
+import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../utils/http.js";
 
 export async function handleStaffInventoryRoutes(req, res, urlObj) {
   const { pathname, searchParams } = urlObj;
@@ -12,7 +12,11 @@ export async function handleStaffInventoryRoutes(req, res, urlObj) {
     });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const branchParam = !auth.user.branchId ? searchParams.get("branchId") : null;
+    const rawBranch = !auth.user.branchId ? (searchParams.get("branchId") || "").trim() : "";
+    if (rawBranch && !isValidSlugId(rawBranch)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid branchId filter." });
+    }
+    const branchParam = rawBranch || null;
     const invFilter = branchParam
       ? `select=*,ingredients(*)&branch_id=eq.${encodeURIComponent(branchParam)}&order=ingredient_id.asc`
       : "select=*,ingredients(*)&order=branch_id.asc,ingredient_id.asc";
@@ -60,10 +64,10 @@ export async function handleStaffInventoryRoutes(req, res, urlObj) {
     const branchId = auth.user.branchId || String(body.branchId || "").trim();
     const ingredientId = String(body.ingredientId || "").trim();
     const deltaQty = Number(body.deltaQty);
-    const reason = String(body.reason || "").trim();
+    const reason = String(body.reason || "").trim().slice(0, 240);
 
-    if (!branchId || !ingredientId || !Number.isFinite(deltaQty) || deltaQty === 0) {
-      return sendJson(res, 400, { ok: false, error: "Branch, ingredient, and a non-zero quantity delta are required." });
+    if (!isValidSlugId(branchId) || !isValidSlugId(ingredientId, 60) || !Number.isFinite(deltaQty) || deltaQty === 0 || Math.abs(deltaQty) > 100000) {
+      return sendJson(res, 400, { ok: false, error: "Valid branch, ingredient, and a non-zero quantity delta are required." });
     }
     if (reason.length < 4) {
       return sendJson(res, 400, { ok: false, error: "A clear reason (at least 4 characters) is required for every inventory adjustment." });
@@ -100,7 +104,10 @@ export async function handleStaffInventoryRoutes(req, res, urlObj) {
     });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const adjId = Number.parseInt(reviewMatch[1], 10);
+    const adjId = parsePositiveInt32(reviewMatch[1]);
+    if (!adjId) {
+      return sendJson(res, 400, { ok: false, error: "Invalid adjustment ID." });
+    }
     const body = await readJsonBody(req);
     const decision = body.decision === "approved" || body.decision === "rejected" ? body.decision : "";
     const notes = typeof body.notes === "string" ? body.notes.trim().slice(0, 240) : "";

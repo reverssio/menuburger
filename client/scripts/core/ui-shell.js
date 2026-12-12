@@ -1,44 +1,76 @@
 import { formatPeso } from "/shared/config.js";
+import {
+  claimGuestOrders,
+  fetchServerCart,
+  getCustomerAuthState,
+  subscribeCustomerAuth
+} from "./customer-auth.js";
+import { clearSavedOrderTokens, getSavedOrderTokens } from "./cart-store.js";
 import { createIcon, createNewStickerSvg, ensureIconSprite } from "./icons.js";
 import { animateNewSticker, animateNumberTick, animateSheetDrag, isReducedMotion } from "./motion.js";
+import { acquireScrollLock, registerOverlay } from "./scroll-lock.js";
+
+const stageCleanups = new WeakMap();
+
+export function disposeStageCleanups(rootEl) {
+  if (!rootEl || typeof rootEl.querySelectorAll !== "function") return;
+  for (const stage of rootEl.querySelectorAll(".flame-stage")) {
+    const fn = stageCleanups.get(stage);
+    if (typeof fn === "function") {
+      try {
+        fn();
+      } catch {}
+      stageCleanups.delete(stage);
+    }
+  }
+}
+
+const SLAB_TONES = ["gold", "flame", "grill", "crimson"];
+
+function resolveSlabTone(product, explicitTone = "") {
+  if (explicitTone && SLAB_TONES.includes(explicitTone)) return explicitTone;
+  const cat = String(product?.category || "").toLowerCase();
+  if (cat === "combos") return "flame";
+  if (cat === "drinks") return "grill";
+  const key = String(product?.id || product?.code || product?.name || "");
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return SLAB_TONES[hash % SLAB_TONES.length];
+}
 
 export function createProductStage(product, opts = {}) {
   const {
     host = "canvas",
     size = "card",
     showNewSticker = false,
-    lazy = true
+    lazy = true,
+    tone = ""
   } = opts;
 
+  const meta = product?.image || {};
   const stage = document.createElement("div");
   const kind = product?.stageKind || (product?.category === "drinks" ? "drink" : product?.category === "combos" ? "combo" : "burger");
+  const slabTone = resolveSlabTone(product, tone);
   stage.className = [
     "flame-stage",
     `flame-stage--${size}`,
     `flame-stage--${kind}`,
+    `flame-stage--tone-${slabTone}`,
     host === "sheet" ? "flame-stage--on-sheet" : "",
+    meta.hasBakedShadow ? "flame-stage--baked-shadow" : "",
     product?.soldOut ? "is-soldout" : ""
   ]
     .filter(Boolean)
     .join(" ");
 
-  const band = document.createElement("div");
-  band.className = "flame-stage__band";
-  band.setAttribute("aria-hidden", "true");
+  const halo = document.createElement("div");
+  halo.className = "flame-stage__halo";
+  halo.setAttribute("aria-hidden", "true");
+  stage.appendChild(halo);
 
-  const topTier = document.createElement("div");
-  topTier.className = "flame-stage__tier flame-stage__tier--top";
-  const bottomTier = document.createElement("div");
-  bottomTier.className = "flame-stage__tier flame-stage__tier--bottom";
-  for (let i = 0; i < 6; i += 1) {
-    topTier.appendChild(document.createElement("span"));
-    bottomTier.appendChild(document.createElement("span"));
-  }
-  band.appendChild(topTier);
-  band.appendChild(bottomTier);
-  stage.appendChild(band);
-
-  if (product?.code) {
+  if (product?.code && size !== "row" && size !== "upsell") {
     const code = document.createElement("span");
     code.className = "flame-stage__code";
     code.textContent = product.code;
@@ -48,7 +80,6 @@ export function createProductStage(product, opts = {}) {
   const shadow = document.createElement("div");
   shadow.className = "flame-stage__shadow";
   shadow.setAttribute("aria-hidden", "true");
-  const meta = product?.image || {};
   if (meta.shadowWidth) shadow.style.setProperty("--shadow-w", `${meta.shadowWidth}%`);
   stage.appendChild(shadow);
 
@@ -59,27 +90,38 @@ export function createProductStage(product, opts = {}) {
   const srcLg = meta.lg || srcSm;
   img.src = useLarge ? srcLg : srcSm;
   if (srcSm && srcLg && srcSm !== srcLg) {
-    const wSm = meta.smWidth || 280;
-    const wLg = meta.lgWidth || 520;
+    const wSm = meta.smWidth || 300;
+    const wLg = meta.lgWidth || 560;
     img.srcset = `${srcSm} ${wSm}w, ${srcLg} ${wLg}w`;
     img.sizes = useLarge ? "(max-width: 720px) 84vw, 460px" : "(max-width: 720px) 44vw, 280px";
   }
-  img.width = useLarge ? (meta.lgWidth || 520) : (meta.smWidth || 280);
-  img.height = useLarge ? (meta.lgHeight || 500) : (meta.smHeight || 270);
+  img.width = useLarge ? (meta.lgWidth || 560) : (meta.smWidth || 300);
+  img.height = useLarge ? (meta.lgHeight || 420) : (meta.smHeight || 225);
   img.alt = meta.alt || product?.name || "MenuBurger item";
   img.decoding = "async";
   if (lazy && !useLarge) img.loading = "lazy";
   if (meta.scale && meta.scale !== 1) img.style.setProperty("--img-scale", String(meta.scale));
   if (meta.offsetX) img.style.setProperty("--img-offset-x", `${meta.offsetX}%`);
   if (meta.offsetY) img.style.setProperty("--img-offset-y", `${meta.offsetY}px`);
+  img.addEventListener("error", () => {
+    if (img.dataset.fallbackApplied) return;
+    img.dataset.fallbackApplied = "1";
+    img.hidden = true;
+    const fallback = document.createElement("div");
+    fallback.className = "flame-stage__fallback";
+    fallback.setAttribute("aria-hidden", "true");
+    fallback.appendChild(createIcon("icon-mb-symbol", { size: 52 }));
+    stage.appendChild(fallback);
+  });
   stage.appendChild(img);
 
-  if (showNewSticker || product?.isNew) {
+  if ((showNewSticker || product?.isNew) && size !== "row" && size !== "upsell") {
     const stickerWrap = document.createElement("div");
     stickerWrap.className = "flame-stage__sticker";
     stickerWrap.appendChild(createNewStickerSvg("mb-new-sticker"));
     stage.appendChild(stickerWrap);
-    animateNewSticker(stickerWrap);
+    const cleanupSticker = animateNewSticker(stickerWrap);
+    stageCleanups.set(stage, cleanupSticker);
   }
 
   if (product?.soldOut) {
@@ -166,6 +208,14 @@ export function showToast(message, { actionLabel = "", onAction = null, duration
   };
 }
 
+function getFocusableElements(container) {
+  return Array.from(
+    container.querySelectorAll(
+      'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+}
+
 export function openSheet({ title = "", contentNode = null, footerNode = null, onClose = null, maxWidth = 560 } = {}) {
   ensureIconSprite();
   const prevFocus = document.activeElement;
@@ -173,11 +223,13 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
   backdrop.className = "mb-sheet-backdrop";
   backdrop.setAttribute("role", "dialog");
   backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("data-lenis-prevent", "");
   if (title) backdrop.setAttribute("aria-label", title);
 
   const sheet = document.createElement("div");
   sheet.className = "mb-sheet";
   sheet.style.maxInlineSize = `${maxWidth}px`;
+  sheet.setAttribute("data-lenis-prevent", "");
 
   const handle = document.createElement("div");
   handle.className = "mb-sheet__handle";
@@ -199,6 +251,8 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
 
   const body = document.createElement("div");
   body.className = "mb-sheet__body";
+  body.setAttribute("tabindex", "0");
+  body.setAttribute("data-lenis-prevent", "");
   if (contentNode) body.appendChild(contentNode);
   sheet.appendChild(body);
 
@@ -212,20 +266,22 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
   backdrop.appendChild(sheet);
   document.body.appendChild(backdrop);
 
-  const prevOverflow = document.body.style.overflow;
-  document.body.style.overflow = "hidden";
+  const releaseScrollLock = acquireScrollLock({ rootEl: backdrop, scrollEl: body });
 
   let closed = false;
   let detachDrag = () => {};
+  let unregisterOverlay = () => {};
 
-  const close = () => {
+  const close = ({ skipRestoreScroll = false } = {}) => {
     if (closed) return;
     closed = true;
+    unregisterOverlay();
     detachDrag();
     window.removeEventListener("keydown", onKeyDown);
-    document.body.style.overflow = prevOverflow;
+    disposeStageCleanups(backdrop);
     backdrop.remove();
-    if (prevFocus && typeof prevFocus.focus === "function") {
+    releaseScrollLock({ restoreScroll: !skipRestoreScroll });
+    if (!skipRestoreScroll && prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
       try {
         prevFocus.focus();
       } catch {}
@@ -233,19 +289,35 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
     if (typeof onClose === "function") onClose();
   };
 
+  unregisterOverlay = registerOverlay(close);
+
   const onKeyDown = (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       close();
+      return;
+    }
+    if (e.key === "Tab") {
+      const focusables = getFocusableElements(sheet);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   };
 
-  closeBtn.addEventListener("click", close);
+  closeBtn.addEventListener("click", () => close());
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) close();
   });
   window.addEventListener("keydown", onKeyDown);
-  detachDrag = animateSheetDrag(sheet, handle, close);
+  detachDrag = animateSheetDrag(sheet, handle, () => close());
 
   if (!isReducedMotion() && window.gsap) {
     window.gsap.fromTo(backdrop, { opacity: 0 }, { opacity: 1, duration: 0.22, ease: "power2.out" });
@@ -259,17 +331,12 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
 export function openConfirmSheet({ title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm }) {
   const wrap = document.createElement("div");
   const p = document.createElement("p");
-  p.style.lineHeight = "1.55";
-  p.style.fontWeight = "600";
-  p.style.color = "var(--cart-ink-muted)";
+  p.className = "mb-confirm-copy";
   p.textContent = message;
   wrap.appendChild(p);
 
   const foot = document.createElement("div");
-  foot.style.display = "flex";
-  foot.style.justifyContent = "flex-end";
-  foot.style.gap = "10px";
-  foot.style.inlineSize = "100%";
+  foot.className = "mb-sheet-actions";
 
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
@@ -285,7 +352,7 @@ export function openConfirmSheet({ title, message, confirmLabel = "Confirm", can
   foot.appendChild(okBtn);
 
   const sheetApi = openSheet({ title, contentNode: wrap, footerNode: foot, maxWidth: 440 });
-  cancelBtn.addEventListener("click", sheetApi.close);
+  cancelBtn.addEventListener("click", () => sheetApi.close());
   okBtn.addEventListener("click", async () => {
     okBtn.disabled = true;
     try {
@@ -301,14 +368,13 @@ export function openConfirmSheet({ title, message, confirmLabel = "Confirm", can
 export function openBranchInfoSheet(branch, onSwitchClick = null) {
   if (!branch) return null;
   const wrap = document.createElement("div");
-  wrap.style.display = "grid";
-  wrap.style.gap = "14px";
+  wrap.className = "mb-info-stack";
 
   const rows = [
     { label: "Branch", value: branch.name },
     { label: "Address", value: branch.address },
     ...(branch.phone ? [{ label: "Contact", value: branch.phone }] : []),
-    { label: "Order Modes", value: "Delivery (Cash) · Pick-up (Cash or Pay at the Counter)" },
+    { label: "Order Modes", value: "Delivery (Cash) · Pick-up (Pay at the Counter)" },
     {
       label: "Delivery Fee",
       value: branch.deliveryFeePhp > 0 ? formatPeso(branch.deliveryFeePhp) : `${formatPeso(0)} (No delivery charge)`
@@ -317,20 +383,12 @@ export function openBranchInfoSheet(branch, onSwitchClick = null) {
 
   for (const row of rows) {
     const box = document.createElement("div");
-    box.style.padding = "12px 14px";
-    box.style.borderRadius = "14px";
-    box.style.backgroundColor = "var(--cart-well)";
+    box.className = "mb-info-row";
     const lbl = document.createElement("div");
-    lbl.style.fontFamily = "var(--font-mono)";
-    lbl.style.fontSize = "0.72rem";
-    lbl.style.textTransform = "uppercase";
-    lbl.style.letterSpacing = "0.08em";
-    lbl.style.color = "var(--cart-ink-muted)";
-    lbl.style.marginBlockEnd = "4px";
+    lbl.className = "mb-info-row__label";
     lbl.textContent = row.label;
     const val = document.createElement("div");
-    val.style.fontWeight = "700";
-    val.style.lineHeight = "1.4";
+    val.className = "mb-info-row__value";
     val.textContent = row.value;
     box.appendChild(lbl);
     box.appendChild(val);
@@ -340,9 +398,7 @@ export function openBranchInfoSheet(branch, onSwitchClick = null) {
   let foot = null;
   if (typeof onSwitchClick === "function") {
     foot = document.createElement("div");
-    foot.style.display = "flex";
-    foot.style.justifyContent = "flex-end";
-    foot.style.inlineSize = "100%";
+    foot.className = "mb-sheet-actions";
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "mb-btn mb-btn--primary";
@@ -361,13 +417,10 @@ export function openBranchInfoSheet(branch, onSwitchClick = null) {
 
 export function openBranchSwitcherSheet({ branches, currentBranchId, cartStore, onSelectBranch }) {
   const wrap = document.createElement("div");
-  wrap.style.display = "grid";
-  wrap.style.gap = "12px";
+  wrap.className = "mb-switcher-list";
 
   const intro = document.createElement("p");
-  intro.style.color = "var(--cart-ink-muted)";
-  intro.style.fontWeight = "600";
-  intro.style.fontSize = "0.92rem";
+  intro.className = "mb-switcher-intro";
   intro.textContent = "Menu availability and inventory are isolated per branch. Choose where your order will be prepared.";
   wrap.appendChild(intro);
 
@@ -376,37 +429,23 @@ export function openBranchSwitcherSheet({ branches, currentBranchId, cartStore, 
     const isCurrent = branch.id === currentBranchId;
     const card = document.createElement("button");
     card.type = "button";
-    card.style.textAlign = "start";
-    card.style.padding = "16px";
-    card.style.borderRadius = "18px";
-    card.style.backgroundColor = isCurrent ? "var(--brand-primary)" : "var(--cart-well)";
-    card.style.border = isCurrent ? "2px solid var(--cart-ink)" : "1.5px solid var(--cart-hairline-strong)";
-    card.style.display = "grid";
-    card.style.gap = "6px";
+    card.className = `mb-switcher-card${isCurrent ? " is-current" : ""}`;
 
     const top = document.createElement("div");
-    top.style.display = "flex";
-    top.style.justifyContent = "space-between";
-    top.style.alignItems = "center";
+    top.className = "mb-switcher-card__top";
     const name = document.createElement("strong");
-    name.style.fontFamily = "var(--font-display)";
-    name.style.fontSize = "1.1rem";
+    name.className = "mb-switcher-card__name";
     name.textContent = branch.name;
     top.appendChild(name);
     if (isCurrent) {
       const tag = document.createElement("span");
-      tag.style.fontFamily = "var(--font-mono)";
-      tag.style.fontSize = "0.72rem";
-      tag.style.fontWeight = "700";
-      tag.style.textTransform = "uppercase";
+      tag.className = "mb-switcher-card__tag";
       tag.textContent = "Selected";
       top.appendChild(tag);
     }
 
     const addr = document.createElement("span");
-    addr.style.fontSize = "0.88rem";
-    addr.style.fontWeight = "600";
-    addr.style.color = "var(--cart-ink-muted)";
+    addr.className = "mb-switcher-card__addr";
     addr.textContent = branch.address;
 
     card.appendChild(top);
@@ -443,6 +482,224 @@ export function openBranchSwitcherSheet({ branches, currentBranchId, cartStore, 
 
   sheetApi = openSheet({ title: "Select Branch", contentNode: wrap, maxWidth: 480 });
   return sheetApi;
+}
+
+export async function syncAccountDataAfterAuth(cartStore, { preferLocal = false, branches = [] } = {}) {
+  const auth = getCustomerAuthState();
+  if (!auth.authenticated) return;
+
+  const savedTokens = getSavedOrderTokens();
+  if (savedTokens.length > 0) {
+    try {
+      const claimed = await claimGuestOrders(savedTokens);
+      if (claimed?.claimed > 0) {
+        clearSavedOrderTokens();
+        showToast(
+          claimed.claimed === 1
+            ? "1 previous order was linked to your account."
+            : `${claimed.claimed} previous orders were linked to your account.`
+        );
+      }
+    } catch {}
+  }
+
+  if (!cartStore) return;
+  try {
+    const res = await fetchServerCart();
+    const result = cartStore.reconcileWithAccountCart(res?.cart || null, { preferLocal });
+    if (result?.conflict) {
+      const nameFor = (id) => branches.find((b) => b.id === id)?.shortName || id;
+      const wrap = document.createElement("div");
+      wrap.className = "mb-info-stack";
+      const p = document.createElement("p");
+      p.className = "mb-confirm-copy";
+      p.textContent = `You have ${result.localCount} item${result.localCount === 1 ? "" : "s"} in your current cart (${nameFor(result.localBranchId)}) and ${result.serverCount} saved item${result.serverCount === 1 ? "" : "s"} on your account (${nameFor(result.serverBranchId)}). Which cart would you like to keep?`;
+      wrap.appendChild(p);
+
+      const foot = document.createElement("div");
+      foot.className = "mb-sheet-actions";
+      const useAccountBtn = document.createElement("button");
+      useAccountBtn.type = "button";
+      useAccountBtn.className = "mb-btn mb-btn--secondary";
+      useAccountBtn.textContent = `Use account cart (${result.serverCount})`;
+      const keepLocalBtn = document.createElement("button");
+      keepLocalBtn.type = "button";
+      keepLocalBtn.className = "mb-btn mb-btn--primary";
+      keepLocalBtn.textContent = `Keep current cart (${result.localCount})`;
+      foot.appendChild(useAccountBtn);
+      foot.appendChild(keepLocalBtn);
+
+      const sheet = openSheet({ title: "Choose Which Cart to Keep", contentNode: wrap, footerNode: foot, maxWidth: 460 });
+      useAccountBtn.addEventListener("click", () => {
+        cartStore.applyServerCartSnapshot(result.serverCart);
+        sheet.close();
+        showToast("Loaded your saved account cart.");
+      });
+      keepLocalBtn.addEventListener("click", () => {
+        cartStore.pushToServerNow();
+        sheet.close();
+        showToast("Saved your current cart to your account.");
+      });
+    }
+  } catch {}
+}
+
+const BOTTOM_NAV_ITEMS = [
+  { id: "landing", href: "/", label: "Home", icon: "ico-home" },
+  { id: "order", href: "/order", label: "Menu", icon: "ico-menu-grid" },
+  { id: "cart", href: "/cart", label: "Cart", icon: "ico-tray", showBadge: true },
+  { id: "orders", href: "/orders", label: "Orders", icon: "ico-orders" },
+  { id: "account", href: "/account", label: "Account", icon: "ico-user" }
+];
+
+const BOTTOM_NAV_HIDDEN_NS = new Set(["checkout", "login", "signup"]);
+
+let bottomNavState = null;
+
+function mapNamespaceToTab(namespace) {
+  if (namespace === "landing") return "landing";
+  if (namespace === "order" || namespace === "branches") return "order";
+  if (namespace === "cart") return "cart";
+  if (namespace === "orders" || namespace === "order-status") return "orders";
+  if (namespace === "account" || namespace === "settings") return "account";
+  return "";
+}
+
+export function mountFloatingBottomNav(cartStore) {
+  if (typeof document === "undefined") return;
+  if (bottomNavState) return;
+  ensureIconSprite();
+
+  const nav = document.createElement("nav");
+  nav.id = "mb-bottom-nav";
+  nav.className = "mb-bottom-nav";
+  nav.setAttribute("aria-label", "Mobile customer navigation");
+
+  const track = document.createElement("div");
+  track.className = "mb-bottom-nav__track";
+
+  const indicator = document.createElement("div");
+  indicator.className = "mb-bottom-nav__indicator";
+  indicator.setAttribute("aria-hidden", "true");
+  track.appendChild(indicator);
+
+  const linkMap = new Map();
+  let cartBadgeEl = null;
+  let cartLabelEl = null;
+
+  BOTTOM_NAV_ITEMS.forEach((item, index) => {
+    const a = document.createElement("a");
+    a.className = "mb-bottom-nav__item";
+    a.href = item.href;
+    a.dataset.navId = item.id;
+    a.dataset.navIdx = String(index);
+
+    const icoWrap = document.createElement("span");
+    icoWrap.className = "mb-bottom-nav__icon";
+    icoWrap.appendChild(createIcon(item.icon, { size: 21 }));
+
+    if (item.showBadge) {
+      cartBadgeEl = document.createElement("span");
+      cartBadgeEl.id = "mb-bottom-cart-count";
+      cartBadgeEl.className = "mb-bottom-nav__badge";
+      cartBadgeEl.textContent = "0";
+      cartBadgeEl.hidden = true;
+      icoWrap.appendChild(cartBadgeEl);
+    }
+
+    const label = document.createElement("span");
+    label.className = "mb-bottom-nav__label";
+    label.textContent = item.label;
+    if (item.showBadge) cartLabelEl = label;
+
+    a.appendChild(icoWrap);
+    a.appendChild(label);
+    track.appendChild(a);
+    linkMap.set(item.id, { el: a, index });
+  });
+
+  nav.appendChild(track);
+  document.body.appendChild(nav);
+
+  let lastCount = null;
+  const syncCount = (state) => {
+    if (!cartBadgeEl) return;
+    const count = state.totals.itemCount;
+    const subtotal = state.totals.subtotal || 0;
+    cartBadgeEl.hidden = count <= 0;
+    animateNumberTick(cartBadgeEl, count, lastCount);
+    if (cartLabelEl) {
+      cartLabelEl.textContent = count > 0 && subtotal > 0 ? formatPeso(subtotal) : "Cart";
+      cartLabelEl.classList.toggle("is-subtotal", count > 0 && subtotal > 0);
+    }
+    const cartLink = linkMap.get("cart")?.el;
+    if (cartLink) {
+      if (lastCount !== null && count > lastCount && !isReducedMotion()) {
+        cartLink.classList.remove("is-pulsing");
+        void cartLink.offsetWidth;
+        cartLink.classList.add("is-pulsing");
+      }
+      cartLink.setAttribute(
+        "aria-label",
+        count === 0 ? "Cart, empty" : count === 1 ? `Cart, 1 item, ${formatPeso(subtotal)}` : `Cart, ${count} items, ${formatPeso(subtotal)}`
+      );
+    }
+    lastCount = count;
+  };
+
+  if (cartStore) {
+    cartStore.subscribe(syncCount);
+    syncCount(cartStore.getState());
+  }
+
+  let baseHeight = window.innerHeight || 0;
+  const syncKeyboard = () => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const isInputFocused =
+      document.activeElement &&
+      ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+    const heightDrop = Math.max(0, (window.innerHeight || baseHeight) - vv.height);
+    const keyboardOpen = isInputFocused && heightDrop > 140;
+    nav.classList.toggle("is-keyboard-hidden", keyboardOpen);
+  };
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncKeyboard);
+  }
+  window.addEventListener("focusin", syncKeyboard);
+  window.addEventListener("focusout", () => {
+    setTimeout(syncKeyboard, 80);
+  });
+
+  bottomNavState = { nav, indicator, linkMap };
+}
+
+export function syncFloatingBottomNav(namespace) {
+  if (!bottomNavState) return;
+  const { nav, indicator, linkMap } = bottomNavState;
+  const hidden = BOTTOM_NAV_HIDDEN_NS.has(namespace);
+  nav.classList.toggle("is-route-hidden", hidden);
+  document.documentElement.classList.toggle("has-mb-bottom-nav", !hidden);
+
+  const activeId = mapNamespaceToTab(namespace);
+  let activeIdx = -1;
+  for (const [id, entry] of linkMap.entries()) {
+    const isActive = id === activeId;
+    entry.el.classList.toggle("is-active", isActive);
+    if (isActive) {
+      entry.el.setAttribute("aria-current", "page");
+      activeIdx = entry.index;
+    } else {
+      entry.el.removeAttribute("aria-current");
+    }
+  }
+  if (activeIdx >= 0) {
+    indicator.style.opacity = "1";
+    indicator.style.setProperty("--mb-tab-idx", String(activeIdx));
+  } else {
+    indicator.style.opacity = "0";
+  }
 }
 
 export function mountCustomerHeader(hostEl, {
@@ -483,7 +740,7 @@ export function mountCustomerHeader(hostEl, {
     branchBtn.type = "button";
     branchBtn.className = "mb-branch-pill";
     branchBtn.setAttribute("aria-label", `Ordering from ${branch.name}. Tap to change branch.`);
-    branchBtn.appendChild(createIcon("ico-pin", { size: 18, className: "mb-icon mb-branch-pill__icon" }));
+    branchBtn.appendChild(createIcon("ico-pin", { size: 17, className: "mb-icon mb-branch-pill__icon" }));
     const txt = document.createElement("span");
     txt.className = "mb-branch-pill__text";
     const nm = document.createElement("span");
@@ -495,7 +752,7 @@ export function mountCustomerHeader(hostEl, {
     txt.appendChild(nm);
     txt.appendChild(ad);
     branchBtn.appendChild(txt);
-    branchBtn.appendChild(createIcon("ico-chevron", { size: 16 }));
+    branchBtn.appendChild(createIcon("ico-chevron", { size: 15 }));
     branchBtn.addEventListener("click", () => {
       openBranchSwitcherSheet({
         branches,
@@ -507,41 +764,54 @@ export function mountCustomerHeader(hostEl, {
     left.appendChild(branchBtn);
   }
 
-  const right = document.createElement("nav");
+  const centerRail = document.createElement("nav");
+  centerRail.className = "mb-header__rail";
+  centerRail.setAttribute("aria-label", "Primary customer navigation");
+
+  const railSpecs = [
+    { key: "landing", href: "/", label: "HOME" },
+    { key: "order", href: "/order", label: "MENU" },
+    { key: "orders", href: "/orders", label: "ORDERS" },
+    { key: "account", href: "/account", label: "ACCOUNT", isAccount: true }
+  ];
+
+  let accountLink = null;
+  let accountLbl = null;
+  for (const spec of railSpecs) {
+    const isActive =
+      activeRoute === spec.key ||
+      (spec.key === "order" && activeRoute === "branches") ||
+      (spec.key === "orders" && activeRoute === "order-status") ||
+      (spec.key === "account" && (activeRoute === "login" || activeRoute === "signup"));
+    const a = document.createElement("a");
+    a.className = `mb-rail-link${isActive ? " is-active" : ""}`;
+    a.href = spec.href;
+    if (isActive) a.setAttribute("aria-current", "page");
+    const lbl = document.createElement("span");
+    lbl.className = "mb-rail-link__label";
+    lbl.textContent = spec.label;
+    a.appendChild(lbl);
+    centerRail.appendChild(a);
+    if (spec.isAccount) {
+      accountLink = a;
+      accountLbl = lbl;
+    }
+  }
+
+  const right = document.createElement("div");
   right.className = "mb-header__right";
-  right.setAttribute("aria-label", "Customer navigation");
-
-  const menuLink = document.createElement("a");
-  menuLink.className = `mb-nav-link${activeRoute === "order" ? " is-active" : ""}`;
-  menuLink.href = "/order";
-  menuLink.appendChild(createIcon("ico-flame", { size: 18 }));
-  const menuLbl = document.createElement("span");
-  menuLbl.className = "mb-nav-link__label";
-  menuLbl.textContent = "Menu";
-  menuLink.appendChild(menuLbl);
-  right.appendChild(menuLink);
-
-  const ordersLink = document.createElement("a");
-  ordersLink.className = `mb-nav-link${activeRoute === "orders" ? " is-active" : ""}`;
-  ordersLink.href = "/orders";
-  ordersLink.appendChild(createIcon("ico-orders", { size: 18 }));
-  const ordersLbl = document.createElement("span");
-  ordersLbl.className = "mb-nav-link__label";
-  ordersLbl.textContent = "My Orders";
-  ordersLink.appendChild(ordersLbl);
-  right.appendChild(ordersLink);
 
   let cartCountEl = null;
   let cartLinkEl = null;
   if (!hideCartLink) {
     cartLinkEl = document.createElement("a");
     cartLinkEl.id = "mb-header-cart-link";
-    cartLinkEl.className = `mb-nav-link${activeRoute === "cart" ? " is-active" : ""}`;
+    cartLinkEl.className = `mb-util-tile mb-util-tile--cart${activeRoute === "cart" ? " is-active" : ""}`;
     cartLinkEl.href = "/cart";
-    cartLinkEl.appendChild(createIcon("ico-tray", { size: 19 }));
+    cartLinkEl.appendChild(createIcon("ico-tray", { size: 18 }));
     const cartLbl = document.createElement("span");
-    cartLbl.className = "mb-nav-link__label";
-    cartLbl.textContent = "Cart";
+    cartLbl.className = "mb-util-tile__label";
+    cartLbl.textContent = "CART";
     cartLinkEl.appendChild(cartLbl);
     cartCountEl = document.createElement("span");
     cartCountEl.className = "mb-nav-cart-count";
@@ -550,10 +820,32 @@ export function mountCustomerHeader(hostEl, {
     right.appendChild(cartLinkEl);
   }
 
+  const settingsLink = document.createElement("a");
+  settingsLink.className = `mb-settings-btn${activeRoute === "settings" ? " is-active" : ""}`;
+  settingsLink.href = "/settings";
+  settingsLink.setAttribute("aria-label", "Settings");
+  settingsLink.appendChild(createIcon("ico-settings", { size: 19 }));
+  right.appendChild(settingsLink);
+
   inner.appendChild(left);
+  inner.appendChild(centerRail);
   inner.appendChild(right);
   header.appendChild(inner);
   hostEl.appendChild(header);
+
+  const syncAuthLabel = (auth) => {
+    if (!accountLbl || !accountLink) return;
+    if (auth.authenticated && auth.customer?.fullName) {
+      const first = auth.customer.fullName.split(/\s+/)[0].slice(0, 12).toUpperCase();
+      accountLbl.textContent = first;
+      accountLink.href = "/account";
+    } else {
+      accountLbl.textContent = "SIGN IN";
+      accountLink.href = "/login";
+    }
+  };
+  syncAuthLabel(getCustomerAuthState());
+  const unsubAuth = subscribeCustomerAuth(syncAuthLabel);
 
   let lastCount = null;
   const syncCount = (state) => {
@@ -564,9 +856,9 @@ export function mountCustomerHeader(hostEl, {
     cartLinkEl.setAttribute("aria-label", count === 1 ? "View cart, 1 item" : `View cart, ${count} items`);
   };
 
-  let unsub = () => {};
+  let unsubCart = () => {};
   if (cartStore) {
-    unsub = cartStore.subscribe(syncCount);
+    unsubCart = cartStore.subscribe(syncCount);
     syncCount(cartStore.getState());
   }
 
@@ -577,7 +869,8 @@ export function mountCustomerHeader(hostEl, {
   window.addEventListener("scroll", onScroll, { passive: true });
 
   return () => {
-    unsub();
+    unsubAuth();
+    unsubCart();
     window.removeEventListener("scroll", onScroll);
   };
 }

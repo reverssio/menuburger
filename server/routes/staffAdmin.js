@@ -1,7 +1,17 @@
 import { rpc, select } from "../db/supabase.js";
 import { requireStaff } from "../middleware/auth.js";
-import { readJsonBody, sendJson } from "../utils/http.js";
-import { validatePasswordPolicy } from "../../shared/validation.js";
+import { isValidSlugId, readJsonBody, sendJson } from "../utils/http.js";
+import { validateEmail, validatePasswordPolicy } from "../../shared/validation.js";
+
+const VALID_ROLE_CODES = [
+  "administrator",
+  "branch_manager",
+  "cashier",
+  "kitchen_staff",
+  "inventory_staff",
+  "procurement_officer",
+  "accountant"
+];
 
 export async function handleStaffAdminRoutes(req, res, urlObj) {
   const { pathname } = urlObj;
@@ -20,8 +30,13 @@ export async function handleStaffAdminRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "branch_manager", "accountant"] });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
+    const userSelect =
+      auth.user.roleCode === "administrator"
+        ? "select=id,username,email,full_name,role_code,branch_id,is_active,must_change_password,failed_login_attempts,locked_until,last_login_at,created_at,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc"
+        : "select=id,username,email,full_name,role_code,branch_id,is_active,created_at,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc";
+
     const [usersRes, rolesRes] = await Promise.all([
-      select("staff_users", "select=*,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc", auth.token),
+      select("staff_users", userSelect, auth.token),
       select("roles", "select=*&order=code.asc", auth.token)
     ]);
     if (!usersRes.ok) return sendJson(res, 502, { ok: false, error: "Unable to load staff accounts." });
@@ -33,6 +48,28 @@ export async function handleStaffAdminRoutes(req, res, urlObj) {
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
     const body = await readJsonBody(req);
+    const username = String(body.username || "").trim().slice(0, 40);
+    const emailRes = validateEmail(body.email);
+    const fullName = String(body.fullName || "").trim().slice(0, 80);
+    const roleCode = String(body.roleCode || "").trim();
+    const rawBranch = body.branchId ? String(body.branchId).trim() : "";
+
+    if (!/^[a-zA-Z0-9._-]{3,40}$/.test(username)) {
+      return sendJson(res, 400, { ok: false, error: "Username must be 3-40 letters, digits, dots, underscores, or hyphens." });
+    }
+    if (!emailRes.valid) {
+      return sendJson(res, 400, { ok: false, error: emailRes.error });
+    }
+    if (fullName.length < 2) {
+      return sendJson(res, 400, { ok: false, error: "Full name is required." });
+    }
+    if (!VALID_ROLE_CODES.includes(roleCode)) {
+      return sendJson(res, 400, { ok: false, error: "Choose a valid staff role." });
+    }
+    if (rawBranch && !isValidSlugId(rawBranch)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid branchId." });
+    }
+
     const pw = validatePasswordPolicy(body.password);
     if (!pw.valid) {
       return sendJson(res, 400, { ok: false, reason: "weak-password", error: pw.error });
@@ -41,11 +78,11 @@ export async function handleStaffAdminRoutes(req, res, urlObj) {
     const resRpc = await rpc(
       "staff_admin_create_user",
       {
-        p_username: String(body.username || "").trim(),
-        p_email: String(body.email || "").trim(),
-        p_full_name: String(body.fullName || "").trim(),
-        p_role_code: String(body.roleCode || "").trim(),
-        p_branch_id: body.branchId ? String(body.branchId).trim() : null,
+        p_username: username,
+        p_email: emailRes.value,
+        p_full_name: fullName,
+        p_role_code: roleCode,
+        p_branch_id: rawBranch || null,
         p_password: String(body.password || "")
       },
       auth.token
@@ -64,12 +101,21 @@ export async function handleStaffAdminRoutes(req, res, urlObj) {
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
     const body = await readJsonBody(req);
+    const roleCode = body.roleCode ? String(body.roleCode).trim() : null;
+    if (roleCode && !VALID_ROLE_CODES.includes(roleCode)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid staff role." });
+    }
+    const rawBranch = body.branchId !== undefined && body.branchId !== null ? String(body.branchId).trim() : null;
+    if (rawBranch && !isValidSlugId(rawBranch)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid branchId." });
+    }
+
     const resRpc = await rpc(
       "staff_admin_update_user",
       {
         p_user_id: userPatchMatch[1],
-        p_role_code: body.roleCode || null,
-        p_branch_id: body.branchId !== undefined ? (body.branchId || null) : null,
+        p_role_code: roleCode,
+        p_branch_id: rawBranch || null,
         p_is_active: typeof body.isActive === "boolean" ? body.isActive : null,
         p_unlock: Boolean(body.unlock)
       },

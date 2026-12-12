@@ -11,11 +11,17 @@ import {
   lookupSavedOrders
 } from "/scripts/core/api.js";
 import {
-  clearSavedCustomerPrefs,
+  clearSavedOrderTokens,
   getCartStore,
   getSavedOrderTokens,
   getSelectedBranchId
 } from "/scripts/core/cart-store.js";
+import {
+  claimGuestOrders,
+  fetchCustomerOrders,
+  getCachedCustomerOrders,
+  initCustomerAuth
+} from "/scripts/core/customer-auth.js";
 import {
   createIcon,
   createSpotIllustration,
@@ -37,15 +43,18 @@ import {
   registerPageController
 } from "/scripts/core/router-barba.js";
 
+const POLL_INTERVAL_MS = 15000;
+
 function formatDateTime(iso) {
   if (!iso) return "";
   const dt = new Date(iso);
   if (!Number.isFinite(dt.getTime())) return "";
   try {
+    const sameYear = dt.getFullYear() === new Date().getFullYear();
     return new Intl.DateTimeFormat("en-PH", {
       month: "short",
       day: "numeric",
-      year: "numeric",
+      ...(sameYear ? {} : { year: "numeric" }),
       hour: "numeric",
       minute: "2-digit"
     }).format(dt);
@@ -77,12 +86,13 @@ function normalizeOrder(raw) {
   return {
     orderNumber: String(raw.orderNumber || ""),
     trackingToken: String(raw.trackingToken || ""),
+    customerId: raw.customerId || null,
     branchId: branchObj.id ?? raw.branchId ?? "",
     branchName: branchObj.name ?? raw.branchName ?? "MenuBurger Branch",
     branchShortName: branchObj.shortName ?? raw.branchShortName ?? "",
     branchAddress: branchObj.address ?? raw.branchAddress ?? "",
     orderType: raw.orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : "pickup",
-    paymentMethod: raw.paymentMethod || "cash",
+    paymentMethod: raw.paymentMethod || (raw.orderType === ORDER_TYPE_DELIVERY ? "cash" : "pay_at_counter"),
     status: raw.status || "placed",
     totalPhp: Number(totalsObj.total ?? raw.totalPhp ?? 0) || 0,
     createdAt: raw.createdAt || "",
@@ -233,49 +243,6 @@ function createLookupSection(onSubmit) {
   return card;
 }
 
-function createPrivacySection() {
-  const card = document.createElement("section");
-  card.className = "po-privacy-card";
-  card.setAttribute("aria-label", "Device privacy preferences");
-
-  const copy = document.createElement("div");
-  copy.className = "po-privacy-card__copy";
-  const title = document.createElement("h2");
-  title.className = "po-privacy-card__title";
-  title.textContent = "Saved personal details on this device";
-  const desc = document.createElement("p");
-  desc.className = "po-privacy-card__desc";
-  desc.textContent = "Clear your saved name, mobile number, and delivery address from this browser at any time.";
-  copy.appendChild(title);
-  copy.appendChild(desc);
-
-  const clearBtn = document.createElement("button");
-  clearBtn.type = "button";
-  clearBtn.className = "mb-btn mb-btn--secondary";
-  clearBtn.appendChild(createIcon("ico-bin", { size: 18 }));
-  const btnSpan = document.createElement("span");
-  btnSpan.textContent = "Clear saved personal details";
-  clearBtn.appendChild(btnSpan);
-
-  clearBtn.addEventListener("click", () => {
-    openConfirmSheet({
-      title: "Clear saved personal details?",
-      message: "This removes your saved name, mobile number, and delivery address from this browser. Your order history links will stay accessible.",
-      confirmLabel: "Clear details",
-      cancelLabel: "Keep details",
-      danger: true,
-      onConfirm: () => {
-        clearSavedCustomerPrefs();
-        showToast("Saved personal details cleared from this device.");
-      }
-    });
-  });
-
-  card.appendChild(copy);
-  card.appendChild(clearBtn);
-  return card;
-}
-
 registerPageController("orders", {
   async mount(container) {
     ensureIconSprite();
@@ -289,6 +256,34 @@ registerPageController("orders", {
     let detachHeader = () => {};
     let revertSplit = () => {};
     let hasAnimatedTitle = false;
+    let pollTimer = null;
+    let isAuthenticated = false;
+    let currentOrders = [];
+
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const startPolling = () => {
+      stopPolling();
+      const hasActive = currentOrders.some((o) => !isPastOrder(o.status));
+      if (!hasActive) return;
+      pollTimer = setInterval(() => {
+        if (destroyed || document.visibilityState !== "visible") return;
+        hydrateOrders({ showSuccessToast: false, silent: true });
+      }, POLL_INTERVAL_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (destroyed) return;
+      if (document.visibilityState === "visible" && currentOrders.some((o) => !isPastOrder(o.status))) {
+        hydrateOrders({ showSuccessToast: false, silent: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     const renderHeader = (activeBranch, branches) => {
       detachHeader();
@@ -324,7 +319,9 @@ registerPageController("orders", {
     mountHeaderWithBranches();
 
     const goTrackOrder = (orderNum, tokenVal) => {
-      const qs = new URLSearchParams({ order: orderNum, token: tokenVal }).toString();
+      const qs = tokenVal
+        ? new URLSearchParams({ order: orderNum, token: tokenVal }).toString()
+        : new URLSearchParams({ order: orderNum }).toString();
       navigateTo(`/order-status?${qs}`);
     };
 
@@ -412,8 +409,33 @@ registerPageController("orders", {
     };
 
     const buildOrderCard = (order) => {
+      const active = !isPastOrder(order.status);
       const card = document.createElement("article");
-      card.className = "po-order-card";
+      card.className = active ? "po-order-card po-order-card--active" : "po-order-card po-order-card--past";
+      card.setAttribute("data-enter", "");
+
+      const rivet = document.createElement("div");
+      rivet.className = "mb-rivet-head po-order-card__rivet";
+      const rLbl = document.createElement("span");
+      rLbl.className = "mb-rivet-head__label";
+      const rDot = document.createElement("span");
+      rDot.className = "mb-rivet-head__dot";
+      rDot.setAttribute("aria-hidden", "true");
+      const rTxt = document.createElement("span");
+      rTxt.textContent = active ? "KITCHEN TICKET" : "ORDER RECEIPT";
+      rLbl.appendChild(rDot);
+      rLbl.appendChild(rTxt);
+      rivet.appendChild(rLbl);
+      if (order.createdAt) {
+        const timeEl = document.createElement("span");
+        timeEl.className = "po-order-card__time";
+        timeEl.textContent = formatDateTime(order.createdAt);
+        rivet.appendChild(timeEl);
+      }
+      card.appendChild(rivet);
+
+      const inner = document.createElement("div");
+      inner.className = "po-order-card__inner";
 
       const top = document.createElement("div");
       top.className = "po-order-card__top";
@@ -423,17 +445,11 @@ registerPageController("orders", {
       numEl.className = "po-order-card__num";
       numEl.textContent = order.orderNumber;
       idBlock.appendChild(numEl);
-      if (order.createdAt) {
-        const timeEl = document.createElement("div");
-        timeEl.className = "po-order-card__time";
-        timeEl.textContent = formatDateTime(order.createdAt);
-        idBlock.appendChild(timeEl);
-      }
       top.appendChild(idBlock);
 
       const badge = document.createElement("span");
       badge.className = getStatusBadgeClass(order.status);
-      if (!isPastOrder(order.status)) {
+      if (active) {
         const dot = document.createElement("span");
         dot.className = "po-live-dot";
         dot.setAttribute("aria-hidden", "true");
@@ -443,7 +459,7 @@ registerPageController("orders", {
       badgeTxt.textContent = ORDER_STATUS_LABELS[order.status] || order.status;
       badge.appendChild(badgeTxt);
       top.appendChild(badge);
-      card.appendChild(top);
+      inner.appendChild(top);
 
       const branchRow = document.createElement("div");
       branchRow.className = "po-order-card__branch";
@@ -460,7 +476,7 @@ registerPageController("orders", {
         branchCopy.appendChild(bAddr);
       }
       branchRow.appendChild(branchCopy);
-      card.appendChild(branchRow);
+      inner.appendChild(branchRow);
 
       const chips = document.createElement("div");
       chips.className = "po-chip-row";
@@ -476,10 +492,10 @@ registerPageController("orders", {
       payChip.className = "po-chip";
       payChip.appendChild(createIcon(order.paymentMethod === "pay_at_counter" ? "ico-counter" : "ico-cash", { size: 15 }));
       const payTxt = document.createElement("span");
-      payTxt.textContent = PAYMENT_METHOD_LABELS[order.paymentMethod] || "Cash";
+      payTxt.textContent = PAYMENT_METHOD_LABELS[order.paymentMethod] || "Pay at the Counter";
       payChip.appendChild(payTxt);
       chips.appendChild(payChip);
-      card.appendChild(chips);
+      inner.appendChild(chips);
 
       const summary = document.createElement("div");
       summary.className = "po-order-card__summary";
@@ -491,14 +507,16 @@ registerPageController("orders", {
       totalSpan.textContent = formatPeso(order.totalPhp);
       summary.appendChild(itemsSpan);
       summary.appendChild(totalSpan);
-      card.appendChild(summary);
+      inner.appendChild(summary);
 
       const actions = document.createElement("div");
       actions.className = "po-order-card__actions";
 
-      const qs = new URLSearchParams({ order: order.orderNumber, token: order.trackingToken }).toString();
+      const qs = isAuthenticated && order.customerId
+        ? new URLSearchParams({ order: order.orderNumber }).toString()
+        : new URLSearchParams({ order: order.orderNumber, token: order.trackingToken }).toString();
       const viewLink = document.createElement("a");
-      viewLink.className = "mb-btn mb-btn--primary";
+      viewLink.className = active ? "mb-btn mb-btn--accent" : "mb-btn mb-btn--primary";
       viewLink.href = `/order-status?${qs}`;
       viewLink.appendChild(createIcon("ico-receipt", { size: 17 }));
       const viewSpan = document.createElement("span");
@@ -516,13 +534,15 @@ registerPageController("orders", {
 
       actions.appendChild(viewLink);
       actions.appendChild(reorderBtn);
-      card.appendChild(actions);
+      inner.appendChild(actions);
+      card.appendChild(inner);
 
       return card;
     };
 
-    const renderPage = ({ orders = [], error = null } = {}) => {
+    const renderPage = ({ orders = [], error = null, syncing = false } = {}) => {
       if (destroyed || !root) return;
+      currentOrders = orders;
       revertSplit();
       root.textContent = "";
 
@@ -531,40 +551,47 @@ registerPageController("orders", {
 
       const pageHead = document.createElement("div");
       pageHead.className = "po-page-head";
+      pageHead.setAttribute("data-enter", "");
 
       const headCopy = document.createElement("div");
       headCopy.className = "po-page-head__copy";
+      const ribbon = document.createElement("span");
+      ribbon.className = "mb-ribbon";
+      ribbon.textContent = "LIVE KITCHEN TRACKING";
       const title = document.createElement("h1");
       title.className = "po-page-title";
-      title.textContent = "My Orders";
+      title.textContent = "MY ORDERS";
       const subtitle = document.createElement("p");
       subtitle.className = "po-page-subtitle";
-      subtitle.textContent = "Track live progress across MenuBurger branches, open digital receipts, or reorder previous meals.";
+      subtitle.textContent = isAuthenticated
+        ? "Synced to your MenuBurger account with live status updates across Tunasan and Biñan."
+        : "Sign in to sync your orders across sessions, or track a previous order using its reference code.";
+      headCopy.appendChild(ribbon);
       headCopy.appendChild(title);
       headCopy.appendChild(subtitle);
       pageHead.appendChild(headCopy);
 
       const headActions = document.createElement("div");
       headActions.className = "po-page-head__actions";
-      if (orders.length > 0) {
-        const refreshBtn = document.createElement("button");
-        refreshBtn.type = "button";
-        refreshBtn.className = "po-refresh-btn";
-        refreshBtn.appendChild(createIcon("ico-refresh", { size: 17 }));
-        const rSpan = document.createElement("span");
-        rSpan.textContent = "Refresh";
-        refreshBtn.appendChild(rSpan);
-        refreshBtn.addEventListener("click", async () => {
-          refreshBtn.disabled = true;
-          refreshBtn.classList.add("is-spinning");
-          await hydrateOrders({ showSuccessToast: true });
-          if (!destroyed) {
-            refreshBtn.disabled = false;
-            refreshBtn.classList.remove("is-spinning");
-          }
-        });
-        headActions.appendChild(refreshBtn);
-      }
+
+      const refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = `po-refresh-btn${syncing ? " is-spinning" : ""}`;
+      refreshBtn.disabled = syncing;
+      refreshBtn.appendChild(createIcon("ico-refresh", { size: 17 }));
+      const rSpan = document.createElement("span");
+      rSpan.textContent = syncing ? "Syncing..." : "Refresh";
+      refreshBtn.appendChild(rSpan);
+      refreshBtn.addEventListener("click", async () => {
+        refreshBtn.disabled = true;
+        refreshBtn.classList.add("is-spinning");
+        await hydrateOrders({ showSuccessToast: true });
+        if (!destroyed) {
+          refreshBtn.disabled = false;
+          refreshBtn.classList.remove("is-spinning");
+        }
+      });
+      headActions.appendChild(refreshBtn);
 
       const menuCta = document.createElement("a");
       menuCta.className = "mb-btn mb-btn--accent";
@@ -578,7 +605,39 @@ registerPageController("orders", {
 
       wrap.appendChild(pageHead);
 
-      if (error) {
+      if (!isAuthenticated) {
+        const signInCard = document.createElement("section");
+        signInCard.className = "po-auth-banner";
+        const copyBox = document.createElement("div");
+        copyBox.className = "po-auth-banner__copy";
+        const bTitle = document.createElement("h2");
+        bTitle.className = "po-auth-banner__title";
+        bTitle.textContent = "Sign in to see your account orders";
+        const bDesc = document.createElement("p");
+        bDesc.className = "po-auth-banner__desc";
+        bDesc.textContent = "Your active orders, receipts, and saved details follow your MenuBurger account across refreshes and devices.";
+        copyBox.appendChild(bTitle);
+        copyBox.appendChild(bDesc);
+
+        const bActions = document.createElement("div");
+        bActions.className = "po-auth-banner__actions";
+        const loginLink = document.createElement("a");
+        loginLink.className = "mb-btn mb-btn--primary";
+        loginLink.href = "/login?next=/orders";
+        loginLink.textContent = "Sign in";
+        const signupLink = document.createElement("a");
+        signupLink.className = "mb-btn mb-btn--secondary";
+        signupLink.href = "/signup?next=/orders";
+        signupLink.textContent = "Create account";
+        bActions.appendChild(loginLink);
+        bActions.appendChild(signupLink);
+
+        signInCard.appendChild(copyBox);
+        signInCard.appendChild(bActions);
+        wrap.appendChild(signInCard);
+      }
+
+      if (error && orders.length === 0) {
         const errCard = document.createElement("section");
         errCard.className = "mb-empty-card";
         errCard.appendChild(createSpotIllustration("offline-error", "po-empty__art"));
@@ -603,10 +662,10 @@ registerPageController("orders", {
         empty.appendChild(createSpotIllustration("empty-orders", "po-empty__art"));
         const emptyTitle = document.createElement("h2");
         emptyTitle.className = "mb-empty-card__title";
-        emptyTitle.textContent = "No orders on this device yet";
+        emptyTitle.textContent = isAuthenticated ? "No orders on your account yet" : "No guest orders on this device";
         const emptyCopy = document.createElement("p");
         emptyCopy.className = "mb-empty-card__copy";
-        emptyCopy.textContent = "Place a Delivery or Pick-up order from Tunasan or Biñan and it will appear here automatically with live updates.";
+        emptyCopy.textContent = "Place a Delivery or Pick-up order from Tunasan or Biñan and it will appear here with live kitchen updates.";
         const cta = document.createElement("a");
         cta.className = "mb-btn mb-btn--primary";
         cta.href = "/order";
@@ -650,7 +709,7 @@ registerPageController("orders", {
           secHead.className = "po-section__head";
           const secTitle = document.createElement("h2");
           secTitle.className = "po-section__title";
-          secTitle.textContent = "Past Orders";
+          secTitle.textContent = "Order History";
           const secCount = document.createElement("span");
           secCount.className = "po-section__count";
           secCount.textContent = String(pastOrders.length);
@@ -669,40 +728,69 @@ registerPageController("orders", {
       }
 
       wrap.appendChild(createLookupSection(goTrackOrder));
-      wrap.appendChild(createPrivacySection());
-
       root.appendChild(wrap);
 
       if (!hasAnimatedTitle) {
         hasAnimatedTitle = true;
         revertSplit = revealTextWithSplitType(title, { y: 18, duration: 0.55 });
       }
+      startPolling();
     };
 
-    const hydrateOrders = async ({ showSuccessToast = false } = {}) => {
-      const saved = getSavedOrderTokens();
-      if (!saved.length) {
-        renderPage({ orders: [] });
-        return;
-      }
+    const hydrateOrders = async ({ showSuccessToast = false, silent = false } = {}) => {
       try {
+        if (isAuthenticated) {
+          const legacyTokens = getSavedOrderTokens();
+          if (legacyTokens.length > 0) {
+            try {
+              const claimed = await claimGuestOrders(legacyTokens);
+              if (claimed?.claimed > 0) clearSavedOrderTokens();
+            } catch {}
+          }
+          const res = await fetchCustomerOrders();
+          if (destroyed) return;
+          const list = Array.isArray(res?.orders) ? res.orders.map(normalizeOrder).filter(Boolean) : [];
+          renderPage({ orders: list });
+          if (showSuccessToast) showToast("Orders refreshed.");
+          return;
+        }
+
+        const saved = getSavedOrderTokens();
+        if (!saved.length) {
+          renderPage({ orders: [] });
+          return;
+        }
         const res = await lookupSavedOrders(saved);
         if (destroyed) return;
         const list = Array.isArray(res?.orders) ? res.orders.map(normalizeOrder).filter(Boolean) : [];
         renderPage({ orders: list });
-        if (showSuccessToast) {
-          showToast("Orders refreshed.");
-        }
+        if (showSuccessToast) showToast("Orders refreshed.");
       } catch (err) {
         if (destroyed) return;
-        renderPage({ error: err?.message || "Unable to reach MenuBurger server. Check your connection and try again." });
+        if (silent && currentOrders.length > 0) return;
+        renderPage({
+          orders: currentOrders,
+          error: err?.message || "Unable to reach MenuBurger server. Check your connection and try again."
+        });
       }
     };
+
+    const cachedOrders = getCachedCustomerOrders().map(normalizeOrder).filter(Boolean);
+    if (cachedOrders.length > 0) {
+      isAuthenticated = true;
+      renderPage({ orders: cachedOrders, syncing: true });
+    }
+
+    const auth = await initCustomerAuth();
+    if (destroyed) return () => {};
+    isAuthenticated = Boolean(auth.authenticated);
 
     await hydrateOrders({ showSuccessToast: false });
 
     return () => {
       destroyed = true;
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       revertSplit();
       detachHeader();
       detachOffline();

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { CLIENT_DIR, SHARED_DIR } from "../config/env.js";
+import { CLIENT_DIR, IS_VERCEL, SHARED_DIR } from "../config/env.js";
 import { getActiveStaffSession } from "../middleware/auth.js";
 import { applySecurityHeaders } from "../middleware/securityHeaders.js";
 import { STAFF_ROLES } from "../../shared/config.js";
@@ -32,6 +32,10 @@ const CUSTOMER_ROUTES = {
   "/checkout": "pages/checkout.html",
   "/order-status": "pages/order-status.html",
   "/orders": "pages/orders.html",
+  "/account": "pages/account.html",
+  "/login": "pages/login.html",
+  "/signup": "pages/signup.html",
+  "/settings": "pages/settings.html",
   "/404": "pages/404.html"
 };
 
@@ -57,7 +61,15 @@ const ALLOWED_CLIENT_PREFIXES = [
 ];
 
 function isSafeSubpath(baseDir, candidatePath) {
-  const rel = path.relative(baseDir, candidatePath);
+  let realBase;
+  let realCandidate;
+  try {
+    realBase = fs.realpathSync(baseDir);
+    realCandidate = fs.realpathSync(candidatePath);
+  } catch {
+    return false;
+  }
+  const rel = path.relative(realBase, realCandidate);
   return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
@@ -79,7 +91,7 @@ function pipeStream(stream, res) {
   });
 }
 
-async function streamFile(req, res, filePath, statusCode = 200) {
+async function streamFile(req, res, filePath, statusCode = 200, { isStaff = false, noReferrer = false } = {}) {
   let stat;
   try {
     stat = fs.statSync(filePath);
@@ -91,8 +103,9 @@ async function streamFile(req, res, filePath, statusCode = 200) {
   const ext = path.extname(filePath).toLowerCase();
   const mime = MIME_TYPES[ext] || "application/octet-stream";
   const isHtml = ext === ".html";
+  const isSvg = ext === ".svg";
 
-  applySecurityHeaders(res, { isHtml });
+  applySecurityHeaders(res, { isHtml, isStaff, isSvg, noReferrer, req });
   res.setHeader("Content-Type", mime);
   res.setHeader("Accept-Ranges", "bytes");
 
@@ -108,8 +121,10 @@ async function streamFile(req, res, filePath, statusCode = 200) {
     ext === ".ico"
   ) {
     res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800");
-  } else {
+  } else if (IS_VERCEL) {
     res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
+  } else {
+    res.setHeader("Cache-Control", "no-cache");
   }
 
   const rangeHeader = req.headers.range;
@@ -155,14 +170,14 @@ async function streamFile(req, res, filePath, statusCode = 200) {
 async function send404(req, res) {
   const notFoundFile = path.join(CLIENT_DIR, "pages", "404.html");
   if (await streamFile(req, res, notFoundFile, 404)) return;
-  applySecurityHeaders(res, { isHtml: true });
+  applySecurityHeaders(res, { isHtml: true, req });
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.statusCode = 404;
   res.end("<!doctype html><html><head><meta charset=utf-8><title>404 - MenuBurger</title></head><body><h1>404 - Page not found</h1><p><a href=/>Return home</a></p></body></html>");
 }
 
-function redirect(res, location) {
-  applySecurityHeaders(res, { isHtml: false });
+function redirect(req, res, location) {
+  applySecurityHeaders(res, { isHtml: false, req });
   res.statusCode = 302;
   res.setHeader("Location", location);
   res.setHeader("Cache-Control", "no-store");
@@ -171,7 +186,7 @@ function redirect(res, location) {
 
 export async function serveStaticOrPage(req, res, rawPathname) {
   if (req.method !== "GET" && req.method !== "HEAD") {
-    applySecurityHeaders(res, { isHtml: false });
+    applySecurityHeaders(res, { isHtml: false, req });
     res.statusCode = 405;
     res.setHeader("Allow", "GET, HEAD");
     res.end();
@@ -182,14 +197,14 @@ export async function serveStaticOrPage(req, res, rawPathname) {
   try {
     decoded = decodeURIComponent(rawPathname);
   } catch {
-    applySecurityHeaders(res, { isHtml: false });
+    applySecurityHeaders(res, { isHtml: false, req });
     res.statusCode = 400;
     res.end("Bad Request");
     return;
   }
 
   if (decoded.includes("\0") || decoded.includes("\\")) {
-    applySecurityHeaders(res, { isHtml: false });
+    applySecurityHeaders(res, { isHtml: false, req });
     res.statusCode = 400;
     res.end("Bad Request");
     return;
@@ -212,7 +227,7 @@ export async function serveStaticOrPage(req, res, rawPathname) {
 
   if (normalized === "/staff" || normalized === "/staff/login") {
     const loginPath = path.join(CLIENT_DIR, "pages", "staff", "login.html");
-    if (!(await streamFile(req, res, loginPath, 200))) await send404(req, res);
+    if (!(await streamFile(req, res, loginPath, 200, { isStaff: true, noReferrer: true }))) await send404(req, res);
     return;
   }
 
@@ -220,27 +235,28 @@ export async function serveStaticOrPage(req, res, rawPathname) {
     const portal = STAFF_PORTAL_ROUTES[normalized];
     const ctx = await getActiveStaffSession(req);
     if (!ctx) {
-      return redirect(res, "/staff/login");
+      return redirect(req, res, "/staff/login");
     }
     if (ctx.user.roleCode !== portal.role) {
       const target = STAFF_ROLES[ctx.user.roleCode]?.homePath || "/staff/login";
-      return redirect(res, target);
+      return redirect(req, res, target);
     }
     const targetFile = path.join(CLIENT_DIR, portal.file);
-    if (!(await streamFile(req, res, targetFile, 200))) await send404(req, res);
+    if (!(await streamFile(req, res, targetFile, 200, { isStaff: true, noReferrer: true }))) await send404(req, res);
     return;
   }
 
   if (CUSTOMER_ROUTES[normalized]) {
     const pagePath = path.join(CLIENT_DIR, CUSTOMER_ROUTES[normalized]);
     const status = normalized === "/404" ? 404 : 200;
-    if (!(await streamFile(req, res, pagePath, status))) await send404(req, res);
+    const noReferrer = normalized === "/login" || normalized === "/signup" || normalized === "/order-status" || normalized === "/account";
+    if (!(await streamFile(req, res, pagePath, status, { noReferrer }))) await send404(req, res);
     return;
   }
 
   if (normalized.startsWith("/shared/")) {
     const candidate = path.resolve(SHARED_DIR, normalized.slice("/shared/".length));
-    if (isSafeSubpath(SHARED_DIR, candidate) && (await streamFile(req, res, candidate, 200))) {
+    if (candidate.endsWith(".js") && isSafeSubpath(SHARED_DIR, candidate) && (await streamFile(req, res, candidate, 200))) {
       return;
     }
     return await send404(req, res);

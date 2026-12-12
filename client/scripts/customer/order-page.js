@@ -20,6 +20,7 @@ import {
 import { initCustomerRouter, navigateTo, registerPageController } from "../core/router-barba.js";
 import {
   createProductStage,
+  disposeStageCleanups,
   mountCustomerHeader,
   mountOfflineBanner,
   openBranchInfoSheet,
@@ -36,7 +37,9 @@ function formatOptionLabel(option) {
   const raw = String(option.label || option.id || "").trim();
   if (!raw) return "";
   if (/^(no|without|with)\s/i.test(raw)) return raw;
-  return `No ${raw.charAt(0).toLowerCase()}${raw.slice(1)}`;
+  const lowered = `${raw.charAt(0).toLowerCase()}${raw.slice(1)}`;
+  if (option.group === "addin") return `With ${lowered}`;
+  return `No ${lowered}`;
 }
 
 function getVariantPriceRange(product) {
@@ -120,7 +123,6 @@ function createOrderSession(container) {
   const toolbarHost = container.querySelector("#order-toolbar");
   const catalogHost = container.querySelector("#order-catalog");
   const liveRegion = container.querySelector("#order-live-region");
-  const mobileCartBar = container.querySelector("#order-mobile-cart-bar");
 
   let destroyed = false;
   let loadSeq = 0;
@@ -130,6 +132,7 @@ function createOrderSession(container) {
   let categoriesList = [];
   let itemsList = [];
   let searchQuery = "";
+  let searchExpanded = false;
   let activeCategoryId = "";
   let manualScrollUntil = 0;
   let consumedDeepLink = false;
@@ -151,12 +154,6 @@ function createOrderSession(container) {
   let searchClearEl = null;
   let actionSlots = new Map();
 
-  let lastMobileCount = null;
-  let lastMobileTotal = null;
-  let mobileBadgeEl = null;
-  let mobileLabelEl = null;
-  let mobileTotalEl = null;
-
   function announce(message) {
     if (!liveRegion) return;
     liveRegion.textContent = "";
@@ -166,11 +163,11 @@ function createOrderSession(container) {
   }
 
   function getActiveCartTarget() {
-    const isMobile = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 767px)").matches;
-    if (isMobile && mobileCartBar && !mobileCartBar.hidden) {
-      return mobileCartBar.querySelector(".order-mobile-cart__cta") || mobileCartBar;
+    const isMobile = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 767px) and (min-height: 501px)").matches;
+    if (isMobile) {
+      return document.querySelector('#mb-bottom-nav [data-nav-id="cart"]') || document.getElementById("mb-bottom-nav");
     }
-    return container.querySelector("#mb-header-cart-link") || mobileCartBar;
+    return container.querySelector("#mb-header-cart-link") || document.querySelector('#mb-bottom-nav [data-nav-id="cart"]');
   }
 
   function syncToolbarSticky() {
@@ -426,61 +423,6 @@ function createOrderSession(container) {
     }
   }
 
-  function syncMobileCartBar(cartState) {
-    if (!mobileCartBar) return;
-    const count = cartState?.totals?.itemCount || 0;
-    const total = cartState?.totals?.total || 0;
-    const visible = count > 0;
-
-    mobileCartBar.hidden = !visible;
-    container.classList.toggle("has-mobile-cart-bar", visible);
-    document.body.classList.toggle("mb-order-mobile-cart-open", visible);
-
-    if (!visible) {
-      lastMobileCount = 0;
-      lastMobileTotal = 0;
-      return;
-    }
-
-    if (!mobileBadgeEl) {
-      mobileCartBar.textContent = "";
-      const link = document.createElement("a");
-      link.className = "order-mobile-cart__cta";
-      link.href = "/cart";
-
-      const left = document.createElement("span");
-      left.className = "order-mobile-cart__left";
-      left.appendChild(createIcon("ico-tray", { size: 20 }));
-
-      mobileBadgeEl = document.createElement("span");
-      mobileBadgeEl.className = "order-mobile-cart__badge";
-      left.appendChild(mobileBadgeEl);
-
-      mobileLabelEl = document.createElement("span");
-      left.appendChild(mobileLabelEl);
-
-      mobileTotalEl = document.createElement("span");
-      mobileTotalEl.className = "order-mobile-cart__total";
-
-      link.appendChild(left);
-      link.appendChild(mobileTotalEl);
-      mobileCartBar.appendChild(link);
-    }
-
-    const itemWord = count === 1 ? "item" : "items";
-    animateNumberTick(mobileBadgeEl, count, lastMobileCount);
-    mobileLabelEl.textContent = `View Cart · ${count} ${itemWord}`;
-    animateNumberTick(mobileTotalEl, total, lastMobileTotal, formatPeso);
-
-    const ctaLink = mobileCartBar.querySelector(".order-mobile-cart__cta");
-    if (ctaLink) {
-      ctaLink.setAttribute("aria-label", `View cart, ${count} ${itemWord}, total ${formatPeso(total)}`);
-    }
-
-    lastMobileCount = count;
-    lastMobileTotal = total;
-  }
-
   function openProductDetail(product, triggerImgEl = null) {
     if (!product) return;
     if (activeSheet) {
@@ -502,7 +444,10 @@ function createOrderSession(container) {
     const getUnitPrice = () => (selectedVariant ? Number(selectedVariant.price) || 0 : Number(product.price) || 0);
 
     const wrap = document.createElement("div");
-    wrap.className = "order-detail";
+    wrap.className = "order-detail order-detail--split";
+
+    const visualCol = document.createElement("div");
+    visualCol.className = "order-detail__visual";
 
     const stage = createProductStage(product, {
       host: "sheet",
@@ -511,7 +456,7 @@ function createOrderSession(container) {
       lazy: false
     });
     const detailImgEl = stage.querySelector(".flame-stage__img");
-    wrap.appendChild(stage);
+    visualCol.appendChild(stage);
 
     const summary = document.createElement("div");
     summary.className = "order-detail__summary";
@@ -534,7 +479,12 @@ function createOrderSession(container) {
       tag.textContent = product.tagline;
       summary.appendChild(tag);
     }
-    wrap.appendChild(summary);
+    visualCol.appendChild(summary);
+    wrap.appendChild(visualCol);
+
+    const controlsCol = document.createElement("div");
+    controlsCol.className = "order-detail__controls";
+    wrap.appendChild(controlsCol);
 
     if (Array.isArray(product.includes) && product.includes.length > 0) {
       const incSec = document.createElement("div");
@@ -559,7 +509,7 @@ function createOrderSession(container) {
         ul.appendChild(li);
       }
       incSec.appendChild(ul);
-      wrap.appendChild(incSec);
+      controlsCol.appendChild(incSec);
     }
 
     if (Array.isArray(product.ingredients) && product.ingredients.length > 0) {
@@ -579,7 +529,7 @@ function createOrderSession(container) {
         ul.appendChild(li);
       }
       ingSec.appendChild(ul);
-      wrap.appendChild(ingSec);
+      controlsCol.appendChild(ingSec);
     }
 
     let ctaTotalEl = null;
@@ -642,7 +592,7 @@ function createOrderSession(container) {
         radioLabels.push({ id: variant.id, el: label });
       }
       varFieldset.appendChild(varGrid);
-      wrap.appendChild(varFieldset);
+      controlsCol.appendChild(varFieldset);
     }
 
     if (options.length > 0) {
@@ -680,7 +630,7 @@ function createOrderSession(container) {
         optList.appendChild(row);
       }
       optFieldset.appendChild(optList);
-      wrap.appendChild(optFieldset);
+      controlsCol.appendChild(optFieldset);
     }
 
     const reqWrap = document.createElement("div");
@@ -722,7 +672,7 @@ function createOrderSession(container) {
 
     reqWrap.appendChild(reqHead);
     reqWrap.appendChild(textarea);
-    wrap.appendChild(reqWrap);
+    controlsCol.appendChild(reqWrap);
 
     const foot = document.createElement("div");
     foot.className = "order-detail__foot";
@@ -813,7 +763,7 @@ function createOrderSession(container) {
       title: product.name,
       contentNode: wrap,
       footerNode: foot,
-      maxWidth: 560,
+      maxWidth: 780,
       onClose: () => {
         activeSheet = null;
       }
@@ -831,31 +781,35 @@ function createOrderSession(container) {
     revertSplit();
     heroHost.textContent = "";
 
+    const band = document.createElement("div");
+    band.className = "order-hero__band";
+    band.setAttribute("data-enter", "");
+
+    const wordmarkBg = document.createElement("div");
+    wordmarkBg.className = "order-hero__ghost";
+    wordmarkBg.setAttribute("aria-hidden", "true");
+    wordmarkBg.textContent = "THE GRILL";
+    band.appendChild(wordmarkBg);
+
     const grid = document.createElement("div");
     grid.className = "order-hero__grid";
 
     const copy = document.createElement("div");
     copy.className = "order-hero__copy";
 
-    const eyebrow = document.createElement("p");
-    eyebrow.className = "order-hero__eyebrow";
-    const eyIdx = document.createElement("span");
-    eyIdx.className = "order-hero__eyebrow-index";
-    eyIdx.textContent = "00";
-    const eyTxt = document.createElement("span");
-    eyTxt.textContent = "Live branch menu";
-    eyebrow.appendChild(eyIdx);
-    eyebrow.appendChild(eyTxt);
-    copy.appendChild(eyebrow);
+    const ribbon = document.createElement("span");
+    ribbon.className = "mb-ribbon";
+    ribbon.textContent = `${currentBranch.shortName || currentBranch.name} · LIVE GRILL`;
+    copy.appendChild(ribbon);
 
     const headline = document.createElement("h1");
     headline.className = "order-hero__headline";
-    headline.textContent = "Fresh off the flat-top";
+    headline.textContent = "THE GRILL";
     copy.appendChild(headline);
 
     const scriptLine = document.createElement("p");
     scriptLine.className = "order-hero__script";
-    scriptLine.textContent = "Seared to order and packed hot from your selected kitchen.";
+    scriptLine.textContent = "Seared hot on cast iron, stacked fresh to order.";
     copy.appendChild(scriptLine);
 
     const branchCard = document.createElement("div");
@@ -867,18 +821,18 @@ function createOrderSession(container) {
     const pinBox = document.createElement("span");
     pinBox.className = "order-branch-card__pin";
     pinBox.setAttribute("aria-hidden", "true");
-    pinBox.appendChild(createIcon("ico-pin", { size: 22 }));
+    pinBox.appendChild(createIcon("ico-pin", { size: 20 }));
 
     const branchMeta = document.createElement("div");
     branchMeta.className = "order-branch-card__meta";
 
     const kicker = document.createElement("span");
     kicker.className = "order-branch-card__kicker";
-    kicker.textContent = "Selected branch";
+    kicker.textContent = "PREPARING FROM";
 
     const branchHeading = document.createElement("h2");
     branchHeading.className = "order-branch-card__name";
-    branchHeading.textContent = `Ordering from ${currentBranch.name}`;
+    branchHeading.textContent = currentBranch.name;
 
     const addr = document.createElement("p");
     addr.className = "order-branch-card__address";
@@ -898,7 +852,7 @@ function createOrderSession(container) {
     const infoBtn = document.createElement("button");
     infoBtn.type = "button";
     infoBtn.className = "order-branch-card__btn";
-    infoBtn.appendChild(createIcon("ico-info", { size: 17 }));
+    infoBtn.appendChild(createIcon("ico-info", { size: 16 }));
     const infoLbl = document.createElement("span");
     infoLbl.textContent = "Branch info";
     infoBtn.appendChild(infoLbl);
@@ -909,19 +863,14 @@ function createOrderSession(container) {
     const switchBtn = document.createElement("button");
     switchBtn.type = "button";
     switchBtn.className = "order-branch-card__btn order-branch-card__btn--switch";
-    switchBtn.appendChild(createIcon("ico-refresh", { size: 16 }));
+    switchBtn.appendChild(createIcon("ico-refresh", { size: 15 }));
     const switchLbl = document.createElement("span");
     switchLbl.textContent = "Switch";
     switchBtn.appendChild(switchLbl);
     switchBtn.addEventListener("click", openSwitcher);
 
-    const modesNote = document.createElement("span");
-    modesNote.className = "order-branch-card__modes";
-    modesNote.textContent = "Delivery (Cash) · Pick-up (Cash / Counter)";
-
     branchActions.appendChild(infoBtn);
     branchActions.appendChild(switchBtn);
-    branchActions.appendChild(modesNote);
     branchCard.appendChild(branchActions);
 
     copy.appendChild(branchCard);
@@ -963,7 +912,7 @@ function createOrderSession(container) {
       const titleCol = document.createElement("div");
       const featLbl = document.createElement("span");
       featLbl.className = "order-featured__label";
-      featLbl.textContent = "Featured on the grill";
+      featLbl.textContent = "• HOUSE SIGNATURE •";
       const featTitle = document.createElement("h2");
       featTitle.className = "order-featured__title";
       featTitle.textContent = featured.name;
@@ -978,18 +927,13 @@ function createOrderSession(container) {
       head.appendChild(featPrice);
       body.appendChild(head);
 
-      const tag = document.createElement("p");
-      tag.className = "order-featured__tagline";
-      tag.textContent = featured.tagline;
-      body.appendChild(tag);
-
       const controls = document.createElement("div");
       controls.className = "order-featured__controls";
 
       const inspectBtn = document.createElement("button");
       inspectBtn.type = "button";
       inspectBtn.className = "mb-btn mb-btn--secondary order-featured__inspect";
-      inspectBtn.textContent = "Inspect & Customize";
+      inspectBtn.textContent = "Customize";
       inspectBtn.addEventListener("click", () => openProductDetail(featured, stageImg));
 
       const quickSlot = document.createElement("div");
@@ -1004,8 +948,9 @@ function createOrderSession(container) {
       grid.appendChild(spot);
     }
 
-    heroHost.appendChild(grid);
-    revertSplit = revealTextWithSplitType(headline, { stagger: 0.032, y: 28, duration: 0.68 });
+    band.appendChild(grid);
+    heroHost.appendChild(band);
+    revertSplit = revealTextWithSplitType(headline, { stagger: 0.032, y: 24, duration: 0.6 });
   }
 
   function renderToolbar() {
@@ -1075,15 +1020,22 @@ function createOrderSession(container) {
     rail.appendChild(track);
     inner.appendChild(rail);
 
-    const searchWrap = document.createElement("div");
-    searchWrap.className = "order-search";
+    const searchToggleBtn = document.createElement("button");
+    searchToggleBtn.type = "button";
+    searchToggleBtn.className = `order-search-toggle${searchExpanded || searchQuery ? " is-open" : ""}`;
+    searchToggleBtn.setAttribute("aria-label", "Toggle menu search");
+    searchToggleBtn.setAttribute("aria-expanded", String(Boolean(searchExpanded || searchQuery)));
+    searchToggleBtn.appendChild(createIcon("ico-search", { size: 18 }));
 
-    searchWrap.appendChild(createIcon("ico-search", { size: 18, className: "mb-icon order-search__icon" }));
+    const searchWrap = document.createElement("div");
+    searchWrap.className = `order-search${searchExpanded || searchQuery ? " is-open" : ""}`;
+
+    searchWrap.appendChild(createIcon("ico-search", { size: 17, className: "mb-icon order-search__icon" }));
 
     searchInputEl = document.createElement("input");
     searchInputEl.type = "search";
     searchInputEl.className = "order-search__input";
-    searchInputEl.placeholder = "Search burgers, combos, drinks";
+    searchInputEl.placeholder = "Search menu...";
     searchInputEl.setAttribute("aria-label", "Search menu items");
     searchInputEl.autocomplete = "off";
     searchInputEl.value = searchQuery;
@@ -1094,6 +1046,15 @@ function createOrderSession(container) {
     searchClearEl.setAttribute("aria-label", "Clear search");
     searchClearEl.hidden = !searchQuery;
     searchClearEl.appendChild(createIcon("ico-close", { size: 16 }));
+
+    searchToggleBtn.addEventListener("click", () => {
+      searchExpanded = !searchExpanded;
+      const open = searchExpanded || Boolean(searchQuery);
+      searchWrap.classList.toggle("is-open", open);
+      searchToggleBtn.classList.toggle("is-open", open);
+      searchToggleBtn.setAttribute("aria-expanded", String(open));
+      if (open) searchInputEl.focus();
+    });
 
     searchInputEl.addEventListener("input", () => {
       searchQuery = searchInputEl.value.trim().toLowerCase();
@@ -1111,6 +1072,7 @@ function createOrderSession(container) {
 
     searchWrap.appendChild(searchInputEl);
     searchWrap.appendChild(searchClearEl);
+    inner.appendChild(searchToggleBtn);
     inner.appendChild(searchWrap);
 
     toolbarHost.appendChild(inner);
@@ -1257,6 +1219,7 @@ function createOrderSession(container) {
     if (!catalogHost) return;
     detachParallax();
     cleanupStagger();
+    disposeStageCleanups(catalogHost);
     catalogHost.textContent = "";
 
     const preservedFeatured = new Map();
@@ -1478,7 +1441,6 @@ function createOrderSession(container) {
       renderHero();
       renderToolbar();
       renderCatalog();
-      syncMobileCartBar(cartStore.getState());
       syncToolbarSticky();
 
       if (!consumedDeepLink) {
@@ -1535,7 +1497,6 @@ function createOrderSession(container) {
   unsubscribeCart = cartStore.subscribe((state) => {
     if (destroyed) return;
     syncAllActionSlots(state);
-    syncMobileCartBar(state);
   });
 
   window.addEventListener("scroll", onWindowScroll, { passive: true });
@@ -1562,6 +1523,7 @@ function createOrderSession(container) {
       railResizeObserver = null;
     }
     detachParallax();
+    disposeStageCleanups(container);
     revertSplit();
     cleanupStagger();
     unsubscribeCart();

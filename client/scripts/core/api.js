@@ -1,7 +1,8 @@
+const CACHE_TTL_MS = 120_000;
 const branchMenuCache = new Map();
 let bootstrapCache = null;
 
-async function requestJson(url, options = {}) {
+export async function requestJson(url, options = {}) {
   let res;
   try {
     res = await fetch(url, {
@@ -36,9 +37,12 @@ async function requestJson(url, options = {}) {
 }
 
 export async function fetchBootstrap({ force = false } = {}) {
-  if (bootstrapCache && !force) return bootstrapCache;
+  const now = Date.now();
+  if (bootstrapCache && !force && now - bootstrapCache.at < CACHE_TTL_MS) {
+    return bootstrapCache.data;
+  }
   const data = await requestJson("/api/public/bootstrap");
-  bootstrapCache = data;
+  bootstrapCache = { data, at: now };
   return data;
 }
 
@@ -49,11 +53,13 @@ export async function fetchBranches({ force = false } = {}) {
 
 export async function fetchBranchMenu(branchId, { force = false } = {}) {
   if (!branchId) throw new Error("Choose a branch first.");
-  if (branchMenuCache.has(branchId) && !force) {
-    return branchMenuCache.get(branchId);
+  const now = Date.now();
+  const cached = branchMenuCache.get(branchId);
+  if (cached && !force && now - cached.at < CACHE_TTL_MS) {
+    return cached.data;
   }
   const data = await requestJson(`/api/public/branches/${encodeURIComponent(branchId)}/menu`);
-  branchMenuCache.set(branchId, data);
+  branchMenuCache.set(branchId, { data, at: now });
   return data;
 }
 
@@ -69,16 +75,20 @@ export async function validatePromoOnServer({ code, branchId, subtotal }) {
   });
 }
 
-export async function submitCustomerOrder(payload) {
-  return requestJson("/api/public/orders", {
+export async function submitCustomerOrder(payload, csrfToken = "") {
+  const headers = csrfToken ? { "X-CSRF-Token": csrfToken } : {};
+  return requestJson("/api/customer/orders", {
     method: "POST",
+    headers,
     body: JSON.stringify(payload)
   });
 }
 
 export async function fetchOrderStatus(orderNumber, trackingToken) {
-  const qs = new URLSearchParams({ token: trackingToken || "" }).toString();
-  return requestJson(`/api/public/orders/${encodeURIComponent(orderNumber)}?${qs}`);
+  return requestJson("/api/public/orders/track", {
+    method: "POST",
+    body: JSON.stringify({ orderNumber, trackingToken })
+  });
 }
 
 export async function lookupSavedOrders(tokens) {

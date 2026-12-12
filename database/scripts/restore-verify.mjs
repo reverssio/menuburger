@@ -30,7 +30,9 @@ const REQUIRED_TABLES = [
   "order_status_history",
   "payments",
   "price_change_logs",
-  "audit_logs"
+  "audit_logs",
+  "customers",
+  "customer_carts"
 ];
 
 function sha256Json(value) {

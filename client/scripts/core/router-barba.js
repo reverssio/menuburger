@@ -1,5 +1,8 @@
-import { createIcon } from "./icons.js";
+import { getCartStore } from "./cart-store.js";
+import { initCustomerAuth } from "./customer-auth.js";
 import { isReducedMotion } from "./motion.js";
+import { closeAllOverlays, forceReleaseAllScrollLocks } from "./scroll-lock.js";
+import { mountFloatingBottomNav, syncFloatingBottomNav } from "./ui-shell.js";
 
 const PAGE_STYLESHEETS = {
   landing: ["/styles/landing.css"],
@@ -9,7 +12,32 @@ const PAGE_STYLESHEETS = {
   checkout: ["/styles/customer.css", "/styles/checkout.css"],
   "order-status": ["/styles/customer.css", "/styles/post-order.css"],
   orders: ["/styles/customer.css", "/styles/post-order.css"],
-  "not-found": ["/styles/customer.css"]
+  account: ["/styles/customer.css", "/styles/account.css"],
+  login: ["/styles/customer.css", "/styles/auth.css"],
+  signup: ["/styles/customer.css", "/styles/auth.css"],
+  settings: ["/styles/customer.css", "/styles/settings.css"],
+  "not-found": ["/styles/customer.css", "/styles/branches.css"]
+};
+
+const ALL_ROUTE_STYLE_PATHS = new Set(
+  Object.values(PAGE_STYLESHEETS)
+    .flat()
+    .filter((href) => href !== "/styles/customer.css")
+);
+
+const ROUTE_RANK = {
+  landing: 0,
+  branches: 1,
+  order: 1,
+  cart: 2,
+  checkout: 2,
+  orders: 3,
+  "order-status": 3,
+  account: 4,
+  login: 4,
+  signup: 4,
+  settings: 5,
+  "not-found": 5
 };
 
 const PAGE_MODULES = {
@@ -20,6 +48,10 @@ const PAGE_MODULES = {
   checkout: "/scripts/customer/checkout-page.js",
   "order-status": "/scripts/customer/order-status-page.js",
   orders: "/scripts/customer/orders-page.js",
+  account: "/scripts/customer/account-page.js",
+  login: "/scripts/customer/auth-page.js",
+  signup: "/scripts/customer/auth-page.js",
+  settings: "/scripts/customer/settings-page.js",
   "not-found": "/scripts/customer/branches-page.js"
 };
 
@@ -27,38 +59,43 @@ const controllers = new Map();
 let activeNamespace = null;
 let activeCleanup = null;
 let initialized = false;
+let navGen = 0;
 
 export function registerPageController(namespace, controller) {
   controllers.set(namespace, controller);
 }
 
-function ensureCurtain() {
-  let curtain = document.getElementById("mb-barba-curtain");
-  if (!curtain) {
-    curtain = document.createElement("div");
-    curtain.id = "mb-barba-curtain";
-    curtain.className = "mb-curtain";
-    curtain.setAttribute("aria-hidden", "true");
-    const mark = document.createElement("div");
-    mark.className = "mb-curtain__mark";
-    mark.appendChild(createIcon("icon-mb-symbol-amber", { size: 34 }));
-    const label = document.createElement("span");
-    label.textContent = "MenuBurger";
-    mark.appendChild(label);
-    curtain.appendChild(mark);
-    document.body.appendChild(curtain);
-  }
-  return curtain;
+function getTransitionDirection(fromNs, toNs) {
+  const fromRank = Object.prototype.hasOwnProperty.call(ROUTE_RANK, fromNs) ? ROUTE_RANK[fromNs] : 0;
+  const toRank = Object.prototype.hasOwnProperty.call(ROUTE_RANK, toNs) ? ROUTE_RANK[toNs] : 0;
+  return toRank >= fromRank ? 1 : -1;
 }
 
-function syncStylesheets(namespace) {
+function getExistingStylesheetMap() {
+  const existingLinks = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
+  const byPath = new Map();
+  for (const link of existingLinks) {
+    let pathname = "";
+    try {
+      pathname = new URL(link.href, window.location.origin).pathname;
+    } catch {
+      continue;
+    }
+    if (byPath.has(pathname)) {
+      link.remove();
+      continue;
+    }
+    byPath.set(pathname, link);
+  }
+  return byPath;
+}
+
+function preloadStylesheets(namespace) {
   const wanted = PAGE_STYLESHEETS[namespace] || ["/styles/customer.css"];
-  const existingHrefs = new Set(
-    Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map((l) => new URL(l.href, location.origin).pathname)
-  );
+  const existingByPath = getExistingStylesheetMap();
   const promises = [];
   for (const href of wanted) {
-    if (existingHrefs.has(href)) continue;
+    if (existingByPath.has(href)) continue;
     const link = document.createElement("link");
     link.rel = "stylesheet";
     link.href = href;
@@ -67,12 +104,22 @@ function syncStylesheets(namespace) {
       new Promise((resolve) => {
         link.addEventListener("load", resolve, { once: true });
         link.addEventListener("error", resolve, { once: true });
-        setTimeout(resolve, 1200);
+        setTimeout(resolve, 900);
       })
     );
     document.head.appendChild(link);
   }
   return Promise.all(promises);
+}
+
+function pruneStaleStylesheets(activeNs) {
+  const wanted = new Set(PAGE_STYLESHEETS[activeNs] || ["/styles/customer.css"]);
+  const existingByPath = getExistingStylesheetMap();
+  for (const [pathname, link] of existingByPath.entries()) {
+    if (ALL_ROUTE_STYLE_PATHS.has(pathname) && !wanted.has(pathname)) {
+      link.remove();
+    }
+  }
 }
 
 async function resolveController(namespace) {
@@ -87,25 +134,59 @@ async function resolveController(namespace) {
   return controllers.get(namespace) || null;
 }
 
-async function mountNamespace(namespace, container) {
+function teardownActiveController() {
+  closeAllOverlays({ restoreScroll: false });
+  forceReleaseAllScrollLocks({ restoreScroll: false });
   if (activeCleanup) {
-    try {
-      activeCleanup();
-    } catch {}
+    const fn = activeCleanup;
     activeCleanup = null;
+    try {
+      fn();
+    } catch {}
   }
+}
+
+async function mountNamespace(namespace, container, { deferPrune = false } = {}) {
+  const myGen = ++navGen;
+  teardownActiveController();
+
   activeNamespace = namespace;
-  document.documentElement.classList.remove("theme-dark", "is-scrolled");
+  document.documentElement.classList.remove("theme-dark", "is-scrolled", "is-model-unavailable", "mb-loader-active");
+  document.documentElement.dataset.mbNamespace = namespace || "";
   document.body.style.overflow = "";
-  await syncStylesheets(namespace);
+  document.body.style.cursor = "";
+  syncFloatingBottomNav(namespace);
+
+  await preloadStylesheets(namespace);
+  if (myGen !== navGen) return;
+  if (!deferPrune) {
+    pruneStaleStylesheets(namespace);
+  }
+
   const ctrl = await resolveController(namespace);
+  if (myGen !== navGen) return;
+
   if (ctrl && typeof ctrl.mount === "function") {
     const cleanup = await ctrl.mount(container);
-    activeCleanup = typeof cleanup === "function" ? cleanup : (typeof ctrl.unmount === "function" ? () => ctrl.unmount() : null);
+    if (myGen !== navGen) {
+      if (typeof cleanup === "function") {
+        try {
+          cleanup();
+        } catch {}
+      }
+      return;
+    }
+    activeCleanup =
+      typeof cleanup === "function"
+        ? cleanup
+        : typeof ctrl.unmount === "function"
+          ? () => ctrl.unmount()
+          : null;
   }
 }
 
 export function navigateTo(url) {
+  closeAllOverlays({ restoreScroll: false });
   if (window.barba && typeof window.barba.go === "function" && !String(url).startsWith("/staff")) {
     try {
       const targetHref = new URL(url, window.location.origin).href;
@@ -120,15 +201,21 @@ export function initCustomerRouter() {
   if (initialized) return;
   initialized = true;
 
+  const cartStore = getCartStore();
+  initCustomerAuth();
+  mountFloatingBottomNav(cartStore);
+
   const currentContainer = document.querySelector('[data-barba="container"]');
   const initialNs = currentContainer?.dataset?.barbaNamespace || null;
   if (initialNs && currentContainer) {
     mountNamespace(initialNs, currentContainer);
   }
 
+  window.addEventListener("popstate", () => {
+    closeAllOverlays({ restoreScroll: false });
+  });
+
   if (!window.barba) return;
-  const curtain = ensureCurtain();
-  const mark = curtain.querySelector(".mb-curtain__mark");
 
   window.barba.init({
     prevent: ({ el, href }) => {
@@ -139,6 +226,7 @@ export function initCustomerRouter() {
         if (parsed.origin !== window.location.origin) return true;
         if (parsed.pathname.startsWith("/staff") || parsed.pathname.startsWith("/api")) return true;
         if (parsed.pathname === window.location.pathname && parsed.hash && parsed.search === window.location.search) return true;
+        if (parsed.pathname === window.location.pathname && parsed.search === window.location.search && !parsed.hash) return true;
         return false;
       } catch {
         return true;
@@ -146,21 +234,18 @@ export function initCustomerRouter() {
     },
     transitions: [
       {
-        name: "mb-curtain-wipe",
-        async leave(data) {
-          const reduced = isReducedMotion() || !window.gsap;
-          if (!reduced) {
-            curtain.style.transformOrigin = "bottom";
-            await window.gsap.to(curtain, { scaleY: 1, duration: 0.34, ease: "expo.inOut" });
-            if (mark) window.gsap.to(mark, { opacity: 1, duration: 0.16 });
-          }
-          if (activeCleanup) {
-            try {
-              activeCleanup();
-            } catch {}
-            activeCleanup = null;
-          }
+        name: "mb-directional-slide",
+        sync: true,
+        async beforeLeave(data) {
+          closeAllOverlays({ restoreScroll: false });
           const leavingNs = data.current?.namespace;
+          const nextNs = data.next?.namespace;
+          syncFloatingBottomNav(nextNs);
+          await Promise.all([
+            preloadStylesheets(nextNs),
+            resolveController(nextNs)
+          ]);
+          teardownActiveController();
           const prevCtrl = controllers.get(leavingNs);
           if (prevCtrl && typeof prevCtrl.unmount === "function") {
             try {
@@ -168,15 +253,91 @@ export function initCustomerRouter() {
             } catch {}
           }
         },
-        async enter(data) {
+        async leave(data) {
+          const leavingNs = data.current?.namespace;
           const nextNs = data.next?.namespace;
-          window.scrollTo(0, 0);
-          await mountNamespace(nextNs, data.next?.container);
+          const dir = getTransitionDirection(leavingNs, nextNs);
           const reduced = isReducedMotion() || !window.gsap;
+          const curContainer = data.current?.container;
+          if (!curContainer) return;
+
+          const curScroll = window.scrollY || 0;
+          curContainer.style.position = "fixed";
+          curContainer.style.insetBlockStart = `${-curScroll}px`;
+          curContainer.style.insetInline = "0";
+          curContainer.style.inlineSize = "100%";
+          curContainer.style.zIndex = "1";
+          curContainer.style.pointerEvents = "none";
+
           if (!reduced) {
-            if (mark) window.gsap.set(mark, { opacity: 0 });
-            curtain.style.transformOrigin = "top";
-            await window.gsap.to(curtain, { scaleY: 0, duration: 0.42, ease: "expo.inOut" });
+            await window.gsap.to(curContainer, {
+              x: -16 * dir,
+              opacity: 0,
+              duration: 0.22,
+              ease: "power2.out"
+            });
+          }
+        },
+        async enter(data) {
+          const leavingNs = data.current?.namespace;
+          const nextNs = data.next?.namespace;
+          const dir = getTransitionDirection(leavingNs, nextNs);
+          const reduced = isReducedMotion() || !window.gsap;
+          const nextContainer = data.next?.container;
+
+          window.scrollTo(0, 0);
+
+          if (nextContainer) {
+            nextContainer.style.position = "relative";
+            nextContainer.style.zIndex = "2";
+            if (!reduced) {
+              window.gsap.set(nextContainer, { opacity: 0.38, x: 22 * dir });
+            }
+          }
+
+          await mountNamespace(nextNs, nextContainer, { deferPrune: true });
+
+          if (!reduced && nextContainer) {
+            await window.gsap.to(nextContainer, {
+              x: 0,
+              opacity: 1,
+              duration: 0.24,
+              ease: "expo.out",
+              clearProps: "transform,opacity,position,zIndex"
+            });
+          } else if (nextContainer) {
+            nextContainer.style.opacity = "";
+            nextContainer.style.transform = "";
+            nextContainer.style.position = "";
+            nextContainer.style.zIndex = "";
+          }
+        },
+        after(data) {
+          if (data.current?.container && data.current.container.parentNode) {
+            data.current.container.remove();
+          }
+          const nextNs = data.next?.namespace;
+          if (nextNs) {
+            pruneStaleStylesheets(nextNs);
+          }
+          const nextContainer = data.next?.container;
+          const reduced = isReducedMotion() || !window.gsap;
+          if (!reduced && nextContainer) {
+            const enterNodes = nextContainer.querySelectorAll("[data-enter]");
+            if (enterNodes.length > 0) {
+              window.gsap.fromTo(
+                enterNodes,
+                { y: 10, opacity: 0.72 },
+                {
+                  y: 0,
+                  opacity: 1,
+                  duration: 0.28,
+                  stagger: 0.03,
+                  ease: "power3.out",
+                  clearProps: "transform,opacity"
+                }
+              );
+            }
           }
         }
       }
@@ -184,9 +345,15 @@ export function initCustomerRouter() {
   });
 
   window.addEventListener("pageshow", (ev) => {
-    if (ev.persisted && activeNamespace) {
+    if (ev.persisted) {
+      closeAllOverlays({ restoreScroll: false });
       const container = document.querySelector('[data-barba="container"]');
-      if (container) mountNamespace(activeNamespace, container);
+      const ns = container?.dataset?.barbaNamespace || activeNamespace;
+      if (ns && container) {
+        container.style.opacity = "";
+        container.style.transform = "";
+        mountNamespace(ns, container);
+      }
     }
   });
 }

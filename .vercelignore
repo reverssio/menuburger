@@ -1,0 +1,6 @@
+database/
+docs/
+.env
+.env.*
+accounts.txt
+*.log

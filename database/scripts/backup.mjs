@@ -11,6 +11,8 @@ const TABLES = [
   "branches",
   "roles",
   "staff_users",
+  "customers",
+  "customer_carts",
   "categories",
   "menu_items",
   "menu_item_variants",

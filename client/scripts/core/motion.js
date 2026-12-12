@@ -1,8 +1,69 @@
+import { CUSTOMER_UI_PREFS_KEY } from "/shared/config.js";
+import { registerLenis } from "./scroll-lock.js";
+
 export function isReducedMotion() {
+  if (typeof document !== "undefined") {
+    const pref = document.documentElement?.dataset?.motionPref;
+    if (pref === "reduce") return true;
+    if (pref === "no-preference") return false;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(CUSTOMER_UI_PREFS_KEY) || "{}");
+      if (saved?.motionPref === "reduce") return true;
+      if (saved?.motionPref === "no-preference") return false;
+    } catch {}
+  }
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
     return false;
   }
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function animateHeightCollapse(el, open) {
+  if (!el) return;
+  if (isReducedMotion() || !window.gsap) {
+    el.hidden = !open;
+    el.style.height = "";
+    el.style.opacity = "";
+    el.style.overflow = "";
+    return;
+  }
+  window.gsap.killTweensOf(el);
+  if (open) {
+    el.hidden = false;
+    el.style.overflow = "hidden";
+    el.style.height = "auto";
+    const fullH = el.scrollHeight;
+    window.gsap.fromTo(
+      el,
+      { height: 0, opacity: 0 },
+      {
+        height: fullH,
+        opacity: 1,
+        duration: 0.34,
+        ease: "expo.out",
+        onComplete: () => {
+          el.style.height = "";
+          el.style.overflow = "";
+        }
+      }
+    );
+  } else {
+    el.style.overflow = "hidden";
+    window.gsap.to(el, {
+      height: 0,
+      opacity: 0,
+      duration: 0.26,
+      ease: "power2.inOut",
+      onComplete: () => {
+        el.hidden = true;
+        el.style.height = "";
+        el.style.opacity = "";
+        el.style.overflow = "";
+      }
+    });
+  }
 }
 
 export function animateNumberTick(el, nextValue, prevValue, formatFn = (v) => String(v)) {
@@ -505,8 +566,10 @@ export function createSubpageLenis() {
   }
   const lenis = new window.Lenis({
     lerp: 0.1,
-    wheelMultiplier: 0.95
+    wheelMultiplier: 0.95,
+    smoothTouch: false
   });
+  const unregister = registerLenis(lenis);
   if (window.ScrollTrigger) {
     window.gsap.registerPlugin(window.ScrollTrigger);
     lenis.on("scroll", window.ScrollTrigger.update);
@@ -518,6 +581,7 @@ export function createSubpageLenis() {
   return {
     lenis,
     destroy: () => {
+      unregister();
       window.gsap.ticker.remove(tick);
       try {
         lenis.destroy();

@@ -1,6 +1,22 @@
-import { insert, patch, remove, select } from "../db/supabase.js";
+import { SESSION_SECRET } from "../config/env.js";
+import { insert, patch, remove, rpc, select } from "../db/supabase.js";
 import { requireStaff } from "../middleware/auth.js";
-import { readJsonBody, sendJson } from "../utils/http.js";
+import { getClientIp } from "../middleware/rateLimit.js";
+import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../utils/http.js";
+
+async function auditStaffAction(req, auth, eventType, targetTable, targetId, details = {}, branchId = null) {
+  await rpc("server_record_staff_audit", {
+    p_server_secret: SESSION_SECRET,
+    p_actor_user_id: auth.user.id,
+    p_actor_role: auth.user.roleCode,
+    p_branch_id: branchId || auth.user.branchId || null,
+    p_event_type: eventType,
+    p_target_table: targetTable,
+    p_target_id: String(targetId || ""),
+    p_details: details,
+    p_ip: getClientIp(req)
+  });
+}
 
 export async function handleStaffMenuRoutes(req, res, urlObj) {
   const { pathname } = urlObj;
@@ -48,7 +64,7 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     const updates = {};
     if (body.base_price_php !== undefined) {
       const price = Number.parseInt(String(body.base_price_php), 10);
-      if (!Number.isFinite(price) || price < 0) return sendJson(res, 400, { ok: false, error: "Invalid price." });
+      if (!Number.isFinite(price) || price < 0 || price > 100000) return sendJson(res, 400, { ok: false, error: "Invalid price." });
       updates.base_price_php = price;
     }
     if (typeof body.is_active === "boolean") updates.is_active = body.is_active;
@@ -62,6 +78,7 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     }
     const updated = await patch("menu_items", `id=eq.${encodeURIComponent(itemId)}`, updates, auth.token);
     if (!updated.ok) return sendJson(res, 400, { ok: false, error: "Failed to update menu item." });
+    await auditStaffAction(req, auth, "menu_item_updated", "menu_items", itemId, { fields: Object.keys(updates) });
     return sendJson(res, 200, { ok: true, item: updated.data?.[0] || null });
   }
 
@@ -73,11 +90,12 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     const varId = varPatchMatch[1];
     const body = await readJsonBody(req);
     const price = Number.parseInt(String(body.price_php), 10);
-    if (!Number.isFinite(price) || price < 0) {
+    if (!Number.isFinite(price) || price < 0 || price > 100000) {
       return sendJson(res, 400, { ok: false, error: "Invalid variant price." });
     }
     const updated = await patch("menu_item_variants", `id=eq.${encodeURIComponent(varId)}`, { price_php: price }, auth.token);
     if (!updated.ok) return sendJson(res, 400, { ok: false, error: "Failed to update variant price." });
+    await auditStaffAction(req, auth, "menu_variant_updated", "menu_item_variants", varId, { price_php: price });
     return sendJson(res, 200, { ok: true, variant: updated.data?.[0] || null });
   }
 
@@ -88,8 +106,8 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     const body = await readJsonBody(req);
     const targetBranch = auth.user.roleCode === "branch_manager" ? auth.user.branchId : String(body.branchId || "").trim();
     const menuItemId = String(body.menuItemId || "").trim();
-    if (!targetBranch || !menuItemId) {
-      return sendJson(res, 400, { ok: false, error: "branchId and menuItemId are required." });
+    if (!isValidSlugId(targetBranch) || !isValidSlugId(menuItemId, 60)) {
+      return sendJson(res, 400, { ok: false, error: "Valid branchId and menuItemId are required." });
     }
     if (auth.user.roleCode === "branch_manager" && body.branchId && body.branchId !== auth.user.branchId) {
       return sendJson(res, 403, { ok: false, error: "Branch Managers can only edit their assigned branch." });
@@ -103,7 +121,7 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
         updates.price_override_php = null;
       } else {
         const p = Number.parseInt(String(body.price_override_php), 10);
-        if (!Number.isFinite(p) || p < 0) return sendJson(res, 400, { ok: false, error: "Invalid branch override price." });
+        if (!Number.isFinite(p) || p < 0 || p > 100000) return sendJson(res, 400, { ok: false, error: "Invalid branch override price." });
         updates.price_override_php = p;
       }
     }
@@ -120,6 +138,7 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     if (!updated.ok || !Array.isArray(updated.data) || updated.data.length === 0) {
       return sendJson(res, 400, { ok: false, error: "Could not update branch menu availability." });
     }
+    await auditStaffAction(req, auth, "branch_menu_item_updated", "branch_menu_items", `${targetBranch}:${menuItemId}`, updates, targetBranch);
     return sendJson(res, 200, { ok: true, branchMenuItem: updated.data[0] });
   }
 
@@ -150,6 +169,7 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     if (!updated.ok || !updated.data?.length) {
       return sendJson(res, 400, { ok: false, error: "Failed to update branch." });
     }
+    await auditStaffAction(req, auth, "branch_updated", "branches", branchId, { fields: Object.keys(updates) }, branchId);
     return sendJson(res, 200, { ok: true, branch: updated.data[0] });
   }
 
@@ -167,18 +187,22 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
     const body = await readJsonBody(req);
-    const code = String(body.code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+    const code = String(body.code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 32);
     const label = String(body.label || "").trim().slice(0, 120);
     const discountType = body.discount_type === "fixed" ? "fixed" : "percent";
     const discountValue = Number.parseInt(String(body.discount_value || 0), 10);
-    const minSpend = Math.max(0, Number.parseInt(String(body.min_spend_php || 0), 10) || 0);
-    const branchId = auth.user.roleCode === "branch_manager" ? auth.user.branchId : (body.branch_id || null);
+    const minSpend = Math.max(0, Math.min(100000, Number.parseInt(String(body.min_spend_php || 0), 10) || 0));
+    const rawBranch = typeof body.branch_id === "string" ? body.branch_id.trim() : "";
+    const branchId = auth.user.roleCode === "branch_manager" ? auth.user.branchId : (rawBranch && isValidSlugId(rawBranch) ? rawBranch : null);
 
     if (code.length < 3 || !label || !Number.isFinite(discountValue) || discountValue <= 0) {
       return sendJson(res, 400, { ok: false, error: "Valid code, label, and positive discount value are required." });
     }
     if (discountType === "percent" && discountValue > 80) {
       return sendJson(res, 400, { ok: false, error: "Percentage discounts cannot exceed 80%." });
+    }
+    if (discountType === "fixed" && discountValue > 5000) {
+      return sendJson(res, 400, { ok: false, error: "Fixed discounts cannot exceed 5000 PHP." });
     }
     const created = await insert(
       "discounts",
@@ -194,8 +218,9 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
       auth.token
     );
     if (!created.ok) {
-      return sendJson(res, 400, { ok: false, error: created.data?.message || "Could not create discount code." });
+      return sendJson(res, 400, { ok: false, error: "Could not create discount code. Check that the code is unique." });
     }
+    await auditStaffAction(req, auth, "discount_created", "discounts", created.data?.[0]?.id || code, { code, discountType, discountValue }, branchId);
     return sendJson(res, 201, { ok: true, discount: created.data?.[0] || null });
   }
 
@@ -204,19 +229,28 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "branch_manager"], requireCsrf: true });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const id = Number.parseInt(discountMatch[1], 10);
+    const id = parsePositiveInt32(discountMatch[1]);
+    if (!id) return sendJson(res, 400, { ok: false, error: "Invalid discount ID." });
+
     if (method === "DELETE") {
       const deleted = await remove("discounts", `id=eq.${id}`, auth.token);
       if (!deleted.ok) return sendJson(res, 400, { ok: false, error: "Could not delete discount." });
+      await auditStaffAction(req, auth, "discount_deleted", "discounts", id, {});
       return sendJson(res, 200, { ok: true });
     }
     const body = await readJsonBody(req);
     const updates = {};
     if (typeof body.is_active === "boolean") updates.is_active = body.is_active;
     if (typeof body.label === "string" && body.label.trim()) updates.label = body.label.trim().slice(0, 120);
-    if (body.min_spend_php !== undefined) updates.min_spend_php = Math.max(0, Number.parseInt(String(body.min_spend_php), 10) || 0);
+    if (body.min_spend_php !== undefined) {
+      updates.min_spend_php = Math.max(0, Math.min(100000, Number.parseInt(String(body.min_spend_php), 10) || 0));
+    }
+    if (Object.keys(updates).length === 0) {
+      return sendJson(res, 400, { ok: false, error: "No valid discount fields provided." });
+    }
     const updated = await patch("discounts", `id=eq.${id}`, updates, auth.token);
     if (!updated.ok || !updated.data?.length) return sendJson(res, 400, { ok: false, error: "Could not update discount." });
+    await auditStaffAction(req, auth, "discount_updated", "discounts", id, updates);
     return sendJson(res, 200, { ok: true, discount: updated.data[0] });
   }
 

@@ -7,9 +7,9 @@ import {
   ORDER_TYPE_LABELS,
   ORDER_TYPE_PICKUP,
   PAYMENT_METHOD_CASH,
-  PAYMENT_METHOD_COUNTER,
   PAYMENT_METHOD_LABELS,
-  formatPeso
+  formatPeso,
+  getFixedPaymentMethod
 } from "/shared/config.js";
 import { validateCheckoutDetails } from "/shared/validation.js";
 import {
@@ -22,15 +22,19 @@ import {
   getCartStore,
   getSavedCustomerPrefs,
   getSelectedBranchId,
-  saveCustomerPrefs,
-  saveOrderToken
+  saveCustomerPrefs
 } from "/scripts/core/cart-store.js";
+import {
+  getCustomerCsrfToken,
+  initCustomerAuth
+} from "/scripts/core/customer-auth.js";
 import {
   createIcon,
   createSpotIllustration,
   ensureIconSprite
 } from "/scripts/core/icons.js";
 import {
+  animateHeightCollapse,
   animateNumberTick,
   createSubpageLenis,
   isReducedMotion,
@@ -59,7 +63,7 @@ function generateUuid() {
 
 function buildCartFingerprint(state) {
   const lines = (state.items || []).map((i) => `${i.lineKey}:${i.qty}`).join(";");
-  return `${state.branchId || ""}|${state.promoCode || ""}|${state.seniorPwdType || ""}|${lines}`;
+  return `${state.branchId || ""}|${state.promoCode || ""}|${lines}`;
 }
 
 function readOrCreateIdempotencyKey(fingerprint) {
@@ -176,7 +180,14 @@ async function mountCheckoutPage(container) {
     removeMobileBar();
   };
 
-  const initialBranchId = getSelectedBranchId() || cartStore.getState().branchId;
+  const authState = await initCustomerAuth();
+  if (disposed) return cleanup;
+  if (!authState.authenticated) {
+    navigateTo("/login?next=/checkout");
+    return cleanup;
+  }
+
+  const initialBranchId = getSelectedBranchId() || cartStore.getState().branchId || authState.customer?.preferredBranchId;
   if (!initialBranchId) {
     navigateTo("/branches?next=/checkout");
     return cleanup;
@@ -191,17 +202,17 @@ async function mountCheckoutPage(container) {
   let formBuilt = false;
 
   const prefs = getSavedCustomerPrefs();
+  const acct = authState.customer || {};
   const initialCartState = cartStore.getState();
 
+  const initialOrderType = initialCartState.orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP;
   const formValues = {
-    orderType: initialCartState.orderType === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP,
-    paymentMethod: initialCartState.orderType === ORDER_TYPE_DELIVERY
-      ? PAYMENT_METHOD_CASH
-      : (initialCartState.paymentMethod === PAYMENT_METHOD_COUNTER ? PAYMENT_METHOD_COUNTER : PAYMENT_METHOD_CASH),
-    deliveryAddress: prefs.deliveryAddress || "",
-    deliveryLandmark: prefs.deliveryLandmark || "",
-    customerName: prefs.customerName || "",
-    mobile: prefs.mobile || "",
+    orderType: initialOrderType,
+    paymentMethod: getFixedPaymentMethod(initialOrderType),
+    deliveryAddress: acct.defaultDeliveryAddress || prefs.deliveryAddress || "",
+    deliveryLandmark: acct.defaultDeliveryLandmark || prefs.deliveryLandmark || "",
+    customerName: acct.fullName || prefs.customerName || "",
+    mobile: acct.contactNumber || prefs.mobile || "",
     cashChangeFor: "",
     orderNote: initialCartState.orderNote || ""
   };
@@ -435,8 +446,9 @@ async function mountCheckoutPage(container) {
 
   const syncModeAndPaymentUI = (state, animateSwitch = false) => {
     const isDelivery = state.orderType === ORDER_TYPE_DELIVERY;
+    const fixedPay = getFixedPaymentMethod(state.orderType);
     formValues.orderType = state.orderType;
-    formValues.paymentMethod = state.paymentMethod;
+    formValues.paymentMethod = fixedPay;
 
     if (refs.deliveryModeBtn && refs.pickupModeBtn) {
       refs.deliveryModeBtn.classList.toggle("is-active", isDelivery);
@@ -446,34 +458,32 @@ async function mountCheckoutPage(container) {
     }
 
     if (refs.deliveryPanel && refs.pickupPanel) {
-      refs.deliveryPanel.hidden = !isDelivery;
-      refs.pickupPanel.hidden = isDelivery;
-      const shownPanel = isDelivery ? refs.deliveryPanel : refs.pickupPanel;
-      if (animateSwitch && !isReducedMotion() && window.gsap) {
-        window.gsap.fromTo(
-          shownPanel,
-          { opacity: 0, y: 12 },
-          { opacity: 1, y: 0, duration: 0.3, ease: "power3.out", clearProps: "transform" }
-        );
+      if (animateSwitch) {
+        animateHeightCollapse(refs.deliveryPanel, isDelivery);
+        animateHeightCollapse(refs.pickupPanel, !isDelivery);
+      } else {
+        refs.deliveryPanel.hidden = !isDelivery;
+        refs.pickupPanel.hidden = isDelivery;
       }
     }
 
-    if (refs.paymentLockedEl && refs.paymentRadioGroup) {
-      refs.paymentLockedEl.hidden = !isDelivery;
-      refs.paymentRadioGroup.hidden = isDelivery;
-      if (!isDelivery) {
-        const isCash = state.paymentMethod === PAYMENT_METHOD_CASH;
-        refs.payCashBtn.classList.toggle("is-active", isCash);
-        refs.payCashBtn.setAttribute("aria-checked", String(isCash));
-        refs.payCounterBtn.classList.toggle("is-active", !isCash);
-        refs.payCounterBtn.setAttribute("aria-checked", String(!isCash));
-      }
+    if (refs.paymentFixedIcon && refs.paymentFixedTitle && refs.paymentFixedBadge && refs.paymentFixedDesc) {
+      refs.paymentFixedIcon.textContent = "";
+      refs.paymentFixedIcon.appendChild(createIcon(isDelivery ? "ico-cash" : "ico-counter", { size: 22 }));
+      refs.paymentFixedTitle.textContent = isDelivery ? "Cash" : "Pay at the Counter";
+      refs.paymentFixedBadge.textContent = isDelivery ? "Delivery" : "Pick-up";
+      refs.paymentFixedDesc.textContent = isDelivery
+        ? "Delivery orders are settled in Cash upon hand-off."
+        : "Pick-up orders are settled directly at the branch counter.";
     }
 
-    const showChange = state.paymentMethod === PAYMENT_METHOD_CASH;
     if (refs.changeBoxEl) {
-      refs.changeBoxEl.hidden = !showChange;
-      if (showChange) {
+      if (animateSwitch) {
+        animateHeightCollapse(refs.changeBoxEl, isDelivery);
+      } else {
+        refs.changeBoxEl.hidden = !isDelivery;
+      }
+      if (isDelivery) {
         renderChangeChips(state.totals.total);
       } else {
         setFieldError("cashChangeFor", "");
@@ -527,8 +537,8 @@ async function mountCheckoutPage(container) {
 
       const details = [];
       if (line.variantLabel) details.push(line.variantLabel);
-      if (line.excludedLabels && line.excludedLabels.length) {
-        details.push(...line.excludedLabels.map((lbl) => `No ${lbl.toLowerCase()}`));
+      if (line.optionSummaries && line.optionSummaries.length) {
+        details.push(...line.optionSummaries);
       }
       if (line.specialRequest) details.push(line.specialRequest);
 
@@ -576,13 +586,7 @@ async function mountCheckoutPage(container) {
       addRow(totals.discountLabel || "Discount", `-${formatPeso(totals.discountAmount)}`, "co-ledger__row--discount");
     }
 
-    if (totals.vatExempt) {
-      addRow("VAT-exempt sales", formatPeso(totals.vatExemptSales), "co-ledger__row--sub");
-      addRow("12% VAT exemption", `-${formatPeso(totals.vatExemption)}`, "co-ledger__row--sub");
-      addRow("20% statutory discount", `-${formatPeso(totals.statutoryDiscount)}`, "co-ledger__row--sub");
-    } else {
-      addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "co-ledger__row--sub");
-    }
+    addRow(`${totals.vatRatePercent}% VAT (included)`, formatPeso(totals.vatIncluded), "co-ledger__row--sub");
 
     const divider = document.createElement("div");
     divider.className = "co-ledger__divider";
@@ -600,16 +604,6 @@ async function mountCheckoutPage(container) {
     totalRow.appendChild(totalVal);
     refs.summaryLedgerHost.appendChild(totalRow);
 
-    if (refs.verifyNoteHost) {
-      refs.verifyNoteHost.textContent = "";
-      if (totals.counterVerificationNote) {
-        const note = document.createElement("div");
-        note.className = "co-verify-note";
-        note.textContent = totals.counterVerificationNote;
-        refs.verifyNoteHost.appendChild(note);
-      }
-    }
-
     syncCtaButtons(state);
     lastTotalValue = totals.total;
   };
@@ -625,15 +619,18 @@ async function mountCheckoutPage(container) {
     clearAllFieldErrors();
     setSubmitError("");
 
+    const isDelivery = state.orderType === ORDER_TYPE_DELIVERY;
+    const fixedPayment = getFixedPaymentMethod(state.orderType);
+
     const validation = validateCheckoutDetails(
       {
         orderType: state.orderType,
-        paymentMethod: state.paymentMethod,
+        paymentMethod: fixedPayment,
         customerName: formValues.customerName,
         mobile: formValues.mobile,
-        deliveryAddress: formValues.deliveryAddress,
-        deliveryLandmark: formValues.deliveryLandmark,
-        cashChangeFor: formValues.cashChangeFor,
+        deliveryAddress: isDelivery ? formValues.deliveryAddress : "",
+        deliveryLandmark: isDelivery ? formValues.deliveryLandmark : "",
+        cashChangeFor: isDelivery ? formValues.cashChangeFor : null,
         orderNote: formValues.orderNote
       },
       state.totals.total
@@ -658,8 +655,8 @@ async function mountCheckoutPage(container) {
     const itemsPayload = state.items.map((line) => {
       const parts = [];
       if (line.variantLabel) parts.push(line.variantLabel);
-      if (line.excludedLabels && line.excludedLabels.length) {
-        parts.push(...line.excludedLabels.map((lbl) => `No ${lbl.toLowerCase()}`));
+      if (line.optionSummaries && line.optionSummaries.length) {
+        parts.push(...line.optionSummaries);
       }
       return {
         productId: line.productId,
@@ -679,17 +676,19 @@ async function mountCheckoutPage(container) {
       paymentMethod: validation.normalized.paymentMethod,
       customerName: validation.normalized.customerName,
       customerMobile: validation.normalized.mobile,
-      deliveryAddress: validation.normalized.deliveryAddress,
-      deliveryLandmark: validation.normalized.deliveryLandmark,
-      cashChangeFor: validation.normalized.cashChangeFor,
       orderNote: validation.normalized.orderNote,
-      promoCode: state.seniorPwdType ? "" : (state.promoCode || ""),
-      seniorPwdType: state.seniorPwdType || "",
+      promoCode: state.promoCode || "",
       items: itemsPayload
     };
 
+    if (validation.normalized.orderType === ORDER_TYPE_DELIVERY) {
+      payload.deliveryAddress = validation.normalized.deliveryAddress;
+      payload.deliveryLandmark = validation.normalized.deliveryLandmark;
+      payload.cashChangeFor = validation.normalized.cashChangeFor;
+    }
+
     try {
-      const res = await submitCustomerOrder(payload);
+      const res = await submitCustomerOrder(payload, getCustomerCsrfToken());
       if (disposed) return;
 
       saveCustomerPrefs({
@@ -697,22 +696,26 @@ async function mountCheckoutPage(container) {
         mobile: validation.normalized.mobile,
         deliveryAddress: validation.normalized.orderType === ORDER_TYPE_DELIVERY
           ? validation.normalized.deliveryAddress
-          : prefs.deliveryAddress || "",
+          : formValues.deliveryAddress || prefs.deliveryAddress || "",
         deliveryLandmark: validation.normalized.orderType === ORDER_TYPE_DELIVERY
           ? validation.normalized.deliveryLandmark
-          : prefs.deliveryLandmark || ""
+          : formValues.deliveryLandmark || prefs.deliveryLandmark || ""
       });
 
-      saveOrderToken(res.orderNumber, res.trackingToken);
       clearIdempotencyKey();
       cartStore.clearCart({ keepBranch: true });
 
-      const dest = `/order-status?order=${encodeURIComponent(res.orderNumber)}&token=${encodeURIComponent(res.trackingToken)}`;
+      const dest = `/order-status?order=${encodeURIComponent(res.orderNumber)}`;
       navigateTo(dest);
     } catch (err) {
       if (disposed) return;
       isSubmitting = false;
       syncCtaButtons(cartStore.getState());
+
+      if (err?.status === 401 || err?.payload?.reason === "auth-required") {
+        navigateTo("/login?next=/checkout");
+        return;
+      }
 
       const reason = err?.payload?.reason || "";
       if (reason === "validation-error" && err?.payload?.errors) {
@@ -848,8 +851,8 @@ async function mountCheckoutPage(container) {
       return btn;
     };
 
-    refs.deliveryModeBtn = makeModeBtn(ORDER_TYPE_DELIVERY, "ico-delivery", "Delivery", "Cash on delivery");
-    refs.pickupModeBtn = makeModeBtn(ORDER_TYPE_PICKUP, "ico-counter", "Pick-up", "Branch counter");
+    refs.deliveryModeBtn = makeModeBtn(ORDER_TYPE_DELIVERY, "ico-delivery", "Delivery", "Cash on hand-off");
+    refs.pickupModeBtn = makeModeBtn(ORDER_TYPE_PICKUP, "ico-counter", "Pick-up", "Pay at the Counter");
     modeSwitcher.appendChild(refs.deliveryModeBtn);
     modeSwitcher.appendChild(refs.pickupModeBtn);
     modeCard.appendChild(modeSwitcher);
@@ -1150,11 +1153,13 @@ async function mountCheckoutPage(container) {
 
     const lockedBox = document.createElement("div");
     lockedBox.className = "co-payment-locked";
+    lockedBox.setAttribute("role", "status");
+    lockedBox.setAttribute("aria-live", "polite");
     refs.paymentLockedEl = lockedBox;
 
     const lockedIcon = document.createElement("div");
     lockedIcon.className = "co-payment-locked__icon";
-    lockedIcon.appendChild(createIcon("ico-cash", { size: 22 }));
+    refs.paymentFixedIcon = lockedIcon;
 
     const lockedBody = document.createElement("div");
     lockedBody.className = "co-payment-locked__body";
@@ -1162,77 +1167,25 @@ async function mountCheckoutPage(container) {
     lockedHead.className = "co-payment-locked__head";
     const lockedTitle = document.createElement("span");
     lockedTitle.className = "co-payment-locked__title";
-    lockedTitle.textContent = "Cash";
+    refs.paymentFixedTitle = lockedTitle;
     const lockedBadge = document.createElement("span");
     lockedBadge.className = "co-payment-locked__badge";
-    lockedBadge.textContent = "Delivery only";
+    refs.paymentFixedBadge = lockedBadge;
     lockedHead.appendChild(lockedTitle);
     lockedHead.appendChild(lockedBadge);
 
     const lockedDesc = document.createElement("p");
     lockedDesc.className = "co-payment-locked__desc";
-    lockedDesc.textContent = "Delivery orders are settled in Cash upon hand-off.";
+    refs.paymentFixedDesc = lockedDesc;
     lockedBody.appendChild(lockedHead);
     lockedBody.appendChild(lockedDesc);
     lockedBox.appendChild(lockedIcon);
     lockedBox.appendChild(lockedBody);
     payCard.appendChild(lockedBox);
 
-    const payGrid = document.createElement("div");
-    payGrid.className = "co-payment-grid";
-    payGrid.setAttribute("role", "radiogroup");
-    payGrid.setAttribute("aria-label", "Pick-up payment method");
-    refs.paymentRadioGroup = payGrid;
-
-    const makePayBtn = (method, iconId, titleText, descText) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "co-pay-option";
-      btn.setAttribute("role", "radio");
-
-      const iconWrap = document.createElement("span");
-      iconWrap.className = "co-pay-option__icon";
-      iconWrap.appendChild(createIcon(iconId, { size: 20 }));
-
-      const copy = document.createElement("span");
-      copy.className = "co-pay-option__copy";
-      const t = document.createElement("span");
-      t.className = "co-pay-option__title";
-      t.textContent = titleText;
-      const d = document.createElement("span");
-      d.className = "co-pay-option__desc";
-      d.textContent = descText;
-      copy.appendChild(t);
-      copy.appendChild(d);
-
-      btn.appendChild(iconWrap);
-      btn.appendChild(copy);
-      btn.addEventListener("click", () => {
-        setFieldError("paymentMethod", "");
-        cartStore.setPaymentMethod(method);
-      });
-      return btn;
-    };
-
-    refs.payCashBtn = makePayBtn(
-      PAYMENT_METHOD_CASH,
-      "ico-cash",
-      "Cash",
-      "Pay in cash upon counter pick-up."
-    );
-    refs.payCounterBtn = makePayBtn(
-      PAYMENT_METHOD_COUNTER,
-      "ico-counter",
-      "Pay at the Counter",
-      "Settle your bill directly at the branch counter."
-    );
-    payGrid.appendChild(refs.payCashBtn);
-    payGrid.appendChild(refs.payCounterBtn);
-    payCard.appendChild(payGrid);
-
     const payErr = document.createElement("div");
     errorRefs.paymentMethod = payErr;
-    fieldRefs.paymentMethod = refs.payCashBtn;
+    fieldRefs.paymentMethod = lockedBox;
     payCard.appendChild(payErr);
 
     const changeBox = document.createElement("div");
@@ -1363,10 +1316,6 @@ async function mountCheckoutPage(container) {
     refs.summaryLedgerHost = ledgerHost;
     summaryBody.appendChild(ledgerHost);
 
-    const verifyNoteHost = document.createElement("div");
-    refs.verifyNoteHost = verifyNoteHost;
-    summaryBody.appendChild(verifyNoteHost);
-
     summaryCard.appendChild(summaryBody);
 
     const desktopCta = document.createElement("div");
@@ -1432,7 +1381,7 @@ async function mountCheckoutPage(container) {
 
   const hydratePersistedPromo = async () => {
     const st = cartStore.getState();
-    if (!st.promoCode || st.seniorPwdType || st.totals.subtotal <= 0 || st.totals.discountType === "promo") {
+    if (!st.promoCode || st.totals.subtotal <= 0 || st.totals.discountType === "promo") {
       return;
     }
     try {

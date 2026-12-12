@@ -181,9 +181,19 @@ export function initLoader({ root, onReady }) {
     let displayIdx = currentProgress >= 1 ? 6 : activeLayerIdx;
     if (displayIdx !== lastDisplayedLayer && captionEl) {
       lastDisplayedLayer = displayIdx;
-      captionEl.innerHTML = displayIdx === 6
-        ? "Ready to serve <b>06/06</b>"
-        : `Stacking <b>${String(displayIdx + 1).padStart(2, "0")}/06</b> ${layerDefs[activeLayerIdx].name}`;
+      captionEl.textContent = "";
+      if (displayIdx === 6) {
+        captionEl.appendChild(document.createTextNode("Ready to serve "));
+        const bold = document.createElement("b");
+        bold.textContent = "06/06";
+        captionEl.appendChild(bold);
+      } else {
+        captionEl.appendChild(document.createTextNode("Stacking "));
+        const bold = document.createElement("b");
+        bold.textContent = `${String(displayIdx + 1).padStart(2, "0")}/06`;
+        captionEl.appendChild(bold);
+        captionEl.appendChild(document.createTextNode(` ${layerDefs[activeLayerIdx].name}`));
+      }
     }
 
     let pixelSize = size * dpr;

@@ -204,7 +204,7 @@ async function renderOverviewTab(panel) {
       makeKpi("Branch Net Sales", formatPeso(totals.netSalesPhp || 0), `Gross subtotal ${formatPeso(totals.grossSubtotalPhp || 0)}`),
       makeKpi("Completed Revenue", formatPeso(totals.completedRevenuePhp || 0), `${totals.completedOrderCount || 0} completed orders`),
       makeKpi("Active / Total Orders", `${totals.activeOrderCount || 0} / ${totals.orderCount || 0}`, `${totals.cancelledOrderCount || 0} cancelled`),
-      makeKpi("Discounts Granted", formatPeso(totals.discountsPhp || 0), `${totals.scPwdCount || 0} SC/PWD · ${totals.promoCount || 0} Promo`),
+      makeKpi("Discounts Granted", formatPeso(totals.discountsPhp || 0), `${totals.promoCount || 0} promo code orders`),
       makeKpi("VAT Included (12%)", formatPeso(totals.vatIncludedPhp || 0), "Philippine VAT inclusive"),
       makeKpi("Delivery Fees", formatPeso(totals.deliveryFeesPhp || 0), "Delivery channel fees"),
       makeKpi("Low Stock Items", String(report.lowStockCount || 0), "At or below reorder threshold")
