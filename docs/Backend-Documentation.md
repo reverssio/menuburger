@@ -86,7 +86,7 @@ menuburger/
 - Allows only `GET` and `HEAD` (`405` otherwise); blocks dotfiles, `/server`, `/database`, `/accounts.txt`, `/package.json`, NUL bytes, backslashes, and `fs.realpathSync()` traversal escapes (`404`).
 - **Server-Side `/checkout` Auth Gate**: Requests to `/checkout` check `getActiveCustomerSession(req)` before streaming HTML and return HTTP `302` (`Location: /login?next=/checkout`) when signed out.
 - **Server-Side `/staff/*` Role Gate**: The 7 staff workspaces verify `getActiveStaffSession(req)` before streaming HTML, redirecting unauthenticated or customer-only browsers (`302`) to `/staff/login` and wrong-role staff sessions (`302`) to their own `homePath`.
-- **Media Streaming and Caching**: Supports RFC byte-range (`206 Partial Content` / `416`) streaming for `/models/burger.glb` and `.mp4`/`.webm`/`.m4v` video files (`client/assets/video/menuburger-launch.mp4` served locally by `serveStatic.js` and directly from Vercel Edge CDN via `vercel.json` `public_empty/assets/video/`). Product WebP URLs append startup SHA-256 content hashes (`?v=<8hex>`) with `public, max-age=31536000, immutable` on Vercel; unversioned media uses `max-age=86400, s-maxage=86400, stale-while-revalidate=604800`; localhost dev sends `no-cache` on CSS/JS/WebP so edits show up immediately.
+- **Media Streaming and Caching**: Supports RFC byte-range (`206 Partial Content` / `416`) streaming for `/models/burger.glb` and `.mp4`/`.webm`/`.m4v` video files (`client/assets/video/menuburger-launch.mp4`, `48.0s`, `8.37 MB` / `8,773,804` bytes, served locally by `serveStatic.js` and directly from Vercel Edge CDN via `vercel.json` `public_empty/assets/video/`). Product WebP URLs append startup SHA-256 content hashes (`?v=<8hex>`) with `public, max-age=31536000, immutable` on Vercel; unversioned media uses `max-age=86400, s-maxage=86400, stale-while-revalidate=604800`; localhost dev sends `no-cache` on CSS/JS/WebP so edits show up immediately.
 
 ### Security Headers (`server/middleware/securityHeaders.js`)
 Every response sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`, and HSTS on HTTPS/production:
@@ -185,13 +185,13 @@ All 7 staff portals enforce role allowlists, branch isolation, CSRF tokens, and 
 - **Fulfillment and Payment Coupling (`shared/config.js`, `shared/validation.js`)**: Delivery uses `cash` only (requiring `10–240` char address, optional landmark, optional `cashChangeFor >= total`). Pick-up uses `pay_at_counter` only and rejects `deliveryAddress`, `deliveryLandmark`, and `cashChangeFor` (`400 invalid-pickup-fields`).
 - **Pricing and Promos (`shared/discounts.js`)**: Prices include 12% VAT. Senior/PWD discounts are removed and rejected (`400`). Only branch- and usage-checked promo codes apply, formatted uniformly via `formatPromoLine()`.
 - **Order Lifecycles (`shared/statusFlow.js`)**: Pick-up (`placed → received → preparing → ready_for_pickup → completed`), Delivery (`placed → received → preparing → ready_for_delivery → out_for_delivery → completed`). Cancellation is permitted only while `status === "placed"`.
-- **Browser Storage Keys**: `menuburger_branch_v2`, `menuburger_cart_v3` (price-free lines, schema v4), `menuburger_prefs_v3`, `menuburger_order_tokens_v3`, `menuburger_orders_cache_v1`, `menuburger_customer_cache_v1`, `menuburger_ui_prefs_v1` (`themePref`, `motionPref`, `defaultServiceMode`), `menuburger_greeting_seen_v1`, and `BroadcastChannel("menuburger_sync_v3")`.
+- **Browser Storage Keys**: `menuburger_branch_v2`, `menuburger_cart_v3` (price-free lines, schema v4), `menuburger_prefs_v3`, `menuburger_order_tokens_v3`, `menuburger_orders_cache_v1`, `menuburger_customer_cache_v1`, `menuburger_ui_prefs_v1` (`themePref`, `motionPref`, `defaultServiceMode`), `menuburger_greeting_seen_v1`, `sessionStorage.menuburger_greeting_shown_session_v1`, `sessionStorage.menuburger_seen`, and `BroadcastChannel("menuburger_sync_v3")`.
 
 ---
 
 ## 7. Supabase PostgreSQL 3NF Schema (Migrations `001`–`014`)
 
-The live database contains **26 `public` tables**, **8 `private` tables**, **49 RLS policies**, **59 explicit indexes**, **20 triggers**, and **61 PL/pgSQL functions** (`45` public RPCs, `16` private helpers/triggers).
+The live database contains **26 `public` tables**, **8 `private` tables**, **49 RLS policies**, **59 explicit indexes**, **20 triggers**, and **61 PL/pgSQL functions** (`45` public RPCs, `16` private helpers/triggers). Round 2 UI/UX updates required zero new schema migrations (`001`–`014` remain authoritative and unchanged).
 
 ### Schema Additions in Migrations `012`–`014`
 

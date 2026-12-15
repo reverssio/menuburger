@@ -10,9 +10,11 @@ import { isReducedMotion } from "../core/motion.js";
 
 const PENDING_KEY = "menuburger_greeting_pending";
 const DISMISSED_KEY = "menuburger_greeting_dismissed";
+const SESSION_SHOWN_KEY = "menuburger_greeting_shown_session_v1";
 const SEEN_KEY = "menuburger_greeting_seen_v1";
 const MAX_SEEN_ENTRIES = 20;
 const MAX_FIRST_NAME_CHARS = 22;
+const SCROLL_TUCK_PX = 110;
 
 function safeSessionGet(key) {
   try {
@@ -125,58 +127,36 @@ export function extractGreetingFirstName(customer) {
 }
 
 function getDaypart(hour) {
-  if (hour >= 5 && hour <= 11) {
-    return {
-      salutation: "Good morning",
-      question: false
-    };
-  }
-  if (hour >= 12 && hour <= 17) {
-    return {
-      salutation: "Good afternoon",
-      question: false
-    };
-  }
-  if (hour >= 18 && hour <= 21) {
-    return {
-      salutation: "Good evening",
-      question: false
-    };
-  }
-  return {
-    salutation: "Late-night craving",
-    question: true
-  };
+  if (hour >= 5 && hour <= 11) return { salute: "Good morning", question: false };
+  if (hour >= 12 && hour <= 17) return { salute: "Good afternoon", question: false };
+  if (hour >= 18 && hour <= 21) return { salute: "Good evening", question: false };
+  return { salute: "Late-night craving", question: true };
 }
 
 function buildGreetingCopy(customer, isFirstVisit) {
   const firstName = extractGreetingFirstName(customer);
   const daypart = getDaypart(new Date().getHours());
   const punct = daypart.question ? "?" : firstName.endsWith("…") ? "" : ".";
-  const firstVisitPunct = firstName.endsWith("…") ? "" : ".";
-  const daypartHeadline = firstName
-    ? `${daypart.salutation}, ${firstName}${punct}`
-    : `${daypart.salutation}${daypart.question ? "?" : "."}`;
-  const compactText = firstName
-    ? `${daypart.salutation}, ${firstName}${daypart.question ? "?" : ""}`
-    : `${daypart.salutation}${daypart.question ? "?" : ""}`;
+  const firstPunct = firstName.endsWith("…") ? "" : ".";
 
   if (isFirstVisit) {
     return {
       firstName,
-      kicker: "Signed in",
-      headline: firstName ? `Welcome to MenuBurger, ${firstName}${firstVisitPunct}` : "Welcome to MenuBurger.",
-      body: "Pick a branch when you're ready — your tray stays saved to your account.",
+      seal: "MEMBER · FRESH",
+      salute: firstName ? "Welcome to the grill," : "Welcome to",
+      nameLine: firstName ? `${firstName}${firstPunct}` : "MenuBurger.",
+      body: "Pick a branch when you're ready — your tray stays synced to your account.",
       compactText: firstName ? `Welcome, ${firstName}` : "Welcome to MenuBurger"
     };
   }
 
   return {
     firstName,
-    kicker: "Welcome back",
-    headline: daypartHeadline,
-    body: "Back for another round? Your saved tray and recent orders are ready.",
-    compactText
+    seal: "MEMBER · BACK",
+    salute: firstName ? `${daypart.salute},` : `${daypart.salute}${daypart.question ? "?" : "."}`,
+    nameLine: firstName ? `${firstName}${punct}` : "MenuBurger.",
+    body: "Your saved tray and recent orders are ready whenever you are.",
+    compactText: firstName ? `${daypart.salute}, ${firstName}` : daypart.salute
   };
 }
 
@@ -200,6 +180,15 @@ function appendMaskedWords(headingEl, text) {
   return innerWords;
 }
 
+function setGreetingOpenAttr(open) {
+  if (typeof document === "undefined" || !document.documentElement) return;
+  if (open) {
+    document.documentElement.dataset.mbGreetingOpen = "1";
+  } else {
+    delete document.documentElement.dataset.mbGreetingOpen;
+  }
+}
+
 export function mountLandingGreeting(container) {
   const root = container || document;
   const hostParent = root instanceof Element && root.querySelector(".site") ? root : document.body;
@@ -217,6 +206,7 @@ export function mountLandingGreeting(container) {
   let loaderTimeoutId = 0;
   let entranceDelayId = 0;
   let keydownAttached = false;
+  let scrollAttached = false;
 
   const stopTimersAndObservers = () => {
     if (loaderObserver) {
@@ -244,16 +234,21 @@ export function mountLandingGreeting(container) {
     }
   };
 
-  const detachKeydown = () => {
-    if (!keydownAttached) return;
-    keydownAttached = false;
-    window.removeEventListener("keydown", onKeyDown);
+  const detachListeners = () => {
+    if (keydownAttached) {
+      keydownAttached = false;
+      window.removeEventListener("keydown", onKeyDown);
+    }
+    if (scrollAttached) {
+      scrollAttached = false;
+      window.removeEventListener("scroll", onScrollTuck);
+    }
   };
 
   const removeGreetingImmediate = () => {
     stopTimersAndObservers();
     killMotion();
-    detachKeydown();
+    detachListeners();
     if (greetingEl && greetingEl.parentNode) {
       greetingEl.remove();
     }
@@ -261,6 +256,7 @@ export function mountLandingGreeting(container) {
     currentMode = null;
     activeCustomerKey = "";
     activeDisplayName = "";
+    setGreetingOpenAttr(false);
   };
 
   const syncAccountNavLink = (customer) => {
@@ -293,8 +289,10 @@ export function mountLandingGreeting(container) {
     }
   };
 
-  const dismissGreeting = () => {
-    safeSessionSet(DISMISSED_KEY, "1");
+  const dismissGreeting = ({ markDismissed = true } = {}) => {
+    if (markDismissed) {
+      safeSessionSet(DISMISSED_KEY, "1");
+    }
     safeSessionRemove(PENDING_KEY);
     if (!greetingEl) {
       removeGreetingImmediate();
@@ -303,9 +301,10 @@ export function mountLandingGreeting(container) {
     const target = greetingEl;
     stopTimersAndObservers();
     killMotion();
-    detachKeydown();
+    detachListeners();
     greetingEl = null;
     currentMode = null;
+    setGreetingOpenAttr(false);
 
     const reduced = isReducedMotion() || !window.gsap;
     if (reduced) {
@@ -314,10 +313,10 @@ export function mountLandingGreeting(container) {
     }
 
     activeTimeline = window.gsap.to(target, {
-      y: -10,
+      y: -14,
+      scale: 0.96,
       autoAlpha: 0,
-      clipPath: "inset(0% 0% 100% 0% round 18px)",
-      duration: 0.36,
+      duration: 0.32,
       ease: "power3.inOut",
       onComplete: () => {
         target.remove();
@@ -328,61 +327,75 @@ export function mountLandingGreeting(container) {
 
   const onKeyDown = (ev) => {
     if (ev.key === "Escape" && greetingEl) {
-      dismissGreeting();
+      dismissGreeting({ markDismissed: true });
     }
   };
 
-  const attachKeydown = () => {
-    if (keydownAttached) return;
-    keydownAttached = true;
-    window.addEventListener("keydown", onKeyDown);
+  const onScrollTuck = () => {
+    if (!greetingEl) return;
+    if ((window.scrollY || window.pageYOffset || 0) > SCROLL_TUCK_PX) {
+      dismissGreeting({ markDismissed: true });
+    }
   };
 
-  const buildFullCard = (copy) => {
+  const attachListeners = () => {
+    if (!keydownAttached) {
+      keydownAttached = true;
+      window.addEventListener("keydown", onKeyDown);
+    }
+    if (!scrollAttached) {
+      scrollAttached = true;
+      window.addEventListener("scroll", onScrollTuck, { passive: true });
+    }
+  };
+
+  const buildStageCard = (copy) => {
     ensureIconSprite();
     const aside = document.createElement("aside");
-    aside.className = "mb-greeting mb-greeting--full";
+    aside.className = "mb-greeting mb-greeting--stage";
     aside.setAttribute("role", "region");
-    aside.setAttribute("aria-label", "Personalized welcome message");
-
-    const accent = document.createElement("div");
-    accent.className = "mb-greeting__accent";
-    accent.setAttribute("aria-hidden", "true");
-    aside.appendChild(accent);
+    aside.setAttribute("aria-label", "Personalized welcome");
 
     const top = document.createElement("div");
     top.className = "mb-greeting__top";
 
-    const kicker = document.createElement("p");
-    kicker.className = "mb-greeting__kicker";
+    const seal = document.createElement("span");
+    seal.className = "mb-greeting__seal";
     const dot = document.createElement("span");
     dot.className = "mb-greeting__dot";
     dot.setAttribute("aria-hidden", "true");
-    const kickerText = document.createElement("span");
-    kickerText.textContent = copy.kicker;
-    kicker.appendChild(dot);
-    kicker.appendChild(kickerText);
+    const sealText = document.createElement("span");
+    sealText.textContent = copy.seal;
+    seal.appendChild(dot);
+    seal.appendChild(sealText);
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "mb-greeting__close";
     closeBtn.setAttribute("aria-label", "Dismiss welcome message");
     closeBtn.appendChild(createIcon("ico-close", { size: 16 }));
-    closeBtn.addEventListener("click", dismissGreeting);
+    closeBtn.addEventListener("click", () => dismissGreeting({ markDismissed: true }));
 
-    top.appendChild(kicker);
+    top.appendChild(seal);
     top.appendChild(closeBtn);
     aside.appendChild(top);
+
+    const heading = document.createElement("h2");
+    heading.className = "mb-greeting__headline";
+    const salute = document.createElement("span");
+    salute.className = "mb-greeting__salute";
+    salute.textContent = copy.salute;
+    const nameEl = document.createElement("span");
+    nameEl.className = "mb-greeting__name";
+    const words = appendMaskedWords(nameEl, copy.nameLine);
+    heading.appendChild(salute);
+    heading.appendChild(nameEl);
+    aside.appendChild(heading);
 
     const rule = document.createElement("div");
     rule.className = "mb-greeting__rule";
     rule.setAttribute("aria-hidden", "true");
     aside.appendChild(rule);
-
-    const title = document.createElement("h2");
-    title.className = "mb-greeting__title";
-    const words = appendMaskedWords(title, copy.headline);
-    aside.appendChild(title);
 
     const body = document.createElement("p");
     body.className = "mb-greeting__body";
@@ -400,24 +413,24 @@ export function mountLandingGreeting(container) {
     menuLink.appendChild(menuLabel);
     menuLink.appendChild(createIcon("ico-arrow-right", { size: 15 }));
 
-    const acctLink = document.createElement("a");
-    acctLink.className = "mb-greeting__link";
-    acctLink.href = "/account";
-    acctLink.textContent = "Account";
+    const ordersLink = document.createElement("a");
+    ordersLink.className = "mb-greeting__link";
+    ordersLink.href = "/orders";
+    ordersLink.textContent = "My orders";
 
     actions.appendChild(menuLink);
-    actions.appendChild(acctLink);
+    actions.appendChild(ordersLink);
     aside.appendChild(actions);
 
-    return { aside, rule, words, body, actions };
+    return { aside, seal, salute, words, rule, body, actions };
   };
 
-  const buildCompactPill = (copy) => {
+  const buildCompactChip = (copy) => {
     ensureIconSprite();
     const aside = document.createElement("aside");
     aside.className = "mb-greeting mb-greeting--compact";
     aside.setAttribute("role", "region");
-    aside.setAttribute("aria-label", "Personalized welcome message");
+    aside.setAttribute("aria-label", "Personalized welcome");
 
     const dot = document.createElement("span");
     dot.className = "mb-greeting__dot";
@@ -437,7 +450,7 @@ export function mountLandingGreeting(container) {
     closeBtn.className = "mb-greeting__close mb-greeting__close--compact";
     closeBtn.setAttribute("aria-label", "Dismiss welcome message");
     closeBtn.appendChild(createIcon("ico-close", { size: 15 }));
-    closeBtn.addEventListener("click", dismissGreeting);
+    closeBtn.addEventListener("click", () => dismissGreeting({ markDismissed: true }));
 
     aside.appendChild(dot);
     aside.appendChild(text);
@@ -454,24 +467,28 @@ export function mountLandingGreeting(container) {
     const displayName = extractGreetingFirstName(customer);
     const isPendingFresh = safeSessionGet(PENDING_KEY) === "1";
     const isDismissed = safeSessionGet(DISMISSED_KEY) === "1";
+    const alreadyShownThisSession = Boolean(customerKey && safeSessionGet(SESSION_SHOWN_KEY) === customerKey);
 
-    if (isDismissed && !isPendingFresh) {
+    if ((isDismissed || alreadyShownThisSession) && !isPendingFresh) {
+      if (greetingEl && activeCustomerKey === customerKey) {
+        if (activeDisplayName !== displayName) {
+          activeDisplayName = displayName;
+          const copy = buildGreetingCopy(customer, false);
+          if (currentMode === "compact") {
+            const textEl = greetingEl.querySelector(".mb-greeting__compact-text");
+            if (textEl) textEl.textContent = copy.compactText;
+          } else {
+            const nameEl = greetingEl.querySelector(".mb-greeting__name");
+            if (nameEl) appendMaskedWords(nameEl, copy.nameLine);
+          }
+        }
+        return;
+      }
       removeGreetingImmediate();
       return;
     }
 
-    if (greetingEl && activeCustomerKey === customerKey && !isPendingFresh) {
-      if (activeDisplayName !== displayName) {
-        activeDisplayName = displayName;
-        const copy = buildGreetingCopy(customer, false);
-        if (currentMode === "compact") {
-          const textEl = greetingEl.querySelector(".mb-greeting__compact-text");
-          if (textEl) textEl.textContent = copy.compactText;
-        } else {
-          const titleEl = greetingEl.querySelector(".mb-greeting__title");
-          if (titleEl) appendMaskedWords(titleEl, copy.headline);
-        }
-      }
+    if ((window.scrollY || window.pageYOffset || 0) > SCROLL_TUCK_PX && !isPendingFresh) {
       return;
     }
 
@@ -483,64 +500,88 @@ export function mountLandingGreeting(container) {
 
     activeCustomerKey = customerKey;
     activeDisplayName = displayName;
+    if (customerKey) {
+      safeSessionSet(SESSION_SHOWN_KEY, customerKey);
+    }
 
     if (isPendingFresh) {
       safeSessionRemove(PENDING_KEY);
       safeSessionRemove(DISMISSED_KEY);
       markGreetingSeen(customerKey);
-      currentMode = "full";
+      currentMode = "stage";
 
-      const { aside, rule, words, body, actions } = buildFullCard(copy);
+      const { aside, seal, salute, words, rule, body, actions } = buildStageCard(copy);
       greetingEl = aside;
       hostParent.appendChild(aside);
-      attachKeydown();
+      setGreetingOpenAttr(true);
+      attachListeners();
 
       if (reduced) {
         aside.classList.add("is-visible");
         return;
       }
 
-      window.gsap.set(aside, {
-        clipPath: "inset(0% 0% 100% 0% round 18px)",
-        y: -14,
-        autoAlpha: 0
-      });
-      window.gsap.set(rule, { scaleX: 0, transformOrigin: "0% 50%" });
+      window.gsap.set(aside, { y: -18, scale: 0.92, rotate: -1.4, autoAlpha: 0 });
+      window.gsap.set(seal, { scale: 0.56, rotate: -14, autoAlpha: 0 });
+      window.gsap.set(salute, { y: 10, autoAlpha: 0 });
       window.gsap.set(words, { yPercent: 112 });
+      window.gsap.set(rule, { scaleX: 0, transformOrigin: "0% 50%" });
       window.gsap.set([body, actions], { y: 10, autoAlpha: 0 });
 
       const tl = window.gsap.timeline({
         onComplete: () => {
           if (disposed || greetingEl !== aside) return;
-          window.gsap.set(aside, { clearProps: "clipPath,transform" });
+          window.gsap.set(aside, { clearProps: "transform" });
           aside.classList.add("is-visible");
           activeTimeline = null;
         }
       });
 
       tl.to(aside, {
-        clipPath: "inset(0% 0% 0% 0% round 18px)",
         y: 0,
+        scale: 1,
+        rotate: 0,
         autoAlpha: 1,
-        duration: 0.52,
-        ease: "power3.out"
+        duration: 0.62,
+        ease: "back.out(1.65)"
       })
         .to(
-          rule,
+          seal,
           {
-            scaleX: 1,
-            duration: 0.45,
+            scale: 1,
+            rotate: -3.5,
+            autoAlpha: 1,
+            duration: 0.52,
+            ease: "back.out(2.1)"
+          },
+          "-=0.46"
+        )
+        .to(
+          salute,
+          {
+            y: 0,
+            autoAlpha: 1,
+            duration: 0.36,
             ease: "power3.out"
           },
-          "-=0.34"
+          "-=0.38"
         )
         .to(
           words,
           {
             yPercent: 0,
-            duration: 0.56,
-            stagger: 0.042,
+            duration: 0.54,
+            stagger: 0.045,
             ease: "expo.out"
+          },
+          "-=0.28"
+        )
+        .to(
+          rule,
+          {
+            scaleX: 1,
+            duration: 0.4,
+            ease: "power3.out"
           },
           "-=0.32"
         )
@@ -549,12 +590,12 @@ export function mountLandingGreeting(container) {
           {
             y: 0,
             autoAlpha: 1,
-            duration: 0.42,
+            duration: 0.4,
             stagger: 0.06,
             ease: "power3.out",
             clearProps: "transform"
           },
-          "-=0.3"
+          "-=0.26"
         );
 
       activeTimeline = tl;
@@ -565,22 +606,24 @@ export function mountLandingGreeting(container) {
       markGreetingSeen(customerKey);
     }
     currentMode = "compact";
-    const { aside } = buildCompactPill(copy);
+    const { aside } = buildCompactChip(copy);
     greetingEl = aside;
     hostParent.appendChild(aside);
-    attachKeydown();
+    setGreetingOpenAttr(true);
+    attachListeners();
 
     if (reduced) {
       aside.classList.add("is-visible");
       return;
     }
 
-    window.gsap.set(aside, { y: -8, autoAlpha: 0 });
+    window.gsap.set(aside, { y: -10, scale: 0.94, autoAlpha: 0 });
     activeTimeline = window.gsap.to(aside, {
       y: 0,
+      scale: 1,
       autoAlpha: 1,
-      duration: 0.34,
-      ease: "power3.out",
+      duration: 0.44,
+      ease: "back.out(1.55)",
       clearProps: "transform",
       onComplete: () => {
         if (disposed || greetingEl !== aside) return;

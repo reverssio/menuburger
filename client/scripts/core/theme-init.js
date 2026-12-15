@@ -32,7 +32,7 @@
     path = window.location.pathname || "";
   } catch (e) {}
   var isLanding = path === "/" || path === "/index.html";
-  var themeColor = isDark ? "#1c0c04" : (isLanding ? "#e8971c" : "#f6e6c8");
+  var themeColor = isDark ? "#170c06" : (isLanding ? "#e8971c" : "#f6e6c8");
   var colorScheme = isDark ? "dark" : "light";
 
   function upsertMeta(name, content) {

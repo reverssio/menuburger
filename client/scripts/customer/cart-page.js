@@ -22,6 +22,10 @@ import {
 } from "/scripts/core/icons.js";
 import {
   animateNumberTick,
+  attachCardDepthTilt,
+  attachScrollDepthScrub,
+  attachSwipeToRemove,
+  consumeSharedCartArrival,
   createSubpageLenis,
   flipReflow,
   flyElementToTarget,
@@ -411,6 +415,8 @@ async function mountCartPage(container) {
 
   let detachHeader = () => {};
   let detachSplit = () => {};
+  let cleanupUpsellTilt = () => {};
+  let cleanupHeroScrub = () => {};
   let unsubStore = () => {};
   let unsubAuth = () => {};
 
@@ -440,6 +446,13 @@ async function mountCartPage(container) {
   const lineNodes = new Map();
 
   const resetShell = () => {
+    for (const rec of lineNodes.values()) {
+      if (typeof rec.cleanup === "function") rec.cleanup();
+    }
+    cleanupUpsellTilt();
+    cleanupUpsellTilt = () => {};
+    cleanupHeroScrub();
+    cleanupHeroScrub = () => {};
     shellMode = "none";
     noticeHost = null;
     itemsCountBadge = null;
@@ -586,13 +599,26 @@ async function mountCartPage(container) {
     const card = document.createElement("article");
     card.className = "cart-line";
     card.dataset.lineKey = line.lineKey;
+    card.dataset.productId = line.productId || "";
+
+    const swipeBg = document.createElement("div");
+    swipeBg.className = "cart-line__swipe-bg";
+    swipeBg.setAttribute("aria-hidden", "true");
+    swipeBg.appendChild(createIcon("ico-bin", { size: 18 }));
+    const swipeLbl = document.createElement("span");
+    swipeLbl.textContent = "Remove";
+    swipeBg.appendChild(swipeLbl);
+    card.appendChild(swipeBg);
+
+    const surface = document.createElement("div");
+    surface.className = "cart-line__surface";
 
     if (line.product) {
-      card.appendChild(createProductStage(line.product, { host: "sheet", size: "row" }));
+      surface.appendChild(createProductStage(line.product, { host: "sheet", size: "row" }));
     } else {
       const placeholder = document.createElement("div");
       placeholder.className = "flame-stage flame-stage--row flame-stage--on-sheet";
-      card.appendChild(placeholder);
+      surface.appendChild(placeholder);
     }
 
     const body = document.createElement("div");
@@ -715,10 +741,30 @@ async function mountCartPage(container) {
 
     controls.appendChild(stepperWrap);
     body.appendChild(controls);
-    card.appendChild(body);
+    surface.appendChild(body);
+    card.appendChild(surface);
 
     let prevLineTotal = null;
     let prevQty = null;
+
+    const cleanupSwipe = attachSwipeToRemove(card, {
+      trackEl: surface,
+      canSwipe: () => isAuthenticated,
+      onRemove: () => {
+        if (!isAuthenticated) return;
+        const rec = cartStore.removeItem(currentLine.lineKey);
+        if (rec) {
+          showToast(`Removed ${rec.name}`, {
+            actionLabel: "Undo",
+            duration: 5000,
+            onAction: () => {
+              if (!isAuthenticated) return;
+              cartStore.undoRemove();
+            }
+          });
+        }
+      }
+    });
 
     const update = (nextLine) => {
       currentLine = nextLine;
@@ -771,7 +817,7 @@ async function mountCartPage(container) {
     };
 
     update(line);
-    return { el: card, update };
+    return { el: card, update, cleanup: cleanupSwipe };
   };
 
   const renderNoticesInto = (host, state) => {
@@ -1204,6 +1250,7 @@ async function mountCartPage(container) {
     flipReflow(itemsListEl, () => {
       for (const [key, rec] of lineNodes.entries()) {
         if (!nextKeys.has(key)) {
+          if (typeof rec.cleanup === "function") rec.cleanup();
           rec.el.remove();
           lineNodes.delete(key);
         }
@@ -1349,6 +1396,10 @@ async function mountCartPage(container) {
     }
     hero.appendChild(heroStats);
     mainEl.appendChild(hero);
+    cleanupHeroScrub();
+    cleanupHeroScrub = attachScrollDepthScrub([
+      { el: heroStats, trigger: hero, from: { y: 0 }, to: { y: -12 }, start: "top top", end: "bottom top", scrub: 0.55 }
+    ]);
 
     if (!hasAnimatedTitle) {
       hasAnimatedTitle = true;
@@ -1534,10 +1585,17 @@ async function mountCartPage(container) {
     renderNoticesInto(noticeHost, state);
     itemsCountBadge.textContent = String(state.totals.itemCount);
     reconcileItemsList(state);
+    consumeSharedCartArrival(mainEl);
 
+    cleanupUpsellTilt();
     upsellSlot.textContent = "";
     const upsell = buildUpsellSection(state);
-    if (upsell) upsellSlot.appendChild(upsell);
+    if (upsell) {
+      upsellSlot.appendChild(upsell);
+      cleanupUpsellTilt = attachCardDepthTilt(upsell.querySelectorAll(".cart-upsell-card"), { maxTilt: 4, liftPx: 6 });
+    } else {
+      cleanupUpsellTilt = () => {};
+    }
 
     summarySlot.textContent = "";
     summarySlot.appendChild(buildSummaryCard(state));
@@ -1643,6 +1701,7 @@ async function mountCartPage(container) {
     }
     unsubAuth();
     unsubStore();
+    resetShell();
     disposeStageCleanups(mainEl);
     detachHeader();
     detachSplit();

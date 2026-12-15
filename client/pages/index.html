@@ -195,46 +195,51 @@
           <div class="film__head">
             <div class="film__heading-group">
               <p class="eyebrow film__eyebrow" data-fade><span>04 · Reel</span><span>Inside MenuBurger</span></p>
-              <h2 class="film__title">Twenty seconds from grill to bag.</h2>
+              <h2 class="film__title">From first tap to kitchen hand-off.</h2>
             </div>
-            <p class="film__lead" data-fade>Watch how an order moves from flat-top sear to pick-up or cash delivery across our Tunasan and Biñan branches.</p>
+            <p class="film__lead" data-fade>Follow a live order across our Tunasan and Biñan branches, then watch all seven staff portals keep the chain moving.</p>
           </div>
           <div class="film__frame" data-fade>
-            <div class="film__screen">
-              <video id="mb-launch-video" class="film__video" controls playsinline preload="none" poster="/assets/video/menuburger-launch-poster.jpg" width="1280" height="720">
+            <div class="film__screen" id="mb-film-screen">
+              <video id="mb-launch-video" class="film__video" playsinline loop preload="metadata" poster="/assets/video/menuburger-launch-poster.jpg" width="1280" height="720">
                 <source src="/assets/video/menuburger-launch.mp4" type="video/mp4">
-                Your browser cannot play this MP4 clip inline. Use Download MP4 below to save it.
+                Your browser cannot play this MP4 video inline.
               </video>
-              <button type="button" id="mb-film-play" class="film__play" aria-label="Play 20-second MenuBurger clip">
-                <span class="film__play-badge" aria-hidden="true">
-                  <svg class="film__play-icon" width="24" height="24" viewBox="0 0 24 24" focusable="false">
+              <button type="button" id="mb-film-toggle" class="film__ctrl film__ctrl--play" aria-pressed="false" aria-label="Play launch film">
+                <span class="film__ctrl-icon film__ctrl-icon--play" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" focusable="false">
                     <polygon points="7,4 20,12 7,20" fill="currentColor"/>
                   </svg>
                 </span>
-                <span class="film__play-caption">Play clip · 0:20</span>
+                <span class="film__ctrl-icon film__ctrl-icon--pause" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" focusable="false">
+                    <rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/>
+                    <rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/>
+                  </svg>
+                </span>
+                <span class="film__ctrl-label">Play</span>
               </button>
-            </div>
-            <div class="film__bar">
-              <p id="mb-film-note" class="film__note">20-second clip, under 1 MB</p>
-              <div class="film__actions">
-                <button type="button" id="mb-film-share" class="film__action film__action--share">
-                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                    <circle cx="18" cy="5" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
-                    <circle cx="6" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
-                    <circle cx="18" cy="19" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
-                    <line x1="8.6" y1="13.5" x2="15.4" y2="17.5" stroke="currentColor" stroke-width="2"/>
-                    <line x1="15.4" y1="6.5" x2="8.6" y2="10.5" stroke="currentColor" stroke-width="2"/>
+              <button type="button" id="mb-film-mute" class="film__ctrl film__ctrl--mute" aria-pressed="false" aria-label="Mute launch film">
+                <span class="film__ctrl-icon film__ctrl-icon--sound" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" focusable="false">
+                    <polygon points="4,9 9,9 14,5 14,19 9,15 4,15" fill="currentColor"/>
+                    <path d="M17.5 8.5a5 5 0 0 1 0 7M20 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
                   </svg>
-                  <span>Share clip</span>
-                </button>
-                <a id="mb-film-download" class="film__action film__action--download" href="/assets/video/menuburger-launch.mp4" download="menuburger-launch.mp4">
-                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                    <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </span>
+                <span class="film__ctrl-icon film__ctrl-icon--muted" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" focusable="false">
+                    <polygon points="4,9 9,9 14,5 14,19 9,15 4,15" fill="currentColor"/>
+                    <line x1="17" y1="9" x2="22" y2="15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    <line x1="22" y1="9" x2="17" y2="15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
                   </svg>
-                  <span>Download MP4</span>
-                </a>
+                </span>
+                <span class="film__ctrl-label">Mute</span>
+              </button>
+              <div class="film__progress" aria-hidden="true">
+                <span class="film__progress-fill" id="mb-film-progress"></span>
               </div>
             </div>
+            <p id="mb-film-status" class="film__status" role="status" aria-live="polite" hidden></p>
           </div>
         </div>
       </section>

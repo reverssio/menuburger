@@ -338,7 +338,7 @@ async function mountAuthPage(container) {
       branches
     });
     if (disposed) return;
-    navigateTo(safeNext);
+    navigateTo(freshAuth ? "/" : safeNext);
   };
 
   const render = () => {
@@ -387,7 +387,7 @@ async function mountAuthPage(container) {
     if (mode === "signup") {
       title.textContent = "Create your account";
       sub.textContent = safeNext.startsWith("/checkout")
-        ? "Create an account to complete your checkout — your cart stays intact."
+        ? "Create an account to save your tray and track orders across devices."
         : "Order across Tunasan and Biñan and keep every receipt in one place.";
     } else if (mode === "twofactor") {
       title.textContent = twoFactor.useRecovery ? "Use a recovery code" : "Verify your sign-in";
@@ -403,7 +403,7 @@ async function mountAuthPage(container) {
     } else {
       title.textContent = "Welcome back";
       sub.textContent = safeNext.startsWith("/checkout")
-        ? "Sign in to place your order — your cart is waiting right where you left it."
+        ? "Sign in to keep your saved tray and complete your order."
         : "Sign in to sync your cart, saved details, and live order tracking.";
     }
 

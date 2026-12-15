@@ -37,6 +37,7 @@ import {
   ensureIconSprite
 } from "/scripts/core/icons.js";
 import {
+  animateDossierStack,
   createSubpageLenis,
   isReducedMotion,
   revealTextWithSplitType
@@ -190,6 +191,18 @@ function createChip(text, iconId = "", extraClass = "") {
 function createLookupCard({ initialOrder = "", initialToken = "", heading = "Track an order", subtitle = "Enter the order number and tracking code from your confirmation screen.", centered = false, onSubmit }) {
   const card = document.createElement("section");
   card.className = centered ? "po-lookup-card po-lookup-card--centered" : "po-lookup-card";
+
+  const folderTab = document.createElement("div");
+  folderTab.className = "po-folder-tab po-folder-tab--lookup";
+  const tabCode = document.createElement("span");
+  tabCode.className = "po-folder-tab__code";
+  tabCode.textContent = "ARCHIVE LOOKUP";
+  const tabTag = document.createElement("span");
+  tabTag.className = "po-folder-tab__tag";
+  tabTag.textContent = "LIVE STATUS";
+  folderTab.appendChild(tabCode);
+  folderTab.appendChild(tabTag);
+  card.appendChild(folderTab);
 
   const head = document.createElement("div");
   head.className = "po-panel__head";
@@ -417,8 +430,15 @@ function buildSpineSection(order, { onCancelClick }) {
   }
 
   const activeIdx = flow.indexOf(order.status);
+  const progressRatio =
+    order.status === "completed"
+      ? 1
+      : flow.length > 1 && activeIdx >= 0
+        ? Math.max(0, Math.min(1, activeIdx / (flow.length - 1)))
+        : 0;
   const spine = document.createElement("ol");
   spine.className = "po-spine";
+  spine.style.setProperty("--spine-progress", `${Math.round(progressRatio * 100)}%`);
 
   flow.forEach((stepKey, idx) => {
     const isCompleted = order.status === "completed" ? idx <= activeIdx : idx < activeIdx;
@@ -1236,6 +1256,7 @@ registerPageController("order-status", {
 
       if (!hasAnimatedHero) {
         hasAnimatedHero = true;
+        animateDossierStack(root.querySelectorAll(".po-panel, .po-lookup-card"));
         revertSplit = revealTextWithSplitType(orderHeading, { y: 18, duration: 0.55 });
         if (!isReducedMotion() && window.gsap) {
           const activeStep = root.querySelector(".po-step--active .po-step__content");

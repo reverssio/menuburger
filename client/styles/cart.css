@@ -24,6 +24,7 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  min-block-size: 44px;
   padding: 6px 12px;
   border-radius: 10px;
   border: 1.5px solid var(--cart-ink);
@@ -232,7 +233,7 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-block-size: 42px;
+  min-block-size: 44px;
   padding-inline: 14px;
   border-radius: 12px;
   background-color: var(--cart-ink);
@@ -341,7 +342,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-block-size: 40px;
+  min-block-size: 44px;
   padding-inline: 12px;
   border-radius: 10px;
   border: 1.5px solid var(--cart-ink);
@@ -363,13 +364,50 @@
 }
 
 .cart-line {
+  position: relative;
+  border-radius: 20px;
+  background-color: var(--cart-sheet);
+  border: 2px solid var(--cart-ink);
+  box-shadow: 0 7px 0 -2px rgba(42, 18, 5, 0.86);
+  overflow: hidden;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.24s ease;
+}
+
+.cart-line.is-just-arrived {
+  border-color: var(--brand-secondary);
+  box-shadow: 0 7px 0 -2px var(--brand-secondary), 0 18px 30px -12px rgba(246, 130, 31, 0.38);
+}
+
+.cart-line__swipe-bg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-inline: 22px;
+  background-color: var(--ketchup);
+  color: var(--cream);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: var(--swipe-progress, 0);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.cart-line__surface {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: flex-start;
   gap: 14px;
   padding: 14px 16px;
-  border-radius: 20px;
   background-color: var(--cart-sheet);
-  border: 2px solid var(--cart-ink);
+  border-radius: 18px;
+  touch-action: pan-y;
 }
 
 .cart-line__body {
@@ -1072,9 +1110,9 @@
 
 .cart-upsell-card__add.is-auth-locked,
 .cart-upsell-card__add.is-auth-locked:disabled {
-  background-color: rgba(255, 242, 220, 0.16);
-  color: rgba(255, 242, 220, 0.72);
-  border: 1px solid rgba(255, 242, 220, 0.24);
+  background-color: #4d2608;
+  color: #fff2dc;
+  border: 1px solid rgba(255, 242, 220, 0.32);
   cursor: not-allowed;
 }
 
@@ -1089,9 +1127,9 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  background-color: rgba(255, 242, 220, 0.16);
-  color: rgba(255, 242, 220, 0.72);
-  border: 1px solid rgba(255, 242, 220, 0.24);
+  background-color: #4d2608;
+  color: #fff2dc;
+  border: 1px solid rgba(255, 242, 220, 0.32);
   cursor: not-allowed;
 }
 
@@ -1132,4 +1170,64 @@
   .cart-page {
     padding-block-end: calc(112px + env(safe-area-inset-bottom, 0px));
   }
+}
+
+.cart-upsell-card {
+  transform: perspective(860px) rotateX(var(--card-rx, 0deg)) rotateY(var(--card-ry, 0deg));
+  box-shadow: 0 6px 0 -2px rgba(42, 18, 5, 0.84);
+  transition: transform 0.28s cubic-bezier(0.45, 0.422, 0.269, 1.702), box-shadow 0.24s ease;
+}
+
+.cart-upsell-card:hover {
+  transform: perspective(860px) rotateX(var(--card-rx, 0deg)) rotateY(var(--card-ry, 0deg)) translateY(-4px);
+}
+
+.cart-upsell-card.is-pressing {
+  transform: scale(0.97);
+  transition: transform 0.14s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.cart-upsell-card__add,
+.cart-promo-btn,
+.cart-checkout-btn,
+.cart-stepper__btn {
+  transition: transform 0.26s cubic-bezier(0.45, 0.422, 0.269, 1.702), background-color 0.2s ease, color 0.2s ease;
+}
+
+.cart-upsell-card__add:hover:not(:disabled),
+.cart-promo-btn:hover:not(:disabled),
+.cart-checkout-btn:hover:not(:disabled) {
+  transform: translateY(-2px) scale(1.025);
+}
+
+.cart-upsell-card__add:active:not(:disabled),
+.cart-promo-btn:active:not(:disabled),
+.cart-checkout-btn:active:not(:disabled),
+.cart-stepper__btn:active:not(:disabled) {
+  transform: scale(0.93);
+  transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cart-line,
+  .cart-line__surface,
+  .cart-upsell-card,
+  .cart-upsell-card__add,
+  .cart-promo-btn,
+  .cart-checkout-btn,
+  .cart-stepper__btn {
+    transition: none;
+    transform: none;
+  }
+}
+
+html[data-motion-pref="reduce"] .cart-line,
+html[data-motion-pref="reduce"] .cart-line__surface,
+html[data-motion-pref="reduce"] .cart-upsell-card,
+html[data-motion-pref="reduce"] .cart-upsell-card__add,
+html[data-motion-pref="reduce"] .cart-promo-btn,
+html[data-motion-pref="reduce"] .cart-checkout-btn,
+html[data-motion-pref="reduce"] .cart-stepper__btn {
+  transition: none;
+  transform: none;
 }

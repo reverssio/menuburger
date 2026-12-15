@@ -11,10 +11,13 @@ import { createIcon, createSpotIllustration, ensureIconSprite } from "../core/ic
 import {
   animateNumberTick,
   animateSharedElementOpen,
+  attachCardDepthTilt,
+  attachScrollDepthScrub,
   attachStageParallax,
   createSubpageLenis,
   flyElementToTarget,
   isReducedMotion,
+  recordSharedCartArrival,
   revealTextWithSplitType,
   staggerCardsOnScroll
 } from "../core/motion.js";
@@ -145,6 +148,8 @@ function createOrderSession(container) {
   let unsubscribeCart = () => {};
   let unsubAuth = () => {};
   let detachParallax = () => {};
+  let cleanupDepthTilt = () => {};
+  let cleanupHeroScrub = () => {};
   let revertSplit = () => {};
   let cleanupStagger = () => {};
   let sectionObserver = null;
@@ -569,6 +574,7 @@ function createOrderSession(container) {
         if (res.capped) {
           showToast(`Maximum ${MAX_QTY} per item reached.`);
         } else {
+          recordSharedCartArrival(product.id);
           flyElementToTarget(stageImgEl, getActiveCartTarget());
         }
       });
@@ -903,6 +909,7 @@ function createOrderSession(container) {
         branchId: currentBranch?.id || currentBranchId
       });
       const flightOrigin = triggerImgEl || detailImgEl;
+      recordSharedCartArrival(product.id);
       flyElementToTarget(flightOrigin, getActiveCartTarget());
       activeSheet?.close();
       if (res.capped) {
@@ -1175,7 +1182,48 @@ function createOrderSession(container) {
     }
 
     band.appendChild(grid);
+
+    const ticker = document.createElement("div");
+    ticker.className = "order-ticker";
+    ticker.setAttribute("aria-hidden", "true");
+    const tickerTrack = document.createElement("div");
+    tickerTrack.className = "order-ticker__track";
+    const tickerPhrases = [
+      `${(currentBranch.shortName || currentBranch.name).toUpperCase()} LIVE GRILL`,
+      "SEARED FRESH ON CAST IRON",
+      "SIX LAYERS STACKED TO ORDER",
+      "NO SHORTCUTS",
+      "PICK-UP AT COUNTER · DELIVERY IN CASH"
+    ];
+    for (let copyIdx = 0; copyIdx < 2; copyIdx += 1) {
+      for (const phrase of tickerPhrases) {
+        const span = document.createElement("span");
+        span.className = "order-ticker__item";
+        span.textContent = phrase;
+        tickerTrack.appendChild(span);
+      }
+    }
+    ticker.appendChild(tickerTrack);
+    band.appendChild(ticker);
+
     heroHost.appendChild(band);
+    cleanupHeroScrub();
+    const heroScrubs = [
+      { el: wordmarkBg, trigger: band, from: { x: -24 }, to: { x: 28 }, start: "top bottom", end: "bottom top", scrub: 0.55 }
+    ];
+    const featImg = band.querySelector(".order-featured .flame-stage__img");
+    if (featImg) {
+      heroScrubs.push({
+        el: featImg,
+        trigger: band,
+        from: { y: 10 },
+        to: { y: -14 },
+        start: "top bottom",
+        end: "bottom top",
+        scrub: 0.65
+      });
+    }
+    cleanupHeroScrub = attachScrollDepthScrub(heroScrubs);
     revertSplit = revealTextWithSplitType(headline, { stagger: 0.032, y: 24, duration: 0.6 });
   }
 
@@ -1555,6 +1603,9 @@ function createOrderSession(container) {
     syncAllActionSlots(cartStore.getState());
     setupScrollSpy();
     detachParallax = attachStageParallax(container);
+    cleanupDepthTilt();
+    const featCard = heroHost?.querySelector(".order-featured");
+    cleanupDepthTilt = attachCardDepthTilt(featCard ? [featCard, ...allCards] : allCards, { maxTilt: 4.5, liftPx: 7 });
     if (!searchQuery && allCards.length > 0) {
       cleanupStagger = staggerCardsOnScroll(allCards, { y: 24, duration: 0.48 });
     }
@@ -1761,6 +1812,8 @@ function createOrderSession(container) {
       railResizeObserver = null;
     }
     detachParallax();
+    cleanupDepthTilt();
+    cleanupHeroScrub();
     disposeStageCleanups(container);
     revertSplit();
     cleanupStagger();

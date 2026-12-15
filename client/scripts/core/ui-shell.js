@@ -541,16 +541,32 @@ export async function syncAccountDataAfterAuth(cartStore, { preferLocal = false,
       foot.appendChild(useAccountBtn);
       foot.appendChild(keepLocalBtn);
 
-      const sheet = openSheet({ title: "Choose Which Cart to Keep", contentNode: wrap, footerNode: foot, maxWidth: 460 });
-      useAccountBtn.addEventListener("click", () => {
-        cartStore.applyServerCartSnapshot(result.serverCart);
-        sheet.close();
-        showToast("Loaded your saved account cart.");
-      });
-      keepLocalBtn.addEventListener("click", () => {
-        cartStore.pushToServerNow();
-        sheet.close();
-        showToast("Saved your current cart to your account.");
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const sheet = openSheet({
+          title: "Choose Which Cart to Keep",
+          contentNode: wrap,
+          footerNode: foot,
+          maxWidth: 460,
+          onClose: done
+        });
+        useAccountBtn.addEventListener("click", () => {
+          cartStore.applyServerCartSnapshot(result.serverCart);
+          sheet.close();
+          showToast("Loaded your saved account cart.");
+          done();
+        });
+        keepLocalBtn.addEventListener("click", () => {
+          cartStore.pushToServerNow();
+          sheet.close();
+          showToast("Saved your current cart to your account.");
+          done();
+        });
       });
     }
   } catch {}
@@ -585,13 +601,17 @@ export function mountFloatingBottomNav(cartStore) {
   const nav = document.createElement("nav");
   nav.id = "mb-bottom-nav";
   nav.className = "mb-bottom-nav";
+  nav.dataset.glassLensBar = "1";
+  nav.dataset.glassMaterial = "smoked";
   nav.setAttribute("aria-label", "Mobile customer navigation");
 
   const track = document.createElement("div");
   track.className = "mb-bottom-nav__track";
+  track.dataset.glassTrack = "1";
 
   const indicator = document.createElement("div");
   indicator.className = "mb-bottom-nav__indicator";
+  indicator.dataset.glassHighlight = "1";
   indicator.setAttribute("aria-hidden", "true");
   track.appendChild(indicator);
 
@@ -728,6 +748,8 @@ export function syncFloatingBottomNav(namespace) {
   } else {
     indicator.style.opacity = "0";
   }
+  nav.dataset.activeTab = activeId || "";
+  nav.dispatchEvent(new CustomEvent("mb:bottom-nav-sync", { detail: { activeId, activeIdx } }));
 }
 
 export function mountCustomerHeader(hostEl, {

@@ -41,6 +41,14 @@ export const appState = {
 
 window.__burgerAppState = appState;
 
+const afterRenderListeners = new Set();
+export function registerAfterRender(fn) {
+  if (typeof fn !== "function") return () => {};
+  afterRenderListeners.add(fn);
+  return () => afterRenderListeners.delete(fn);
+}
+window.__mbRegister3DAfterRender = registerAfterRender;
+
 export function getLayerIndex(progress) {
   let e = Math.min(Math.max(6 * Math.min(Math.max((progress - 0.1) / 0.8, 0), 1) - 0.5, 0), 5);
   let i = Math.min(Math.floor(e), 4);
@@ -373,6 +381,14 @@ export function init3DExperience(container) {
     contextLost = false;
     onResize();
     renderer.render(scene, camera);
+
+    if (afterRenderListeners.size > 0) {
+      for (const fn of afterRenderListeners) {
+        try {
+          fn(renderer.domElement);
+        } catch {}
+      }
+    }
   };
   renderer.domElement.addEventListener("webglcontextlost", onContextLost, false);
   renderer.domElement.addEventListener("webglcontextrestored", onContextRestored, false);
@@ -638,6 +654,14 @@ export function init3DExperience(container) {
     seedMesh.instanceMatrix.needsUpdate = true;
 
     renderer.render(scene, camera);
+
+    if (afterRenderListeners.size > 0) {
+      for (const fn of afterRenderListeners) {
+        try {
+          fn(renderer.domElement);
+        } catch {}
+      }
+    }
   }
 
   animate();
@@ -648,6 +672,7 @@ export function init3DExperience(container) {
     renderer,
     cleanup: () => {
       disposed = true;
+      afterRenderListeners.clear();
       clearTimeout(loadTimeoutId);
       cancelAnimationFrame(rafId);
       renderer.domElement.removeEventListener("webglcontextlost", onContextLost, false);

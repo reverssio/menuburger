@@ -4,7 +4,7 @@ import { getCartStore } from "../core/cart-store.js";
 import { attachStageParallax, isReducedMotion } from "../core/motion.js";
 import { initCustomerRouter, registerPageController } from "../core/router-barba.js";
 import { registerLenis } from "../core/scroll-lock.js";
-import { createProductStage, disposeStageCleanups, mountOfflineBanner, showToast } from "../core/ui-shell.js";
+import { createProductStage, disposeStageCleanups, mountOfflineBanner } from "../core/ui-shell.js";
 import SplitText from "../../vendor/SplitText.js";
 import {
   appState,
@@ -699,97 +699,191 @@ export function mountLanding(container) {
     });
 
     const videoEl = filmSection.querySelector("#mb-launch-video");
-    const playBtn = filmSection.querySelector("#mb-film-play");
-    const shareBtn = filmSection.querySelector("#mb-film-share");
-    const filmNoteEl = filmSection.querySelector("#mb-film-note");
+    const toggleBtn = filmSection.querySelector("#mb-film-toggle");
+    const muteBtn = filmSection.querySelector("#mb-film-mute");
+    const progressFill = filmSection.querySelector("#mb-film-progress");
+    const statusEl = filmSection.querySelector("#mb-film-status");
     const isSaveData = Boolean(navigator.connection && navigator.connection.saveData);
+    const shouldBlockAutoplay = () => isReducedMotion() || isSaveData;
+    const isOverlayBlocking = () =>
+      document.documentElement.classList.contains("mb-loader-active") ||
+      document.documentElement.dataset.mbGreetingOpen === "1" ||
+      document.hidden;
 
-    if (filmNoteEl) {
+    const syncStatusNote = () => {
+      if (!statusEl) return;
       if (isSaveData) {
-        filmNoteEl.textContent = "Data saver is on · 20-second clip (under 1 MB) — tap play when ready";
-      } else if (isReduced) {
-        filmNoteEl.textContent = "Reduced motion is on · 20-second clip (under 1 MB) — tap play when ready";
+        statusEl.textContent = "Data saver is on. Press Play when you are ready to watch.";
+        statusEl.hidden = false;
+      } else if (isReducedMotion()) {
+        statusEl.textContent = "Reduced motion is on. Press Play when you are ready to watch.";
+        statusEl.hidden = false;
+      } else {
+        statusEl.textContent = "";
+        statusEl.hidden = true;
       }
-    }
+    };
 
     if (videoEl) {
-      videoEl.preload = "none";
-      const syncPlayOverlay = () => {
-        if (!playBtn) return;
+      let userGestureSeen = false;
+      let userPausedManually = false;
+      let userMutedPref = null;
+      let autoAttempted = false;
+      let filmDisposed = false;
+
+      videoEl.preload = shouldBlockAutoplay() ? "none" : "metadata";
+      syncStatusNote();
+
+      const syncControls = () => {
         const isPlaying = !videoEl.paused && !videoEl.ended;
-        playBtn.classList.toggle("is-hidden", isPlaying);
-        playBtn.setAttribute("aria-hidden", isPlaying ? "true" : "false");
-        playBtn.tabIndex = isPlaying ? -1 : 0;
+        const isMuted = Boolean(videoEl.muted);
+        if (toggleBtn) {
+          const toggleLabel = isPlaying ? "Pause" : videoEl.currentTime > 0 ? "Resume" : "Play";
+          toggleBtn.setAttribute("aria-pressed", isPlaying ? "true" : "false");
+          toggleBtn.setAttribute("aria-label", `${toggleLabel} launch film`);
+          const labelSpan = toggleBtn.querySelector(".film__ctrl-label");
+          if (labelSpan) labelSpan.textContent = toggleLabel;
+        }
+        if (muteBtn) {
+          const muteLabel = isMuted ? "Unmute" : "Mute";
+          muteBtn.setAttribute("aria-pressed", isMuted ? "true" : "false");
+          muteBtn.setAttribute("aria-label", `${muteLabel} launch film`);
+          const labelSpan = muteBtn.querySelector(".film__ctrl-label");
+          if (labelSpan) labelSpan.textContent = muteLabel;
+        }
       };
-      syncPlayOverlay();
-      addListener(videoEl, "play", syncPlayOverlay);
-      addListener(videoEl, "playing", syncPlayOverlay);
-      addListener(videoEl, "pause", syncPlayOverlay);
-      addListener(videoEl, "ended", syncPlayOverlay);
-      if (playBtn) {
-        addListener(playBtn, "click", () => {
-          const playResult = videoEl.play();
-          if (playResult && typeof playResult.catch === "function") {
-            playResult.catch(() => {
-              syncPlayOverlay();
-            });
+
+      const syncProgress = () => {
+        if (!progressFill) return;
+        const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
+        const ratio = dur > 0 ? Math.max(0, Math.min(1, videoEl.currentTime / dur)) : 0;
+        progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      };
+
+      const startPlaybackSafely = async (allowMutedFallback) => {
+        if (filmDisposed) return;
+        videoEl.muted = userMutedPref === true;
+        try {
+          await videoEl.play();
+        } catch {
+          if (filmDisposed) return;
+          if (allowMutedFallback && !videoEl.muted) {
+            videoEl.muted = true;
+            try {
+              await videoEl.play();
+            } catch {
+              autoAttempted = false;
+            }
+          } else {
+            autoAttempted = false;
+          }
+        }
+        syncControls();
+      };
+
+      const maybeAutoplay = () => {
+        if (filmDisposed || autoAttempted || userPausedManually || !userGestureSeen) return;
+        if (shouldBlockAutoplay() || isOverlayBlocking()) return;
+        autoAttempted = true;
+        void startPlaybackSafely(true);
+      };
+
+      const gestureEvents = ["pointerdown", "keydown", "touchstart", "click", "wheel"];
+      const detachGestureListeners = () => {
+        for (const evName of gestureEvents) {
+          window.removeEventListener(evName, onFirstGesture, { capture: true });
+        }
+      };
+      const onFirstGesture = (ev) => {
+        if (ev?.target && ((toggleBtn && toggleBtn.contains(ev.target)) || (muteBtn && muteBtn.contains(ev.target)))) {
+          return;
+        }
+        userGestureSeen = true;
+        detachGestureListeners();
+        maybeAutoplay();
+      };
+      for (const evName of gestureEvents) {
+        window.addEventListener(evName, onFirstGesture, { capture: true, passive: true });
+      }
+
+      const attrObserver = new MutationObserver(() => {
+        syncStatusNote();
+        if (shouldBlockAutoplay()) {
+          videoEl.preload = "none";
+          return;
+        }
+        maybeAutoplay();
+      });
+      attrObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["class", "data-mb-greeting-open", "data-motion-pref"]
+      });
+
+      const onVisibilityChange = () => {
+        if (filmDisposed) return;
+        if (document.hidden) {
+          if (!videoEl.paused) {
+            try {
+              videoEl.pause();
+            } catch {}
+            syncControls();
+          }
+          return;
+        }
+        if (!userPausedManually && userGestureSeen && !shouldBlockAutoplay() && !isOverlayBlocking() && videoEl.paused) {
+          void startPlaybackSafely(true);
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange);
+
+      addListener(videoEl, "play", syncControls);
+      addListener(videoEl, "playing", syncControls);
+      addListener(videoEl, "pause", syncControls);
+      addListener(videoEl, "ended", syncControls);
+      addListener(videoEl, "volumechange", syncControls);
+      addListener(videoEl, "timeupdate", syncProgress);
+      addListener(videoEl, "loadedmetadata", syncProgress);
+
+      if (toggleBtn) {
+        addListener(toggleBtn, "click", () => {
+          userGestureSeen = true;
+          detachGestureListeners();
+          if (videoEl.paused || videoEl.ended) {
+            userPausedManually = false;
+            autoAttempted = true;
+            void startPlaybackSafely(true);
+          } else {
+            userPausedManually = true;
+            try {
+              videoEl.pause();
+            } catch {}
+            syncControls();
           }
         });
       }
+
+      if (muteBtn) {
+        addListener(muteBtn, "click", () => {
+          userGestureSeen = true;
+          detachGestureListeners();
+          videoEl.muted = !videoEl.muted;
+          userMutedPref = videoEl.muted;
+          syncControls();
+        });
+      }
+
+      syncControls();
+      syncProgress();
+
       cleanups.push(() => {
+        filmDisposed = true;
+        detachGestureListeners();
+        attrObserver.disconnect();
+        document.removeEventListener("visibilitychange", onVisibilityChange);
         try {
           videoEl.pause();
+          videoEl.currentTime = 0;
         } catch {}
-      });
-    }
-
-    if (shareBtn) {
-      const copyFallback = (text) => {
-        const helper = document.createElement("textarea");
-        helper.value = text;
-        helper.setAttribute("readonly", "");
-        helper.style.position = "fixed";
-        helper.style.insetBlockStart = "-9999px";
-        document.body.appendChild(helper);
-        helper.select();
-        let copied = false;
-        try {
-          copied = document.execCommand("copy");
-        } catch {
-          copied = false;
-        }
-        helper.remove();
-        return copied;
-      };
-
-      addListener(shareBtn, "click", async () => {
-        const shareUrl = new URL("/#film", window.location.origin).href;
-        const sharePayload = {
-          title: "MenuBurger",
-          text: "Watch MenuBurger's 20-second tour from grill to bag.",
-          url: shareUrl
-        };
-        if (typeof navigator.share === "function") {
-          try {
-            await navigator.share(sharePayload);
-            return;
-          } catch (err) {
-            if (err && err.name === "AbortError") return;
-          }
-        }
-        let copied = false;
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          try {
-            await navigator.clipboard.writeText(shareUrl);
-            copied = true;
-          } catch {
-            copied = false;
-          }
-        }
-        if (!copied) {
-          copied = copyFallback(shareUrl);
-        }
-        showToast(copied ? "Link copied to clipboard." : "Copy the page link from your address bar.");
       });
     }
   }

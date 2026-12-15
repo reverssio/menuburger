@@ -117,7 +117,9 @@ img { display: block; max-inline-size: 100%; }
 .mb-brand {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
+  min-inline-size: 44px;
   min-block-size: 44px;
   font-family: var(--font-display);
   font-weight: 800;
@@ -149,7 +151,7 @@ img { display: block; max-inline-size: 100%; }
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-block-size: 40px;
+  min-block-size: 44px;
   padding-inline: 11px;
   padding-block: 5px;
   border-radius: 12px;
@@ -214,8 +216,10 @@ img { display: block; max-inline-size: 100%; }
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-inline-size: 44px;
   min-block-size: 44px;
-  padding-inline: 2px;
+  padding-inline: 6px;
   font-family: var(--font-mono);
   font-size: 0.74rem;
   font-weight: 500;
@@ -265,7 +269,8 @@ img { display: block; max-inline-size: 100%; }
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-block-size: 42px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
   padding-inline: 13px;
   border-radius: 12px;
   background-color: var(--cart-ink);
@@ -317,8 +322,8 @@ img { display: block; max-inline-size: 100%; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 42px;
-  block-size: 42px;
+  inline-size: 44px;
+  block-size: 44px;
   border-radius: 12px;
   background-color: var(--cart-sheet);
   border: 1.5px solid var(--cart-ink);
@@ -401,16 +406,18 @@ img { display: block; max-inline-size: 100%; }
     position: fixed;
     inset-block-end: calc(12px + env(safe-area-inset-bottom, 0px));
     inset-inline: 12px;
-    max-inline-size: 440px;
+    max-inline-size: 420px;
     margin-inline: auto;
     z-index: 80;
     display: block;
+    isolation: isolate;
+    overflow: hidden;
     background-color: var(--cart-ink);
     color: var(--cream);
-    border-radius: 24px;
-    border: 1.5px solid rgba(255, 242, 220, 0.2);
+    border-radius: 26px;
+    border: 1px solid rgba(255, 242, 220, 0.18);
     padding: 5px;
-    box-shadow: 0 14px 32px rgba(42, 18, 5, 0.36);
+    box-shadow: 0 14px 32px rgba(42, 18, 5, 0.34);
     will-change: transform;
     transition: transform var(--dur-standard) var(--ease-decel), opacity var(--dur-micro) var(--ease-standard);
   }
@@ -426,6 +433,7 @@ img { display: block; max-inline-size: 100%; }
 
   .mb-bottom-nav__track {
     position: relative;
+    z-index: 1;
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: center;
@@ -436,12 +444,16 @@ img { display: block; max-inline-size: 100%; }
     inset-block: 0;
     inset-inline-start: 0;
     inline-size: 20%;
-    border-radius: 19px;
+    border-radius: 21px;
     background-color: var(--brand-primary);
     transform: translate3d(calc(var(--mb-tab-idx, 0) * 100%), 0, 0);
-    transition: transform 320ms var(--ease-spring), opacity var(--dur-micro) var(--ease-standard);
+    transition: transform 300ms cubic-bezier(0.16, 1, 0.3, 1), opacity 160ms cubic-bezier(0.2, 0.7, 0.2, 1);
     pointer-events: none;
     z-index: 0;
+  }
+
+  .mb-bottom-nav[data-glass-lens-moving="1"] .mb-bottom-nav__indicator {
+    opacity: 0 !important;
   }
 
   .mb-bottom-nav__item {
@@ -452,22 +464,26 @@ img { display: block; max-inline-size: 100%; }
     align-items: center;
     justify-content: center;
     gap: 2px;
-    min-block-size: 52px;
-    border-radius: 19px;
+    min-block-size: 50px;
+    border-radius: 21px;
     color: var(--cream);
-    transition: color var(--dur-micro) var(--ease-standard), transform var(--dur-instant) var(--ease-standard);
+    transition: color 180ms cubic-bezier(0.2, 0.7, 0.2, 1), transform 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
   }
 
   .mb-bottom-nav__item:active {
-    transform: scale(0.94);
+    transform: scale(0.93);
   }
 
   .mb-bottom-nav__item.is-active {
     color: var(--cart-ink);
   }
 
+  .mb-bottom-nav[data-glass-lens-moving="1"] .mb-bottom-nav__item.is-active {
+    color: var(--cream);
+  }
+
   .mb-bottom-nav__item.is-pulsing .mb-bottom-nav__icon {
-    animation: mb-nav-pulse 360ms var(--ease-spring);
+    animation: mb-nav-pulse 340ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .mb-bottom-nav__icon {
@@ -475,6 +491,11 @@ img { display: block; max-inline-size: 100%; }
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: transform 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+
+  .mb-bottom-nav__item.is-active .mb-bottom-nav__icon {
+    transform: translateY(-1px);
   }
 
   .mb-bottom-nav__badge {
@@ -1343,9 +1364,9 @@ html.theme-dark .mb-field-error,
 
 .mb-error-summary__link {
   display: inline-flex;
-  align-items: baseline;
-  min-block-size: 32px;
-  padding-block: 4px;
+  align-items: center;
+  min-block-size: 44px;
+  padding-block: 6px;
   color: var(--cart-ink);
   font-size: 0.86rem;
   font-weight: 700;

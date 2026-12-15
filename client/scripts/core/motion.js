@@ -589,3 +589,374 @@ export function createSubpageLenis() {
     }
   };
 }
+
+export function attachCardDepthTilt(elements, { maxTilt = 5, liftPx = 8 } = {}) {
+  if (!elements || typeof window === "undefined") return () => {};
+  const list = Array.from(elements).filter(Boolean);
+  if (!list.length) return () => {};
+
+  const reduced = isReducedMotion();
+  const finePointer =
+    !reduced &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: fine)").matches;
+
+  const cleanups = [];
+
+  for (const card of list) {
+    let rafId = 0;
+    let nextRx = 0;
+    let nextRy = 0;
+    let nextPx = 0;
+    let nextPy = 0;
+
+    const flush = () => {
+      rafId = 0;
+      card.style.setProperty("--card-rx", `${nextRx.toFixed(2)}deg`);
+      card.style.setProperty("--card-ry", `${nextRy.toFixed(2)}deg`);
+      card.style.setProperty("--stage-px", `${nextPx.toFixed(2)}px`);
+      card.style.setProperty("--stage-py", `${nextPy.toFixed(2)}px`);
+    };
+
+    const onPointerDown = () => {
+      card.classList.add("is-pressing");
+    };
+    const clearPress = () => {
+      card.classList.remove("is-pressing");
+    };
+
+    card.addEventListener("pointerdown", onPointerDown, { passive: true });
+    card.addEventListener("pointerup", clearPress, { passive: true });
+    card.addEventListener("pointercancel", clearPress, { passive: true });
+
+    let onPointerMove = null;
+    let onPointerLeave = null;
+
+    if (finePointer) {
+      onPointerMove = (ev) => {
+        const rect = card.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const nx = Math.max(-1, Math.min(1, ((ev.clientX - rect.left) / rect.width - 0.5) * 2));
+        const ny = Math.max(-1, Math.min(1, ((ev.clientY - rect.top) / rect.height - 0.5) * 2));
+        nextRy = nx * maxTilt;
+        nextRx = -ny * maxTilt;
+        nextPx = nx * liftPx;
+        nextPy = ny * liftPx * 0.7;
+        if (!rafId) rafId = window.requestAnimationFrame(flush);
+      };
+      onPointerLeave = () => {
+        clearPress();
+        nextRx = 0;
+        nextRy = 0;
+        nextPx = 0;
+        nextPy = 0;
+        if (!rafId) rafId = window.requestAnimationFrame(flush);
+      };
+      card.addEventListener("pointermove", onPointerMove, { passive: true });
+      card.addEventListener("pointerleave", onPointerLeave, { passive: true });
+    }
+
+    cleanups.push(() => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      card.classList.remove("is-pressing");
+      card.removeEventListener("pointerdown", onPointerDown);
+      card.removeEventListener("pointerup", clearPress);
+      card.removeEventListener("pointercancel", clearPress);
+      if (onPointerMove) card.removeEventListener("pointermove", onPointerMove);
+      if (onPointerLeave) card.removeEventListener("pointerleave", onPointerLeave);
+      card.style.removeProperty("--card-rx");
+      card.style.removeProperty("--card-ry");
+      card.style.removeProperty("--stage-px");
+      card.style.removeProperty("--stage-py");
+    });
+  }
+
+  return () => {
+    for (const fn of cleanups) fn();
+  };
+}
+
+export function attachScrollDepthScrub(entries) {
+  if (!Array.isArray(entries) || !entries.length || isReducedMotion() || !window.gsap || !window.ScrollTrigger) {
+    return () => {};
+  }
+  window.gsap.registerPlugin(window.ScrollTrigger);
+  const tweens = [];
+  for (const item of entries) {
+    if (!item || !item.el) continue;
+    const tw = window.gsap.fromTo(
+      item.el,
+      item.from || {},
+      {
+        ...(item.to || {}),
+        ease: "none",
+        scrollTrigger: {
+          trigger: item.trigger || item.el,
+          start: item.start || "top bottom",
+          end: item.end || "bottom top",
+          scrub: item.scrub !== undefined ? item.scrub : 0.55
+        }
+      }
+    );
+    tweens.push(tw);
+  }
+  return () => {
+    for (const tw of tweens) {
+      try {
+        if (tw.scrollTrigger) tw.scrollTrigger.kill();
+        tw.kill();
+      } catch {}
+    }
+  };
+}
+
+export function attachSwipeToRemove(cardEl, { trackEl = null, onRemove, canSwipe = () => true, threshold = 92 } = {}) {
+  const surface = trackEl || cardEl;
+  if (!cardEl || !surface) return () => {};
+
+  let pointerId = null;
+  let startX = 0;
+  let startY = 0;
+  let lastX = 0;
+  let startTime = 0;
+  let lockedAxis = "";
+  let currentDx = 0;
+
+  const resetVisual = (animate) => {
+    cardEl.classList.remove("is-swiping");
+    cardEl.style.setProperty("--swipe-progress", "0");
+    if (animate && !isReducedMotion() && typeof surface.animate === "function" && currentDx < -2) {
+      const fromX = currentDx;
+      surface.style.transform = "";
+      surface.animate(
+        [
+          { transform: `translate3d(${fromX}px, 0, 0)` },
+          { transform: "translate3d(0, 0, 0)" }
+        ],
+        { duration: 300, easing: "cubic-bezier(0.45, 0.422, 0.269, 1.702)" }
+      );
+    } else {
+      surface.style.transform = "";
+    }
+    currentDx = 0;
+  };
+
+  const onPointerDown = (ev) => {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    if (typeof canSwipe === "function" && !canSwipe()) return;
+    if (ev.target && ev.target.closest("button, a, input, textarea, select")) return;
+    pointerId = ev.pointerId;
+    startX = ev.clientX;
+    startY = ev.clientY;
+    lastX = ev.clientX;
+    startTime = performance.now();
+    lockedAxis = "";
+    currentDx = 0;
+  };
+
+  const onPointerMove = (ev) => {
+    if (pointerId === null || ev.pointerId !== pointerId) return;
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    lastX = ev.clientX;
+
+    if (!lockedAxis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.25 && dx < 0) {
+        lockedAxis = "x";
+        cardEl.classList.add("is-swiping");
+        if (typeof surface.setPointerCapture === "function") {
+          try {
+            surface.setPointerCapture(pointerId);
+          } catch {}
+        }
+      } else {
+        lockedAxis = "y";
+        pointerId = null;
+        return;
+      }
+    }
+
+    if (lockedAxis !== "x") return;
+    const clamped = Math.max(-160, Math.min(0, dx));
+    currentDx = clamped;
+    surface.style.transform = `translate3d(${clamped}px, 0, 0)`;
+    cardEl.style.setProperty("--swipe-progress", String(Math.min(1, Math.abs(clamped) / threshold).toFixed(3)));
+  };
+
+  const finish = (ev, cancelled) => {
+    if (pointerId === null || ev.pointerId !== pointerId) return;
+    const wasHorizontal = lockedAxis === "x";
+    pointerId = null;
+    lockedAxis = "";
+    if (!wasHorizontal) return;
+
+    const elapsed = Math.max(1, performance.now() - startTime);
+    const vx = (lastX - startX) / elapsed;
+    const shouldRemove = !cancelled && (Math.abs(currentDx) >= threshold || (Math.abs(currentDx) > 36 && vx < -0.55));
+
+    if (shouldRemove && typeof onRemove === "function") {
+      cardEl.classList.remove("is-swiping");
+      if (!isReducedMotion() && typeof surface.animate === "function") {
+        surface.animate(
+          [
+            { transform: `translate3d(${currentDx}px, 0, 0)`, opacity: 1 },
+            { transform: "translate3d(-108%, 0, 0)", opacity: 0.2 }
+          ],
+          { duration: 220, easing: "cubic-bezier(0.4, 0, 0.2, 1)", fill: "forwards" }
+        ).finished.catch(() => {}).finally(() => {
+          onRemove();
+        });
+      } else {
+        onRemove();
+      }
+      currentDx = 0;
+      return;
+    }
+
+    resetVisual(true);
+  };
+
+  const onPointerUp = (ev) => finish(ev, false);
+  const onPointerCancel = (ev) => finish(ev, true);
+
+  surface.addEventListener("pointerdown", onPointerDown, { passive: true });
+  surface.addEventListener("pointermove", onPointerMove, { passive: true });
+  surface.addEventListener("pointerup", onPointerUp, { passive: true });
+  surface.addEventListener("pointercancel", onPointerCancel, { passive: true });
+
+  return () => {
+    surface.removeEventListener("pointerdown", onPointerDown);
+    surface.removeEventListener("pointermove", onPointerMove);
+    surface.removeEventListener("pointerup", onPointerUp);
+    surface.removeEventListener("pointercancel", onPointerCancel);
+    surface.style.transform = "";
+    cardEl.classList.remove("is-swiping");
+    cardEl.style.removeProperty("--swipe-progress");
+  };
+}
+
+export function recordSharedCartArrival(productId) {
+  if (typeof window === "undefined" || !productId) return;
+  window.__mbSharedCartArrival = { productId: String(productId), ts: Date.now() };
+}
+
+export function consumeSharedCartArrival(container) {
+  if (typeof window === "undefined" || !container) return;
+  const pending = window.__mbSharedCartArrival;
+  if (!pending || !pending.productId) return;
+  window.__mbSharedCartArrival = null;
+  if (Date.now() - Number(pending.ts || 0) > 12000) return;
+
+  const targetCard = container.querySelector(`.cart-line[data-product-id="${CSS.escape(pending.productId)}"]`);
+  if (!targetCard) return;
+
+  targetCard.classList.add("is-just-arrived");
+  setTimeout(() => {
+    targetCard.classList.remove("is-just-arrived");
+  }, 1100);
+
+  if (isReducedMotion() || !window.gsap) return;
+  const img = targetCard.querySelector(".flame-stage__img");
+  if (img) {
+    window.gsap.fromTo(
+      img,
+      { scale: 0.78, rotate: -4 },
+      { scale: 1, rotate: 0, duration: 0.54, ease: "back.out(1.75)", clearProps: "transform" }
+    );
+  }
+}
+
+export function animateDossierStack(cards) {
+  if (!cards || !cards.length || isReducedMotion() || !window.gsap) return () => {};
+  const list = Array.from(cards).filter(Boolean);
+  if (!list.length) return () => {};
+  const revealed = new Set();
+
+  const revealBatch = (batch) => {
+    const pending = batch.filter((el) => el && !revealed.has(el));
+    if (!pending.length) return;
+    pending.forEach((el) => revealed.add(el));
+    window.gsap.to(pending, {
+      y: 0,
+      opacity: 1,
+      duration: 0.65,
+      stagger: 0.06,
+      ease: "power3.out",
+      overwrite: "auto",
+      clearProps: "transform,opacity"
+    });
+  };
+
+  const vh = window.innerHeight || 900;
+  const inView = [];
+  const below = [];
+  for (const card of list) {
+    if (card.getBoundingClientRect().top <= vh + 100) inView.push(card);
+    else below.push(card);
+  }
+
+  if (below.length) window.gsap.set(below, { y: 32, opacity: 0 });
+  if (inView.length) {
+    window.gsap.fromTo(
+      inView,
+      { y: 24, opacity: 0 },
+      { y: 0, opacity: 1, duration: 0.65, stagger: 0.055, ease: "power3.out", clearProps: "transform,opacity" }
+    );
+    inView.forEach((el) => revealed.add(el));
+  }
+
+  if (typeof IntersectionObserver === "undefined" || !below.length) {
+    return () => {
+      for (const card of list) {
+        window.gsap.killTweensOf(card);
+        card.style.opacity = "";
+        card.style.transform = "";
+      }
+    };
+  }
+
+  const io = new IntersectionObserver(
+    (entries) => {
+      const entering = [];
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          entering.push(entry.target);
+          io.unobserve(entry.target);
+        }
+      }
+      if (entering.length) revealBatch(entering);
+    },
+    { rootMargin: "120px 0px", threshold: 0.01 }
+  );
+
+  for (const card of below) io.observe(card);
+
+  const onScrollSafety = () => {
+    const viewBottom = window.innerHeight + 140;
+    const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 80;
+    const due = [];
+    for (const card of below) {
+      if (revealed.has(card)) continue;
+      if (atBottom || card.getBoundingClientRect().top <= viewBottom) {
+        due.push(card);
+        io.unobserve(card);
+      }
+    }
+    if (due.length) revealBatch(due);
+  };
+
+  window.addEventListener("scroll", onScrollSafety, { passive: true });
+  window.addEventListener("resize", onScrollSafety, { passive: true });
+
+  return () => {
+    io.disconnect();
+    window.removeEventListener("scroll", onScrollSafety);
+    window.removeEventListener("resize", onScrollSafety);
+    for (const card of list) {
+      window.gsap.killTweensOf(card);
+      card.style.opacity = "";
+      card.style.transform = "";
+    }
+  };
+}

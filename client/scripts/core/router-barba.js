@@ -2,6 +2,7 @@ import { getCartStore } from "./cart-store.js";
 import { initCustomerAuth, syncLiquidGlassForContainer } from "./customer-auth.js";
 import { isReducedMotion } from "./motion.js";
 import { closeAllOverlays, forceReleaseAllScrollLocks } from "./scroll-lock.js";
+import { cancelThemeTransition } from "./theme-transition.js";
 import { mountFloatingBottomNav, syncFloatingBottomNav } from "./ui-shell.js";
 
 const PAGE_STYLESHEETS = {
@@ -238,6 +239,7 @@ export function initCustomerRouter() {
         name: "mb-directional-slide",
         sync: true,
         async beforeLeave(data) {
+          cancelThemeTransition();
           closeAllOverlays({ restoreScroll: false });
           const leavingNs = data.current?.namespace;
           const nextNs = data.next?.namespace;

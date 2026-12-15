@@ -133,12 +133,12 @@ registerPageController("account", {
 
       const loginBtn = document.createElement("a");
       loginBtn.className = "mb-btn mb-btn--primary";
-      loginBtn.href = "/login?next=/account";
+      loginBtn.href = "/login";
       loginBtn.textContent = "Sign in";
 
       const signupBtn = document.createElement("a");
       signupBtn.className = "mb-btn mb-btn--accent";
-      signupBtn.href = "/signup?next=/account";
+      signupBtn.href = "/signup";
       signupBtn.textContent = "Create account";
 
       const settingsBtn = document.createElement("a");

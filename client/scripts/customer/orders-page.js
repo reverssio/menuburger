@@ -30,6 +30,8 @@ import {
   ensureIconSprite
 } from "/scripts/core/icons.js";
 import {
+  animateDossierStack,
+  animateHeightCollapse,
   createSubpageLenis,
   revealTextWithSplitType
 } from "/scripts/core/motion.js";
@@ -136,6 +138,18 @@ function createLookupSection(onSubmit) {
   const card = document.createElement("section");
   card.className = "po-lookup-card";
   card.setAttribute("aria-label", "Track an order by number and code");
+
+  const folderTab = document.createElement("div");
+  folderTab.className = "po-folder-tab po-folder-tab--lookup";
+  const tabCode = document.createElement("span");
+  tabCode.className = "po-folder-tab__code";
+  tabCode.textContent = "ARCHIVE LOOKUP";
+  const tabTag = document.createElement("span");
+  tabTag.className = "po-folder-tab__tag";
+  tabTag.textContent = "NUMBER + CODE";
+  folderTab.appendChild(tabCode);
+  folderTab.appendChild(tabTag);
+  card.appendChild(folderTab);
 
   const head = document.createElement("div");
   head.className = "po-panel__head";
@@ -262,6 +276,7 @@ registerPageController("orders", {
     let destroyed = false;
     let detachHeader = () => {};
     let revertSplit = () => {};
+    let cleanupDossier = () => {};
     let hasAnimatedTitle = false;
     let pollTimer = null;
     let isAuthenticated = false;
@@ -430,14 +445,14 @@ registerPageController("orders", {
       card.setAttribute("data-enter", "");
 
       const rivet = document.createElement("div");
-      rivet.className = "mb-rivet-head po-order-card__rivet";
+      rivet.className = "po-folder-tab po-order-card__rivet";
       const rLbl = document.createElement("span");
-      rLbl.className = "mb-rivet-head__label";
+      rLbl.className = "po-folder-tab__code";
       const rDot = document.createElement("span");
       rDot.className = "mb-rivet-head__dot";
       rDot.setAttribute("aria-hidden", "true");
       const rTxt = document.createElement("span");
-      rTxt.textContent = active ? "KITCHEN TICKET" : "ORDER RECEIPT";
+      rTxt.textContent = active ? `LIVE DOSSIER · ${order.orderNumber}` : `ARCHIVE FILE · ${order.orderNumber}`;
       rLbl.appendChild(rDot);
       rLbl.appendChild(rTxt);
       rivet.appendChild(rLbl);
@@ -523,6 +538,41 @@ registerPageController("orders", {
       summary.appendChild(itemsSpan);
       summary.appendChild(totalSpan);
       inner.appendChild(summary);
+
+      if (Array.isArray(order.items) && order.items.length > 0) {
+        const peekBtn = document.createElement("button");
+        peekBtn.type = "button";
+        peekBtn.className = "po-order-card__peek-btn";
+        peekBtn.setAttribute("aria-expanded", "false");
+        peekBtn.textContent = `Items preview (${order.items.length})`;
+
+        const peekList = document.createElement("ul");
+        peekList.className = "po-order-card__peek-list";
+        peekList.hidden = true;
+        for (const it of order.items) {
+          const li = document.createElement("li");
+          li.className = "po-order-card__peek-item";
+          const nameSpan = document.createElement("span");
+          nameSpan.textContent = `${Number(it.quantity) || 1}x ${it.name}`;
+          const amtSpan = document.createElement("span");
+          amtSpan.className = "po-order-card__peek-amt";
+          amtSpan.textContent = formatPeso(it.lineTotalPhp || (Number(it.unitPricePhp) || 0) * (Number(it.quantity) || 1));
+          li.appendChild(nameSpan);
+          li.appendChild(amtSpan);
+          peekList.appendChild(li);
+        }
+
+        let peekOpen = false;
+        peekBtn.addEventListener("click", () => {
+          peekOpen = !peekOpen;
+          peekBtn.setAttribute("aria-expanded", String(peekOpen));
+          peekBtn.classList.toggle("is-open", peekOpen);
+          animateHeightCollapse(peekList, peekOpen);
+        });
+
+        inner.appendChild(peekBtn);
+        inner.appendChild(peekList);
+      }
 
       if (order.discountAmountPhp > 0) {
         const promoBar = document.createElement("div");
@@ -782,6 +832,10 @@ registerPageController("orders", {
       wrap.appendChild(createLookupSection(goTrackOrder));
       root.appendChild(wrap);
 
+      cleanupDossier();
+      const dossierCards = root.querySelectorAll(".po-order-card, .po-lookup-card");
+      cleanupDossier = animateDossierStack(dossierCards);
+
       if (!hasAnimatedTitle) {
         hasAnimatedTitle = true;
         revertSplit = revealTextWithSplitType(title, { y: 18, duration: 0.55 });
@@ -857,6 +911,7 @@ registerPageController("orders", {
       unsubAuth();
       stopPolling();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      cleanupDossier();
       revertSplit();
       detachHeader();
       detachOffline();

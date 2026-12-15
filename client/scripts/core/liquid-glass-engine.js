@@ -1,13 +1,18 @@
+import { captureBackdropBehind, paintLensTrack } from "./dom-backdrop.js";
+
 const SURFACE_SELECTOR = [
   "[data-glass-lens]",
   ".mb-header",
   ".mb-bottom-nav",
   ".order-toolbar",
   ".auth-card",
+  ".set-sheet",
+  ".set-jump",
   ".set-panel",
   ".set-rail",
   ".acct-panel",
   ".branch-card",
+  ".cart-line",
   ".cart-summary",
   ".co-card",
   ".co-summary",
@@ -16,25 +21,21 @@ const SURFACE_SELECTOR = [
   ".po-order-card",
   ".po-lookup-card",
   ".mb-sheet",
-  ".mb-toast",
-  ".mb-btn--glass",
-  ".mb-btn--primary",
-  ".mb-btn--accent",
-  ".mb-btn--secondary",
-  ".mb-branch-pill",
-  ".mb-util-tile--cart",
-  ".mb-settings-btn"
+  ".mb-toast"
 ].join(", ");
 
-const CANVAS_CLASS = "mb-glass-rim-canvas";
+const CANVAS_CLASS = "mb-glass-canvas";
+const LENS_CANVAS_CLASS = "mb-glass-lens-canvas";
 
 const SPRINGS = {
-  press: { omega: 16, zeta: 0.6 },
-  hoverX: { omega: 17, zeta: 0.42 },
-  hoverY: { omega: 12, zeta: 0.34 },
-  glowRise: { omega: 48, zeta: 1 },
-  glowFade: { omega: 6.5, zeta: 1 },
-  spread: { omega: 5.5, zeta: 1 }
+  press: { omega: 18, zeta: 0.65 },
+  hover: { omega: 16, zeta: 0.55 },
+  glowRise: { omega: 42, zeta: 1 },
+  glowFade: { omega: 7, zeta: 1 },
+  lensX: { omega: 22, zeta: 0.72 },
+  lensW: { omega: 24, zeta: 0.78 },
+  lensSwell: { omega: 20, zeta: 0.68 },
+  lensFrost: { omega: 14, zeta: 0.92 }
 };
 
 const VERTEX_SHADER = `#version 300 es
@@ -48,10 +49,14 @@ const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 uniform vec2 uSize;
+uniform vec2 uCenter;
 uniform vec2 uHalf;
 uniform vec4 uCorners;
+uniform vec4 uFieldCorners;
 uniform vec2 uLightDir;
 uniform vec4 uGlow;
+uniform vec4 uBezel;
+uniform float uBezelShine;
 uniform float uBevel;
 uniform float uDevicePx;
 uniform float uUnit;
@@ -59,9 +64,55 @@ uniform float uLightMix;
 uniform float uHover;
 uniform float uPress;
 uniform float uIsDark;
+uniform float uMode;
+uniform float uFrost;
+uniform float uFrostBlur;
+uniform float uRefract;
+uniform float uMag;
+uniform float uDisp;
+uniform float uBendCurve;
+uniform float uSaturation;
 uniform vec3 uTint;
+uniform float uTintAlpha;
+uniform vec3 uSurface;
+uniform float uBackSkip;
+uniform sampler2D uBack;
+uniform sampler2D uFront;
 
 out vec4 outColor;
+
+vec2 toUv(vec2 d) {
+  vec2 q = d * uUnit;
+  return clamp(vec2(q.x / uSize.x, 1.0 - q.y / uSize.y), vec2(0.001), vec2(0.999));
+}
+
+vec3 sampleBack(vec2 st, float lod) {
+  vec4 c = textureLod(uBack, st, max(lod - uBackSkip, 0.0));
+  return c.rgb + (1.0 - c.a) * uSurface;
+}
+
+vec3 frostedSample(vec2 p, float sigma) {
+  float lod = max(log2(max(sigma * 0.75 * uUnit, 1.0)) - 0.35, 0.0);
+  vec3 sum = vec3(0.0);
+  float total = 0.0;
+  for (int i = 0; i < 16; i++) {
+    float f = float(i) + 0.5;
+    float r = sqrt(f / 16.0) * 2.2 * sigma;
+    float a = f * 2.39996323;
+    float w = exp(-0.5 * r * r / max(sigma * sigma, 1e-3));
+    sum += sampleBack(toUv(p + r * vec2(cos(a), sin(a))), lod) * w;
+    total += w;
+  }
+  return sum / max(total, 1e-4);
+}
+
+vec3 bentSample(vec2 p, vec2 bend, float split, float lod) {
+  return vec3(
+    sampleBack(toUv(p + bend * (1.0 + split)), lod).r,
+    sampleBack(toUv(p + bend), lod).g,
+    sampleBack(toUv(p + bend * (1.0 - split)), lod).b
+  );
+}
 
 float roundRect(vec2 p, vec2 b, float r) {
   vec2 q = abs(p) - b + r;
@@ -73,20 +124,24 @@ float bodyRect(vec2 p, vec4 r) {
   return roundRect(p, uHalf, rad);
 }
 
+float fieldRect(vec2 p) {
+  float rad = p.x < 0.0 ? (p.y < 0.0 ? uFieldCorners.x : uFieldCorners.w) : (p.y < 0.0 ? uFieldCorners.y : uFieldCorners.z);
+  return roundRect(p, uHalf, rad);
+}
+
 float heightField(vec2 p, float bevel) {
   float d = bodyRect(p, uCorners);
   float t = pow(clamp(-d / max(bevel, 1e-3), 1e-5, 1.0), 1.0 / 1.4);
   return sqrt(max(0.0, 1.0 - (1.0 - t) * (1.0 - t)));
 }
 
-vec4 over(vec4 top, vec4 bottom) {
-  return top + bottom * (1.0 - top.a);
+float dimFactor(float k) {
+  return pow(clamp(k, 0.0, 1.0), 1.0 / 2.2);
 }
 
 void main() {
   vec2 px = vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y);
-  vec2 center = uSize * 0.5;
-  vec2 local = (px - center) / uUnit;
+  vec2 local = px / uUnit - uCenter;
   float dist = bodyRect(local, uCorners);
   float aa = max(fwidth(dist), uDevicePx);
   float mask = 1.0 - smoothstep(-aa, aa, dist);
@@ -98,86 +153,135 @@ void main() {
   float bevel = max(uBevel, 2.0);
   float e = 1.25;
   float h = heightField(local, bevel);
-  float hx = heightField(local + vec2(e, 0.0), bevel);
-  float hy = heightField(local + vec2(0.0, e), bevel);
-  vec2 grad = vec2(hx - h, hy - h) / e;
-  vec3 normal = normalize(vec3(-grad * 42.0, 1.0));
+  vec2 grad = vec2(
+    heightField(local + vec2(e, 0.0), bevel) - h,
+    heightField(local + vec2(0.0, e), bevel) - h
+  ) / e;
+  vec3 normal = normalize(vec3(-grad * 40.0, 1.0));
   float depth = clamp(1.0 - h, 0.0, 1.0);
+  vec2 dir = normalize(vec2(
+    bodyRect(local + vec2(e, 0.0), uCorners) - dist,
+    bodyRect(local + vec2(0.0, e), uCorners) - dist
+  ) + vec2(1e-6, 0.0));
 
-  float dx = bodyRect(local + vec2(e, 0.0), uCorners) - dist;
-  float dy = bodyRect(local + vec2(0.0, e), uCorners) - dist;
-  vec2 dir = normalize(vec2(dx, dy) + vec2(1e-6, 0.0));
+  vec3 glass;
+  if (uMode < 0.5) {
+    float fd = fieldRect(local);
+    vec2 way = normalize(vec2(
+      fieldRect(local + vec2(e, 0.0)) - fd,
+      fieldRect(local + vec2(0.0, e)) - fd
+    ) + vec2(1e-6, 0.0));
+    float x = clamp(-dist / max(uBezel.x, 1e-3), 0.0, 1.0);
+    float pull = uBezel.y * (1.0 - sqrt(max(0.0, (2.0 - x) * x)));
+    vec2 base = uCenter + local / max(uBezel.z, 0.5) - way * pull;
+    vec2 spread = way * pull * uBezel.w;
+    bool split = dot(spread, spread) * uUnit * uUnit >= 0.04;
 
-  float edgeBand = bevel * 0.38;
-  float edge = clamp(1.0 - smoothstep(0.0, edgeBand, -dist), 1e-5, 1.0);
-  float rimW = max(uDevicePx * 1.1, 1.0);
-  float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dist + rimW * 1.65));
-  float outerHair = 1.0 - smoothstep(0.0, rimW * 1.15, abs(dist + rimW * 0.55));
+    vec3 sharp;
+    if (split) {
+      float wide = max(log2(max(length(spread) * uUnit / 3.0, 1.0)), 0.0);
+      vec3 a = sampleBack(toUv(base + spread), wide);
+      vec3 b = sampleBack(toUv(base + spread * 0.6667), wide);
+      vec3 c = sampleBack(toUv(base + spread * 0.3333), wide);
+      vec3 d = sampleBack(toUv(base), wide);
+      vec3 f = sampleBack(toUv(base - spread * 0.3333), wide);
+      vec3 g = sampleBack(toUv(base - spread * 0.6667), wide);
+      vec3 k = sampleBack(toUv(base - spread), wide);
+      sharp = vec3(
+        (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
+        (b.g * 0.3333 + c.g * 0.6667 + d.g + f.g * 0.6667 + g.g * 0.3333) / 3.0,
+        (f.b * 0.3333 + g.b * 0.6667 + k.b) * 0.5
+      );
+    } else {
+      sharp = sampleBack(toUv(base), 0.0);
+    }
+
+    if (uFrostBlur > 0.2) {
+      vec3 soft = frostedSample(base, uFrostBlur);
+      float rimClear = smoothstep(0.0, uBezel.x * 1.15, -dist);
+      glass = mix(sharp, soft, rimClear * 0.72);
+    } else {
+      glass = sharp;
+    }
+
+    if (uSaturation != 1.0) {
+      float luma = dot(glass, vec3(0.2126, 0.7152, 0.0722));
+      glass = max(mix(vec3(luma), glass, uSaturation), 0.0);
+    }
+
+    float rimClearTint = 1.0 - (1.0 - smoothstep(0.0, uBezel.x * 0.9, -dist)) * 0.45;
+    glass = mix(glass, uTint, clamp(uTintAlpha * rimClearTint, 0.0, mix(0.86, 0.91, uIsDark)));
+  } else {
+    float edgeBand = clamp(1.0 - smoothstep(0.0, bevel * 0.55, -dist), 0.0, 1.0);
+    vec2 magnified = local / (uMag * h + 1.0);
+    vec2 bend = -dir * uRefract * pow(edgeBand, uBendCurve);
+    float split = uDisp * 0.38;
+    float lod = max(mix(0.0, 1.1, pow(edgeBand, 1.3)), 0.0);
+    glass = bentSample(uCenter + magnified, bend, split, lod);
+    if (uSaturation != 1.0) {
+      float luma = dot(glass, vec3(0.2126, 0.7152, 0.0722));
+      glass = max(mix(vec3(luma), glass, uSaturation), 0.0);
+    }
+    glass = mix(glass, uTint, clamp(uFrost * uTintAlpha, 0.0, 0.92));
+  }
 
   float up = clamp(-dir.y, 0.0, 1.0);
   float down = clamp(dir.y, 0.0, 1.0);
   float left = clamp(-dir.x, 0.0, 1.0);
   float right = clamp(dir.x, 0.0, 1.0);
 
-  float ly = local.y;
-  float ny = local.y / max(uHalf.y, 1.0);
-  float nx = local.x / max(uHalf.x, 1.0);
-  float fall = exp(-(ly / 30.0) * (ly / 30.0));
-  float studio = right * right * fall * 0.9 + down * down * 0.22 + left * left * 0.55 + up * up * 0.62;
-  float lightCos = dot(dir, uLightDir);
-  float facing = clamp(lightCos, 0.0, 1.0);
-  float away = clamp(-lightCos, 0.0, 1.0);
-  float aimed = facing * facing * 0.92 + away * away * 0.55;
-  float lean = uLightMix * 0.42;
-  float rimDir = mix(studio, aimed, lean);
-  float front = mix(max(right, up * 0.8), facing, lean);
+  float innerBand = smoothstep(bevel * -0.18, bevel * -0.02, dist);
+  float innerAmt = mix(0.032, 0.045, uIsDark);
+  glass *= dimFactor(1.0 - innerBand * (up * 0.7 + left * 0.5 + right * 0.25 + down * 0.15) * innerAmt);
 
   float fresnel = pow(clamp(1.0 - normal.z, 1e-5, 1.0), 6.0);
-  float bevelSheen = pow(edge, 1.65) * (0.32 + 0.68 * rimDir);
-  float dispBand = pow(edge, 2.05);
-  float prismPhase = dot(dir, uLightDir) * 0.5 + 0.5;
-  vec3 prism = mix(vec3(1.0, 0.86, 0.58), vec3(0.72, 0.90, 1.0), prismPhase);
-  vec3 baseWhite = mix(vec3(1.0, 0.99, 0.97), vec3(1.0, 0.97, 0.91), uIsDark);
+  float lightCos = dot(dir, uLightDir);
+  float facing = clamp(lightCos, 0.0, 1.0);
+  float rimW = max(uDevicePx * 1.1, 1.0);
+  float rimLine = 1.0 - smoothstep(0.0, rimW * 1.45, abs(dist + rimW * 1.25));
+  float rimDir = mix(up * 0.58 + left * 0.42 + right * 0.36 + down * 0.18, facing * 0.85 + 0.15, uLightMix * 0.45);
+  float pressBoost = 1.0 + 0.22 * uHover + 0.34 * uPress;
 
-  float pressBoost = 1.0 + 0.28 * uHover + 0.42 * uPress;
-  float bevelA = clamp(bevelSheen * mix(0.11, 0.16, uIsDark) * pressBoost, 0.0, 0.45);
-  vec3 bevelCol = mix(prism, uTint, 0.22);
+  vec3 specCol = mix(vec3(1.0, 0.99, 0.96), vec3(1.0, 0.95, 0.86), uIsDark);
+  glass += specCol * (rimLine * rimDir * mix(0.22, 0.28, uIsDark) + fresnel * mix(0.10, 0.16, uIsDark)) * pressBoost;
+  glass += vec3(1.0, 0.93, 0.82) * smoothstep(0.75, 0.98, depth) * down * mix(0.05, 0.09, uIsDark);
 
-  float topSheen = (1.0 - smoothstep(-0.08, 0.72, ny)) * (1.0 - nx * 0.12) * pow(edge, 1.3);
-  float topA = clamp(topSheen * mix(0.08, 0.13, uIsDark), 0.0, 0.35);
-
-  float causticA = clamp(smoothstep(0.72, 0.98, depth) * down * 0.16 * pressBoost, 0.0, 0.42);
-  vec3 causticCol = vec3(1.0, 0.92, 0.84);
-
-  float fresnelA = clamp(fresnel * (0.14 + 0.34 * front) * (1.0 + 0.30 * uHover), 0.0, 0.60);
-  float rimA = clamp(rimLine * (0.24 + 0.48 * rimDir) * pressBoost, 0.0, 0.82);
-  vec3 rimCol = mix(baseWhite, prism, 0.32 * dispBand);
-  float hairA = clamp(outerHair * mix(0.20, 0.30, uIsDark), 0.0, 0.55);
-
-  vec4 col = vec4(bevelCol * bevelA, bevelA);
-  col = over(vec4(baseWhite * topA, topA), col);
-  col = over(vec4(causticCol * causticA, causticA), col);
-  col = over(vec4(baseWhite * fresnelA, fresnelA), col);
-  col = over(vec4(rimCol * rimA, rimA), col);
-  col = over(vec4(baseWhite * hairA, hairA), col);
-
-  if (uGlow.w > 0.001) {
-    vec2 gd = (local - uGlow.xy) / max(uGlow.z, 1.0);
-    float glowAt = uGlow.w * exp(-dot(gd, gd));
-    float glowA = clamp(glowAt * (0.12 + 0.24 * edge), 0.0, 0.55);
-    col = over(vec4(vec3(1.0, 0.98, 0.94) * glowA, glowA), col);
+  if (uBezelShine > 0.0) {
+    float toLight = abs(dir.x + dir.y);
+    float along = max(-dist, 0.0) / max(1.22 * uDevicePx * sqrt(max(1.0, toLight)), 1e-4);
+    if (along < 1.0) {
+      glass = mix(glass, vec3(1.0), clamp(uBezelShine * pow(min(1.0, toLight), 1.5) * (1.0 - pow(along, 1.5)) * pressBoost, 0.0, 0.72));
+    }
   }
 
-  outColor = col * mask;
+  if (uGlow.w > 0.002) {
+    vec2 gd = (local - uGlow.xy) / max(uGlow.z, 1.0);
+    float glowAt = uGlow.w * exp(-dot(gd, gd));
+    glass = mix(glass, vec3(1.0, 0.97, 0.90), clamp(glowAt * 0.22, 0.0, 0.32));
+  }
+
+  vec4 finalCol = vec4(clamp(glass, 0.0, 1.0), 1.0) * mask;
+
+  if (uMode >= 0.5) {
+    vec2 frontUv = vec2(gl_FragCoord.x / uSize.x, gl_FragCoord.y / uSize.y);
+    vec4 fg = texture(uFront, frontUv) * mask * clamp(uFrost, 0.0, 1.0);
+    finalCol = vec4(fg.rgb + finalCol.rgb * (1.0 - fg.a), clamp(fg.a + finalCol.a * (1.0 - fg.a), 0.0, 1.0));
+  }
+
+  outColor = finalCol;
 }
 `;
 
 const UNIFORM_NAMES = [
   "uSize",
+  "uCenter",
   "uHalf",
   "uCorners",
+  "uFieldCorners",
   "uLightDir",
   "uGlow",
+  "uBezel",
+  "uBezelShine",
   "uBevel",
   "uDevicePx",
   "uUnit",
@@ -185,23 +289,40 @@ const UNIFORM_NAMES = [
   "uHover",
   "uPress",
   "uIsDark",
-  "uTint"
+  "uMode",
+  "uFrost",
+  "uFrostBlur",
+  "uRefract",
+  "uMag",
+  "uDisp",
+  "uBendCurve",
+  "uSaturation",
+  "uTint",
+  "uTintAlpha",
+  "uSurface",
+  "uBackSkip",
+  "uBack",
+  "uFront"
 ];
 
 let active = false;
-let engineGen = 0;
+let bottomNavOnlyMode = false;
 let glState = null;
 let glLost = false;
 const surfaces = new Map();
+let lensController = null;
 let io = null;
 let ro = null;
 let mo = null;
 let attrMo = null;
 let rafId = 0;
 let scanRafId = 0;
+let scrollDebounceId = 0;
 let lastFrameTime = 0;
+let lastBackdropTick = 0;
+let lastLandingTick = 0;
 let listenersAttached = false;
-let hadLiquidTheme = false;
+let detachAfterRender = null;
 const internalRemovals = new WeakSet();
 const mediaCleanup = [];
 
@@ -258,30 +379,15 @@ function matchesMedia(query) {
   }
 }
 
-function isLandingRoute() {
-  if (typeof window === "undefined" || typeof document === "undefined") return true;
-  const path = window.location.pathname;
-  if (path === "/" || path === "/index.html") return true;
-  if (document.documentElement?.dataset?.mbNamespace === "landing") return true;
-  if (document.querySelector(".webgl canvas")) return true;
-  return false;
-}
-
-function isThemeBlocked() {
-  if (typeof document === "undefined") return true;
-  const theme = document.documentElement?.dataset?.theme;
-  if (theme !== undefined && theme !== "" && theme !== "liquid-glass") return true;
-  if (hadLiquidTheme && theme !== "liquid-glass") return true;
-  return false;
+function isReducedMotionPref() {
+  if (document.documentElement?.dataset?.motionPref === "reduce") return true;
+  return matchesMedia("(prefers-reduced-motion: reduce)");
 }
 
 function canRunEngine() {
   if (typeof window === "undefined" || typeof document === "undefined") return false;
   if (glLost) return false;
-  if (isThemeBlocked()) return false;
-  if (isLandingRoute()) return false;
-  if (document.documentElement?.dataset?.motionPref === "reduce") return false;
-  if (matchesMedia("(prefers-reduced-motion: reduce)")) return false;
+  if (document.documentElement?.dataset?.theme !== "liquid-glass") return false;
   if (matchesMedia("(prefers-reduced-transparency: reduce)")) return false;
   if (matchesMedia("(forced-colors: active)")) return false;
   return true;
@@ -293,21 +399,19 @@ function parseCornerRadius(val, w, h) {
   const num = parseFloat(token);
   if (!Number.isFinite(num) || num <= 0) return 0;
   if (token.endsWith("%")) return (Math.min(w, h) * num) / 100;
-  return num;
+  return Math.min(num, w * 0.5, h * 0.5);
 }
 
-function resolveColorRgba(css, probeCtx) {
-  if (!probeCtx || !css || css === "transparent") return [0.96, 0.92, 0.86, 0];
-  try {
-    probeCtx.clearRect(0, 0, 1, 1);
-    probeCtx.fillStyle = "rgba(0, 0, 0, 0)";
-    probeCtx.fillStyle = css;
-    probeCtx.fillRect(0, 0, 1, 1);
-    const data = probeCtx.getImageData(0, 0, 1, 1).data;
-    return [data[0] / 255, data[1] / 255, data[2] / 255, data[3] / 255];
-  } catch {
-    return [0.96, 0.92, 0.86, 0];
-  }
+function isSmokedGlassHost(host) {
+  if (host.dataset.glassMaterial === "smoked") return true;
+  return (
+    host.classList.contains("mb-bottom-nav") ||
+    host.classList.contains("mb-toast") ||
+    host.classList.contains("cart-summary") ||
+    host.classList.contains("co-summary") ||
+    host.classList.contains("po-lookup-card") ||
+    host.classList.contains("po-order-card--active")
+  );
 }
 
 function initSharedWebGL2() {
@@ -384,19 +488,28 @@ function initSharedWebGL2() {
     uniforms.set(name, gl.getUniformLocation(program, name));
   }
 
-  const probeCanvas = document.createElement("canvas");
-  probeCanvas.width = 1;
-  probeCanvas.height = 1;
-  const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+  const makeTexture = (mipmapped) => {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mipmapped ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([246, 230, 200, 255]));
+    if (mipmapped) gl.generateMipmap(gl.TEXTURE_2D);
+    return tex;
+  };
+
+  const backTex = makeTexture(true);
+  const frontTex = makeTexture(false);
+  gl.uniform1i(uniforms.get("uBack"), 0);
+  gl.uniform1i(uniforms.get("uFront"), 1);
 
   const onContextLost = (ev) => {
-    if (ev && typeof ev.preventDefault === "function") {
-      ev.preventDefault();
-    }
+    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
     glLost = true;
     destroyLiquidGlassEngine({ preserveLostFlag: true });
   };
-
   glCanvas.addEventListener("webglcontextlost", onContextLost, false);
 
   glState = {
@@ -407,9 +520,8 @@ function initSharedWebGL2() {
     program,
     vbo,
     uniforms,
-    held: new Map(),
-    probeCanvas,
-    probeCtx,
+    backTex,
+    frontTex,
     onContextLost
   };
   return glState;
@@ -417,52 +529,40 @@ function initSharedWebGL2() {
 
 function disposeSharedWebGL2() {
   if (!glState) return;
-  const { glCanvas, gl, vs, fs, program, vbo, probeCanvas, onContextLost } = glState;
+  const { glCanvas, gl, vs, fs, program, vbo, backTex, frontTex, onContextLost } = glState;
   glCanvas.removeEventListener("webglcontextlost", onContextLost, false);
   try {
+    gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     gl.useProgram(null);
+    if (backTex) gl.deleteTexture(backTex);
+    if (frontTex) gl.deleteTexture(frontTex);
     gl.deleteBuffer(vbo);
     gl.deleteShader(vs);
     gl.deleteShader(fs);
     gl.deleteProgram(program);
     const loseExt = gl.getExtension("WEBGL_lose_context");
-    if (loseExt && typeof loseExt.loseContext === "function") {
-      loseExt.loseContext();
-    }
+    if (loseExt && typeof loseExt.loseContext === "function") loseExt.loseContext();
   } catch {}
   glCanvas.width = 0;
   glCanvas.height = 0;
-  probeCanvas.width = 0;
-  probeCanvas.height = 0;
   glState = null;
+}
+
+function uploadCanvasTexture(gl, unit, tex, srcCanvas, mipmapped) {
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
+  if (mipmapped) {
+    gl.generateMipmap(gl.TEXTURE_2D);
+  }
 }
 
 function wake() {
   if (!active || rafId || !glState) return;
   if (typeof document !== "undefined" && document.hidden) return;
   rafId = window.requestAnimationFrame(tick);
-}
-
-function setUniform(state, name, a, b, c, d) {
-  const h = state.held.get(name);
-  const vb = b === undefined ? 0 : b;
-  const vc = c === undefined ? 0 : c;
-  const vd = d === undefined ? 0 : d;
-  if (h && h[0] === a && h[1] === vb && h[2] === vc && h[3] === vd) return;
-  if (!h) state.held.set(name, [a, vb, vc, vd]);
-  else {
-    h[0] = a;
-    h[1] = vb;
-    h[2] = vc;
-    h[3] = vd;
-  }
-  const loc = state.uniforms.get(name);
-  if (!loc) return;
-  if (b === undefined) state.gl.uniform1f(loc, a);
-  else if (c === undefined) state.gl.uniform2f(loc, a, b);
-  else if (d === undefined) state.gl.uniform3f(loc, a, b, c);
-  else state.gl.uniform4f(loc, a, b, c, d);
 }
 
 function measureSurface(surface) {
@@ -480,41 +580,46 @@ function measureSurface(surface) {
   surface.needsStyle = false;
 
   const st = window.getComputedStyle(host);
-  const bt = parseFloat(st.borderTopWidth) || 0;
-  const br = parseFloat(st.borderRightWidth) || 0;
-  const bb = parseFloat(st.borderBottomWidth) || 0;
-  const bl = parseFloat(st.borderLeftWidth) || 0;
   const maxR = Math.max(0, Math.min(w, h) * 0.5 - 0.5);
-  const rTL = clamp(parseCornerRadius(st.borderTopLeftRadius, w, h) - Math.max(bt, bl) * 0.5, 0, maxR);
-  const rTR = clamp(parseCornerRadius(st.borderTopRightRadius, w, h) - Math.max(bt, br) * 0.5, 0, maxR);
-  const rBR = clamp(parseCornerRadius(st.borderBottomRightRadius, w, h) - Math.max(bb, br) * 0.5, 0, maxR);
-  const rBL = clamp(parseCornerRadius(st.borderBottomLeftRadius, w, h) - Math.max(bb, bl) * 0.5, 0, maxR);
-  surface.corners = [rTL, rTR, rBR, rBL];
-
-  const bg = resolveColorRgba(st.backgroundColor, glState?.probeCtx || null);
-  let r = bg[0];
-  let g = bg[1];
-  let b = bg[2];
-  if (bg[3] < 0.35) {
-    let anc = host.parentElement;
-    while (anc) {
-      const ast = window.getComputedStyle(anc);
-      const abg = resolveColorRgba(ast.backgroundColor, glState?.probeCtx || null);
-      if (abg[3] >= 0.35) {
-        r = lerp(abg[0], bg[0], bg[3]);
-        g = lerp(abg[1], bg[1], bg[3]);
-        b = lerp(abg[2], bg[2], bg[3]);
-        break;
-      }
-      anc = anc.parentElement;
-    }
+  surface.corners = [
+    clamp(parseCornerRadius(st.borderTopLeftRadius, w, h), 0, maxR),
+    clamp(parseCornerRadius(st.borderTopRightRadius, w, h), 0, maxR),
+    clamp(parseCornerRadius(st.borderBottomRightRadius, w, h), 0, maxR),
+    clamp(parseCornerRadius(st.borderBottomLeftRadius, w, h), 0, maxR)
+  ];
+  surface.isDark = isSmokedGlassHost(host) ? 1 : 0;
+  surface.isNavBar = host.classList.contains("mb-bottom-nav");
+  surface.isHeader = host.classList.contains("mb-header") || host.classList.contains("order-toolbar");
+  surface.isSheet = host.classList.contains("mb-sheet");
+  if (surface.isDark) {
+    surface.tint = [0.072, 0.028, 0.011];
+    surface.surfaceBg = [0.072, 0.028, 0.011];
+    surface.tintAlpha = surface.isNavBar ? 0.8 : 0.86;
+  } else {
+    surface.tint = [1.0, 0.96, 0.9];
+    surface.surfaceBg = [0.965, 0.902, 0.784];
+    surface.tintAlpha = surface.isSheet ? 0.84 : surface.isHeader ? 0.44 : 0.56;
   }
-  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  surface.isDark = lum < 0.45 ? 1 : 0;
-  surface.tint = surface.isDark ? [1, 0.96, 0.88] : [1, 0.99, 0.96];
 }
 
-function drawSurface(surface) {
+function refreshSurfaceBackdrop(surface, landingWebglCanvas = null) {
+  if (!surface || !surface.host.isConnected) return false;
+  const scale = surface.isNavBar ? 0.5 : 0.35;
+  const ok = captureBackdropBehind(surface.host, surface.backdropCanvas, {
+    scale,
+    landingWebglCanvas,
+    onAssetLoaded: () => {
+      surface.backdropDirty = true;
+      surface.dirty = true;
+      wake();
+    }
+  });
+  surface.backdropScale = scale;
+  surface.backdropDirty = false;
+  return ok;
+}
+
+function drawSurface(surface, landingWebglCanvas = null) {
   if (!glState || !surface.visible) return;
   if (surface.needsRect || surface.needsStyle) {
     measureSurface(surface);
@@ -522,23 +627,30 @@ function drawSurface(surface) {
   const w = surface.w;
   const h = surface.h;
   if (w < 4 || h < 4) {
-    if (surface.canvas.width > 0 && surface.canvas.height > 0) {
-      surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
-    }
-    surface.lastSig = "";
+    surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
     return;
   }
 
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, surface.isNavBar ? 2 : 1.5);
   const devW = Math.max(2, Math.round(w * dpr));
   const devH = Math.max(2, Math.round(h * dpr));
   if (surface.canvas.width !== devW || surface.canvas.height !== devH) {
     surface.canvas.width = devW;
     surface.canvas.height = devH;
-    surface.lastSig = "";
+    surface.backdropDirty = true;
   }
 
-  const sh = clamp(Math.min(w, h), 32, 108);
+  if (surface.backdropDirty || surface.backdropCanvas.width < 2) {
+    refreshSurfaceBackdrop(surface, landingWebglCanvas);
+  }
+
+  const { glCanvas, gl, uniforms, backTex } = glState;
+  if (glCanvas.width < devW || glCanvas.height < devH) {
+    glCanvas.width = Math.max(glCanvas.width, devW);
+    glCanvas.height = Math.max(glCanvas.height, devH);
+  }
+
+  const sh = clamp(Math.min(w, h), 34, 110);
   const designUnit = sh / 120;
   const uUnit = designUnit * dpr;
   const halfX = Math.max((devW * 0.5) / uUnit, 0.5);
@@ -549,77 +661,402 @@ function drawSurface(surface) {
   const c1 = c[1] / designUnit;
   const c2 = c[2] / designUnit;
   const c3 = c[3] / designUnit;
-  const hasCorners = c0 > 0.5 || c1 > 0.5 || c2 > 0.5 || c3 > 0.5;
 
-  const hoverAvg = clamp(0.5 * (surface.hoverX.x + surface.hoverY.x), 0, 1.4);
-  const pressAmt = clamp(surface.press.x, 0, 1.2);
-  const baseBevel = hasCorners ? lerp(38, 52, pressAmt) : lerp(22, 32, pressAmt);
-  const bevel = baseBevel * (1 + 0.08 * hoverAvg);
+  const hoverVal = clamp(surface.hover.x, 0, 1.2);
+  const pressVal = clamp(surface.press.x, 0, 1.2);
+
+  const bezelDepth = surface.isNavBar ? 34 : 26;
+  const bezelPull = surface.isNavBar ? lerp(17, 23, pressVal) : lerp(12, 16, pressVal);
+  const bezelZoom = surface.isNavBar ? 1.045 : 1.02;
+  const bezelSplit = surface.isNavBar ? 0.24 : 0.16;
+
+  const fc0 = Math.max(c0, bezelDepth);
+  const fc1 = Math.max(c1, bezelDepth);
+  const fc2 = Math.max(c2, bezelDepth);
+  const fc3 = Math.max(c3, bezelDepth);
 
   const dx = pointer.x - surface.screenX;
   const dy = pointer.y - surface.screenY;
   const distPtr = Math.hypot(dx, dy);
   const lightMix = pointer.mix;
-  const aim = lightMix > 0.002 && distPtr > 0.5
-    ? (Math.round(Math.atan2(dy, dx) * (360 / Math.PI)) * Math.PI) / 360
-    : -Math.PI * 0.5;
+  const aim = lightMix > 0.002 && distPtr > 0.5 ? Math.atan2(dy, dx) : -Math.PI * 0.65;
   const lx = Math.cos(aim);
   const ly = Math.sin(aim);
 
-  const glowLevel = clamp(surface.glow.x, 0, 1.4);
-  const glowReach = sh * (1.2 + 1.8 * clamp(surface.spread.x, 0, 1)) / designUnit;
+  const glowLevel = clamp(surface.glow.x, 0, 1.2);
+  const glowReach = (sh * 1.45) / designUnit;
   const glowX = surface.glowX / designUnit;
   const glowY = surface.glowY / designUnit;
 
-  const sig = [
-    devW,
-    devH,
-    uUnit.toFixed(4),
-    c0.toFixed(2),
-    c1.toFixed(2),
-    c2.toFixed(2),
-    c3.toFixed(2),
-    lx.toFixed(4),
-    ly.toFixed(4),
-    lightMix.toFixed(3),
-    hoverAvg.toFixed(3),
-    pressAmt.toFixed(3),
-    glowLevel.toFixed(3),
-    glowReach.toFixed(1),
-    glowX.toFixed(1),
-    glowY.toFixed(1),
-    surface.isDark
-  ].join("|");
+  const frostBlur = surface.isNavBar ? 1.8 : surface.isHeader ? 2.8 : 3.8;
+  const backSkip = Math.max(0, Math.log2(Math.max(1, dpr / (surface.backdropScale || 0.5))));
 
-  if (!surface.dirty && sig === surface.lastSig) return;
-  surface.lastSig = sig;
-  surface.dirty = false;
-
-  const { glCanvas, gl } = glState;
-  if (glCanvas.width < devW || glCanvas.height < devH) {
-    glCanvas.width = Math.max(glCanvas.width, devW);
-    glCanvas.height = Math.max(glCanvas.height, devH);
-  }
+  uploadCanvasTexture(gl, 0, backTex, surface.backdropCanvas, true);
 
   gl.viewport(0, 0, devW, devH);
-  setUniform(glState, "uSize", devW, devH);
-  setUniform(glState, "uHalf", halfX, halfY);
-  setUniform(glState, "uCorners", c0, c1, c2, c3);
-  setUniform(glState, "uLightDir", lx, ly);
-  setUniform(glState, "uGlow", glowX, glowY, glowReach, glowLevel);
-  setUniform(glState, "uBevel", bevel);
-  setUniform(glState, "uDevicePx", 1 / uUnit);
-  setUniform(glState, "uUnit", uUnit);
-  setUniform(glState, "uLightMix", lightMix);
-  setUniform(glState, "uHover", hoverAvg);
-  setUniform(glState, "uPress", pressAmt);
-  setUniform(glState, "uIsDark", surface.isDark);
-  setUniform(glState, "uTint", surface.tint[0], surface.tint[1], surface.tint[2]);
+  gl.uniform2f(uniforms.get("uSize"), devW, devH);
+  gl.uniform2f(uniforms.get("uCenter"), halfX, halfY);
+  gl.uniform2f(uniforms.get("uHalf"), halfX, halfY);
+  gl.uniform4f(uniforms.get("uCorners"), c0, c1, c2, c3);
+  gl.uniform4f(uniforms.get("uFieldCorners"), fc0, fc1, fc2, fc3);
+  gl.uniform2f(uniforms.get("uLightDir"), lx, ly);
+  gl.uniform4f(uniforms.get("uGlow"), glowX, glowY, glowReach, glowLevel);
+  gl.uniform4f(uniforms.get("uBezel"), bezelDepth, bezelPull, bezelZoom, bezelSplit);
+  gl.uniform1f(uniforms.get("uBezelShine"), surface.isNavBar ? 0.56 : 0.42);
+  gl.uniform1f(uniforms.get("uBevel"), surface.isNavBar ? 42 : 34);
+  gl.uniform1f(uniforms.get("uDevicePx"), 1 / uUnit);
+  gl.uniform1f(uniforms.get("uUnit"), uUnit);
+  gl.uniform1f(uniforms.get("uLightMix"), lightMix);
+  gl.uniform1f(uniforms.get("uHover"), hoverVal);
+  gl.uniform1f(uniforms.get("uPress"), pressVal);
+  gl.uniform1f(uniforms.get("uIsDark"), surface.isDark);
+  gl.uniform1f(uniforms.get("uMode"), 0);
+  gl.uniform1f(uniforms.get("uFrost"), 0);
+  gl.uniform1f(uniforms.get("uFrostBlur"), frostBlur);
+  gl.uniform1f(uniforms.get("uRefract"), 0);
+  gl.uniform1f(uniforms.get("uMag"), 0);
+  gl.uniform1f(uniforms.get("uDisp"), 0);
+  gl.uniform1f(uniforms.get("uBendCurve"), 2.2);
+  gl.uniform1f(uniforms.get("uSaturation"), surface.isDark ? 1.2 : 1.24);
+  gl.uniform3f(uniforms.get("uTint"), surface.tint[0], surface.tint[1], surface.tint[2]);
+  gl.uniform1f(uniforms.get("uTintAlpha"), surface.tintAlpha);
+  gl.uniform3f(uniforms.get("uSurface"), surface.surfaceBg[0], surface.surfaceBg[1], surface.surfaceBg[2]);
+  gl.uniform1f(uniforms.get("uBackSkip"), backSkip);
 
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
   surface.ctx.clearRect(0, 0, devW, devH);
   surface.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
+  surface.dirty = false;
+}
+
+function attachBottomNavLens(navEl) {
+  if (!navEl || lensController) return;
+  const trackEl = navEl.querySelector("[data-glass-track]") || navEl.querySelector(".mb-bottom-nav__track");
+  if (!trackEl) return;
+
+  const canvas = document.createElement("canvas");
+  canvas.className = LENS_CANVAS_CLASS;
+  canvas.setAttribute("aria-hidden", "true");
+  canvas.style.position = "absolute";
+  canvas.style.inset = "0";
+  canvas.style.width = "100%";
+  canvas.style.height = "100%";
+  canvas.style.zIndex = "3";
+  canvas.style.pointerEvents = "none";
+  canvas.style.borderRadius = "inherit";
+  canvas.style.display = "block";
+
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return;
+
+  trackEl.appendChild(canvas);
+
+  const backCanvas = document.createElement("canvas");
+  const frontCanvas = document.createElement("canvas");
+
+  const getItems = () => Array.from(trackEl.querySelectorAll(".mb-bottom-nav__item"));
+
+  const getTabBox = (idx) => {
+    const items = getItems();
+    const el = items[idx];
+    if (!el) return null;
+    const tr = trackEl.getBoundingClientRect();
+    const ir = el.getBoundingClientRect();
+    if (tr.width < 4 || ir.width < 4) return null;
+    return {
+      cx: ir.left - tr.left + ir.width * 0.5,
+      cy: ir.top - tr.top + ir.height * 0.5,
+      w: ir.width,
+      h: ir.height,
+      trackW: tr.width,
+      trackH: tr.height
+    };
+  };
+
+  const getActiveIdx = () => {
+    const items = getItems();
+    const idx = items.findIndex((el) => el.classList.contains("is-active"));
+    return idx >= 0 ? idx : 0;
+  };
+
+  const ctrl = {
+    navEl,
+    trackEl,
+    canvas,
+    ctx,
+    backCanvas,
+    frontCanvas,
+    x: { x: 0, v: 0 },
+    w: { x: 0, v: 0 },
+    swell: { x: 0, v: 0 },
+    frost: { x: 1, v: 0 },
+    targetIdx: getActiveIdx(),
+    initialized: false,
+    dragging: false,
+    dragPointerId: -1,
+    dragStartX: 0,
+    dragMoved: false,
+    dragX: 0,
+    trackDirty: true,
+    moving: false,
+    cleanup: null
+  };
+
+  const snapToActive = (animate) => {
+    const idx = getActiveIdx();
+    ctrl.targetIdx = idx;
+    const box = getTabBox(idx);
+    if (!box) return;
+    ctrl.trackDirty = true;
+    if (!ctrl.initialized || !animate || isReducedMotionPref()) {
+      ctrl.x.x = box.cx;
+      ctrl.x.v = 0;
+      ctrl.w.x = box.w;
+      ctrl.w.v = 0;
+      ctrl.swell.x = 0;
+      ctrl.swell.v = 0;
+      ctrl.frost.x = 1;
+      ctrl.frost.v = 0;
+      ctrl.initialized = true;
+      ctrl.moving = false;
+      navEl.removeAttribute("data-glass-lens-moving");
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    ctrl.swell.x = Math.max(ctrl.swell.x, 0.35);
+    ctrl.frost.x = 0.08;
+    ctrl.moving = true;
+    navEl.dataset.glassLensMoving = "1";
+    wake();
+  };
+
+  const onSync = () => snapToActive(true);
+  navEl.addEventListener("mb:bottom-nav-sync", onSync);
+
+  const onPointerDown = (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (isReducedMotionPref()) return;
+    const tr = trackEl.getBoundingClientRect();
+    if (tr.width < 10) return;
+    ctrl.dragging = true;
+    ctrl.dragPointerId = e.pointerId;
+    ctrl.dragStartX = e.clientX;
+    ctrl.dragMoved = false;
+    ctrl.dragX = clamp(e.clientX - tr.left, 24, tr.width - 24);
+    if (!ctrl.initialized) {
+      const box = getTabBox(getActiveIdx());
+      if (box) {
+        ctrl.x.x = box.cx;
+        ctrl.w.x = box.w;
+        ctrl.initialized = true;
+      }
+    }
+    ctrl.trackDirty = true;
+    ctrl.moving = true;
+    navEl.dataset.glassLensMoving = "1";
+    wake();
+  };
+
+  const onPointerMove = (e) => {
+    if (!ctrl.dragging || e.pointerId !== ctrl.dragPointerId) return;
+    if (Math.abs(e.clientX - ctrl.dragStartX) > 10) {
+      ctrl.dragMoved = true;
+    }
+    const tr = trackEl.getBoundingClientRect();
+    if (tr.width < 10) return;
+    ctrl.dragX = clamp(e.clientX - tr.left, 24, tr.width - 24);
+    wake();
+  };
+
+  const finishDrag = (e, cancelled) => {
+    if (!ctrl.dragging || (e && e.pointerId !== ctrl.dragPointerId)) return;
+    const wasDrag = ctrl.dragMoved;
+    ctrl.dragging = false;
+    ctrl.dragPointerId = -1;
+    ctrl.dragMoved = false;
+
+    if (wasDrag && !cancelled) {
+      const items = getItems();
+      const tr = trackEl.getBoundingClientRect();
+      let bestIdx = ctrl.targetIdx;
+      let bestDist = Infinity;
+      items.forEach((el, idx) => {
+        const ir = el.getBoundingClientRect();
+        const cx = ir.left - tr.left + ir.width * 0.5;
+        const dist = Math.abs(cx - ctrl.dragX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      });
+      if (bestIdx !== ctrl.targetIdx && items[bestIdx]) {
+        ctrl.targetIdx = bestIdx;
+        items[bestIdx].click();
+      }
+    }
+    wake();
+  };
+
+  const onPointerUp = (e) => finishDrag(e, false);
+  const onPointerCancel = (e) => finishDrag(e, true);
+
+  trackEl.addEventListener("pointerdown", onPointerDown, { passive: true });
+  window.addEventListener("pointermove", onPointerMove, { passive: true });
+  window.addEventListener("pointerup", onPointerUp, { passive: true });
+  window.addEventListener("pointercancel", onPointerCancel, { passive: true });
+
+  ctrl.cleanup = () => {
+    navEl.removeEventListener("mb:bottom-nav-sync", onSync);
+    trackEl.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerCancel);
+    navEl.removeAttribute("data-glass-lens-moving");
+    if (canvas.parentElement) {
+      internalRemovals.add(canvas);
+      canvas.remove();
+    }
+  };
+
+  lensController = ctrl;
+  snapToActive(false);
+}
+
+function tickLens(dt) {
+  const ctrl = lensController;
+  if (!ctrl || !glState || !ctrl.navEl.isConnected) return false;
+  if (ctrl.navEl.offsetWidth < 10 || ctrl.navEl.classList.contains("is-route-hidden")) {
+    if (ctrl.moving) {
+      ctrl.moving = false;
+      ctrl.navEl.removeAttribute("data-glass-lens-moving");
+      ctrl.ctx.clearRect(0, 0, ctrl.canvas.width, ctrl.canvas.height);
+    }
+    return false;
+  }
+
+  const box = getTabBoxSafe(ctrl);
+  if (!box) return false;
+
+  const targetX = ctrl.dragging ? ctrl.dragX : box.cx;
+  const targetW = box.w;
+  const targetSwell = ctrl.dragging ? 1 : 0;
+  const targetFrost = ctrl.dragging ? 0.08 : 1;
+
+  const mx = stepSpring(ctrl.x, targetX, SPRINGS.lensX, dt);
+  const mw = stepSpring(ctrl.w, targetW, SPRINGS.lensW, dt);
+  const ms = stepSpring(ctrl.swell, targetSwell, SPRINGS.lensSwell, dt);
+  const mf = stepSpring(ctrl.frost, targetFrost, SPRINGS.lensFrost, dt);
+  const stillMoving = ctrl.dragging || mx || mw || ms || mf;
+
+  if (!stillMoving) {
+    if (ctrl.moving) {
+      ctrl.moving = false;
+      ctrl.navEl.removeAttribute("data-glass-lens-moving");
+      ctrl.ctx.clearRect(0, 0, ctrl.canvas.width, ctrl.canvas.height);
+    }
+    return false;
+  }
+
+  ctrl.moving = true;
+  ctrl.navEl.dataset.glassLensMoving = "1";
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const devW = Math.max(2, Math.round(box.trackW * dpr));
+  const devH = Math.max(2, Math.round(box.trackH * dpr));
+  if (ctrl.canvas.width !== devW || ctrl.canvas.height !== devH) {
+    ctrl.canvas.width = devW;
+    ctrl.canvas.height = devH;
+    ctrl.trackDirty = true;
+  }
+
+  if (ctrl.trackDirty || ctrl.backCanvas.width < 2) {
+    paintLensTrack(ctrl.trackEl, ctrl.backCanvas, ctrl.frontCanvas, {
+      scale: dpr,
+      idleColor: "#f4e6d0",
+      activeColor: "#2a1205",
+      onAssetLoaded: () => {
+        ctrl.trackDirty = true;
+        wake();
+      }
+    });
+    ctrl.trackDirty = false;
+  }
+
+  const { glCanvas, gl, uniforms, backTex, frontTex } = glState;
+  if (glCanvas.width < devW || glCanvas.height < devH) {
+    glCanvas.width = Math.max(glCanvas.width, devW);
+    glCanvas.height = Math.max(glCanvas.height, devH);
+  }
+
+  const velStretch = clamp(Math.abs(ctrl.x.v) * 0.00025, 0, 0.14);
+  const swellAmt = clamp(ctrl.swell.x + (1 - ctrl.frost.x) * 0.65, 0, 1);
+  const lensW = ctrl.w.x * (1 + 0.12 * swellAmt + velStretch);
+  const lensH = Math.min(box.trackH, box.h * (1 + 0.18 * swellAmt));
+  const designUnit = clamp(box.h, 36, 80) / 100;
+  const uUnit = designUnit * dpr;
+
+  const centerX = (ctrl.x.x * dpr) / uUnit;
+  const centerY = (box.cy * dpr) / uUnit;
+  const halfX = (lensW * 0.5 * dpr) / uUnit;
+  const halfY = (lensH * 0.5 * dpr) / uUnit;
+  const pillR = Math.min(halfX, halfY);
+
+  uploadCanvasTexture(gl, 0, backTex, ctrl.backCanvas, true);
+  uploadCanvasTexture(gl, 1, frontTex, ctrl.frontCanvas, false);
+
+  gl.viewport(0, 0, devW, devH);
+  gl.uniform2f(uniforms.get("uSize"), devW, devH);
+  gl.uniform2f(uniforms.get("uCenter"), centerX, centerY);
+  gl.uniform2f(uniforms.get("uHalf"), halfX, halfY);
+  gl.uniform4f(uniforms.get("uCorners"), pillR, pillR, pillR, pillR);
+  gl.uniform4f(uniforms.get("uFieldCorners"), pillR, pillR, pillR, pillR);
+  gl.uniform2f(uniforms.get("uLightDir"), -0.5, -0.86);
+  gl.uniform4f(uniforms.get("uGlow"), 0, 0, 60, 0.35 * (1 - ctrl.frost.x));
+  gl.uniform4f(uniforms.get("uBezel"), 0, 0, 1, 0);
+  gl.uniform1f(uniforms.get("uBezelShine"), 0.72);
+  gl.uniform1f(uniforms.get("uBevel"), 36);
+  gl.uniform1f(uniforms.get("uDevicePx"), 1 / uUnit);
+  gl.uniform1f(uniforms.get("uUnit"), uUnit);
+  gl.uniform1f(uniforms.get("uLightMix"), 0.4);
+  gl.uniform1f(uniforms.get("uHover"), swellAmt);
+  gl.uniform1f(uniforms.get("uPress"), ctrl.dragging ? 0.8 : 0.25);
+  gl.uniform1f(uniforms.get("uIsDark"), 0);
+  gl.uniform1f(uniforms.get("uMode"), 1);
+  gl.uniform1f(uniforms.get("uFrost"), clamp(ctrl.frost.x, 0, 1));
+  gl.uniform1f(uniforms.get("uFrostBlur"), 0);
+  gl.uniform1f(uniforms.get("uRefract"), 16);
+  gl.uniform1f(uniforms.get("uMag"), 0.16);
+  gl.uniform1f(uniforms.get("uDisp"), 0.55);
+  gl.uniform1f(uniforms.get("uBendCurve"), 2.1);
+  gl.uniform1f(uniforms.get("uSaturation"), 1.25);
+  gl.uniform3f(uniforms.get("uTint"), 1.0, 0.898, 0.22);
+  gl.uniform1f(uniforms.get("uTintAlpha"), 0.92);
+  gl.uniform3f(uniforms.get("uSurface"), 0.145, 0.062, 0.024);
+  gl.uniform1f(uniforms.get("uBackSkip"), 0);
+
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  ctrl.ctx.clearRect(0, 0, devW, devH);
+  ctrl.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
+  return true;
+}
+
+function getTabBoxSafe(ctrl) {
+  const items = Array.from(ctrl.trackEl.querySelectorAll(".mb-bottom-nav__item"));
+  const el = items[ctrl.targetIdx] || items[0];
+  if (!el) return null;
+  const tr = ctrl.trackEl.getBoundingClientRect();
+  const ir = el.getBoundingClientRect();
+  if (tr.width < 4 || ir.width < 4) return null;
+  return {
+    cx: ir.left - tr.left + ir.width * 0.5,
+    cy: ir.top - tr.top + ir.height * 0.5,
+    w: ir.width,
+    h: ir.height,
+    trackW: tr.width,
+    trackH: tr.height
+  };
 }
 
 function tick(now) {
@@ -632,47 +1069,46 @@ function tick(now) {
 
   const dt = lastFrameTime ? Math.min((now - lastFrameTime) / 1000, 1 / 30) : 1 / 60;
   lastFrameTime = now;
+  const reduced = isReducedMotionPref();
 
-  const targetMix = pointer.active ? 1 : 0;
+  const targetMix = pointer.active && !reduced ? 1 : 0;
   const prevMix = pointer.mix;
-  pointer.mix += (targetMix - pointer.mix) * Math.min(1, dt * 6);
+  pointer.mix = reduced ? 0 : pointer.mix + (targetMix - pointer.mix) * Math.min(1, dt * 6);
   if (Math.abs(pointer.mix - targetMix) < 0.002) pointer.mix = targetMix;
-  const pointerChanged = pointer.moved || pointer.mix !== prevMix;
+  const pointerChanged = !reduced && (pointer.moved || pointer.mix !== prevMix);
   pointer.moved = false;
 
   let running = pointer.mix !== targetMix;
 
   for (const surface of surfaces.values()) {
     if (!surface.host.isConnected) continue;
-    const hTarget = surface.hovered ? 1 : 0;
-    const pTarget = surface.pressed ? 1 : 0;
-    const mHX = stepSpring(surface.hoverX, hTarget, SPRINGS.hoverX, dt);
-    const mHY = stepSpring(surface.hoverY, hTarget, SPRINGS.hoverY, dt);
-    const mP = stepSpring(surface.press, pTarget, SPRINGS.press, dt);
-
-    const glowActive = surface.pressed || surface.glowHold > 0;
-    if (surface.glowHold > 0) {
-      surface.glowHold = Math.max(0, surface.glowHold - dt);
-      running = true;
+    let moving = false;
+    if (!reduced) {
+      const mH = stepSpring(surface.hover, surface.hovered ? 1 : 0, SPRINGS.hover, dt);
+      const mP = stepSpring(surface.press, surface.pressed ? 1 : 0, SPRINGS.press, dt);
+      const glowActive = surface.pressed || surface.glowHold > 0;
+      if (surface.glowHold > 0) {
+        surface.glowHold = Math.max(0, surface.glowHold - dt);
+        running = true;
+      }
+      const mG = stepSpring(surface.glow, glowActive ? 1 : 0, glowActive ? SPRINGS.glowRise : SPRINGS.glowFade, dt);
+      moving = mH || mP || mG;
+      if (moving) running = true;
+    } else {
+      surface.hover.x = 0;
+      surface.press.x = 0;
+      surface.glow.x = 0;
     }
-    const gTarget = glowActive ? 1 : 0;
-    const mG = stepSpring(
-      surface.glow,
-      gTarget,
-      glowActive ? SPRINGS.glowRise : SPRINGS.glowFade,
-      dt
-    );
-    const sTarget = glowActive || surface.glow.x > 0.004 ? 1 : 0;
-    const mS = stepSpring(surface.spread, sTarget, SPRINGS.spread, dt);
-
-    const moving = mHX || mHY || mP || mG || (mS && surface.glow.x > 0.004);
-    if (moving) running = true;
 
     if (!surface.visible) continue;
-    if (moving || pointerChanged || surface.dirty) {
-      if (moving) surface.dirty = true;
-      drawSurface(surface);
+    if (moving || pointerChanged || surface.dirty || surface.backdropDirty) {
+      drawSurface(surface, surface.landingCanvas || null);
+      surface.landingCanvas = null;
     }
+  }
+
+  if (tickLens(dt)) {
+    running = true;
   }
 
   if (running) {
@@ -684,7 +1120,7 @@ function tick(now) {
 
 function attachSurface(host) {
   if (!(host instanceof HTMLElement)) return false;
-  if (host.classList.contains(CANVAS_CLASS)) return false;
+  if (host.classList.contains(CANVAS_CLASS) || host.classList.contains(LENS_CANVAS_CLASS)) return false;
   if (surfaces.has(host)) {
     const existing = surfaces.get(host);
     if (existing.canvas.parentElement === host) return false;
@@ -727,17 +1163,18 @@ function attachSurface(host) {
     host,
     canvas,
     ctx,
-    visible: false,
+    backdropCanvas: document.createElement("canvas"),
+    backdropScale: 0.5,
+    backdropDirty: true,
+    visible: host.classList.contains("mb-bottom-nav") || host.classList.contains("mb-header"),
     dirty: true,
     needsRect: true,
     needsStyle: true,
     hovered: false,
     pressed: false,
-    hoverX: { x: 0, v: 0 },
-    hoverY: { x: 0, v: 0 },
+    hover: { x: 0, v: 0 },
     press: { x: 0, v: 0 },
     glow: { x: 0, v: 0 },
-    spread: { x: 0, v: 0 },
     glowHold: 0,
     glowX: 0,
     glowY: 0,
@@ -747,39 +1184,39 @@ function attachSurface(host) {
     screenY: 0,
     corners: [0, 0, 0, 0],
     isDark: 0,
-    tint: [1, 0.99, 0.96],
-    lastSig: "",
+    isNavBar: false,
+    isHeader: false,
+    tint: [1, 0.96, 0.9],
+    surfaceBg: [0.965, 0.902, 0.784],
+    tintAlpha: 0.42,
+    landingCanvas: null,
     cleanupListeners: null
   };
 
   const onEnter = (e) => {
-    if (e.pointerType !== "mouse") return;
+    if (e.pointerType !== "mouse" || isReducedMotionPref()) return;
     surface.hovered = true;
     surface.dirty = true;
     wake();
   };
-
   const onLeave = () => {
     surface.hovered = false;
     surface.pressed = false;
     surface.dirty = true;
     wake();
   };
-
   const onDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
+    if (isReducedMotionPref()) return;
     const rect = host.getBoundingClientRect();
     surface.glowX = clamp(e.clientX - (rect.left + rect.width * 0.5), -rect.width * 0.5, rect.width * 0.5);
     surface.glowY = clamp(e.clientY - (rect.top + rect.height * 0.5), -rect.height * 0.5, rect.height * 0.5);
-    surface.glow.x = 0.08;
-    surface.spread.x = 0;
-    surface.spread.v = 0;
-    surface.glowHold = 0.18;
+    surface.glow.x = 0.1;
+    surface.glowHold = 0.2;
     surface.pressed = true;
     surface.dirty = true;
     wake();
   };
-
   const onUp = () => {
     if (!surface.pressed) return;
     surface.pressed = false;
@@ -787,32 +1224,11 @@ function attachSurface(host) {
     wake();
   };
 
-  const onKeyDown = (e) => {
-    if ((e.key !== " " && e.key !== "Enter") || e.repeat) return;
-    surface.glowX = 0;
-    surface.glowY = 0;
-    surface.glow.x = 0.08;
-    surface.spread.x = 0;
-    surface.spread.v = 0;
-    surface.glowHold = 0.16;
-    surface.pressed = true;
-    surface.dirty = true;
-    wake();
-  };
-
-  const onKeyUp = (e) => {
-    if (e.key !== " " && e.key !== "Enter") return;
-    onUp();
-  };
-
   host.addEventListener("pointerenter", onEnter, { passive: true });
   host.addEventListener("pointerleave", onLeave, { passive: true });
   host.addEventListener("pointerdown", onDown, { passive: true });
   host.addEventListener("pointerup", onUp, { passive: true });
   host.addEventListener("pointercancel", onUp, { passive: true });
-  host.addEventListener("keydown", onKeyDown, { passive: true });
-  host.addEventListener("keyup", onKeyUp, { passive: true });
-  host.addEventListener("blur", onUp, { passive: true });
 
   surface.cleanupListeners = () => {
     host.removeEventListener("pointerenter", onEnter);
@@ -820,26 +1236,14 @@ function attachSurface(host) {
     host.removeEventListener("pointerdown", onDown);
     host.removeEventListener("pointerup", onUp);
     host.removeEventListener("pointercancel", onUp);
-    host.removeEventListener("keydown", onKeyDown);
-    host.removeEventListener("keyup", onKeyUp);
-    host.removeEventListener("blur", onUp);
   };
 
   surfaces.set(host, surface);
   if (io) io.observe(host);
   if (ro) ro.observe(host);
 
-  const rect = host.getBoundingClientRect();
-  if (
-    rect.width >= 4 &&
-    rect.height >= 4 &&
-    rect.bottom > 0 &&
-    rect.right > 0 &&
-    rect.top < window.innerHeight &&
-    rect.left < window.innerWidth
-  ) {
-    surface.visible = true;
-    surface.dirty = true;
+  if (host.dataset.glassLensBar === "1") {
+    attachBottomNavLens(host);
   }
 
   return true;
@@ -849,6 +1253,7 @@ function detachSurface(host) {
   const surface = surfaces.get(host);
   if (!surface) return;
   surfaces.delete(host);
+  if (surface.cleanupListeners) surface.cleanupListeners();
   if (io) {
     try {
       io.unobserve(host);
@@ -859,15 +1264,16 @@ function detachSurface(host) {
       ro.unobserve(host);
     } catch {}
   }
-  if (surface.cleanupListeners) {
-    surface.cleanupListeners();
+  if (lensController && lensController.navEl === host) {
+    lensController.cleanup();
+    lensController = null;
   }
-  internalRemovals.add(surface.canvas);
-  surface.canvas.width = 0;
-  surface.canvas.height = 0;
-  if (surface.canvas.parentElement) {
+  if (surface.canvas && surface.canvas.parentElement) {
+    internalRemovals.add(surface.canvas);
     surface.canvas.remove();
   }
+  surface.backdropCanvas.width = 0;
+  surface.backdropCanvas.height = 0;
   if (host.dataset.mbGlassPos === "1") {
     host.style.position = "";
     delete host.dataset.mbGlassPos;
@@ -875,40 +1281,82 @@ function detachSurface(host) {
   delete host.dataset.mbGlassActive;
 }
 
-function pruneDisconnected() {
-  for (const [host, surface] of surfaces.entries()) {
-    if (!host.isConnected || surface.canvas.parentElement !== host) {
-      detachSurface(host);
-    }
+function scanContainer(root) {
+  if (!active || !glState) return;
+  if (!canRunEngine()) {
+    destroyLiquidGlassEngine();
+    return;
   }
-}
 
-function collectTargets(rootEl) {
-  const fallbackRoot = typeof document !== "undefined" ? document : null;
-  const targetRoot = rootEl && typeof rootEl.querySelectorAll === "function" ? rootEl : fallbackRoot;
-  if (!targetRoot) return [];
-  const list = [];
-  if (typeof Element !== "undefined" && targetRoot instanceof Element && targetRoot.matches(SURFACE_SELECTOR)) {
-    list.push(targetRoot);
+  if (bottomNavOnlyMode) {
+    const nav = document.getElementById("mb-bottom-nav");
+    if (nav) {
+      attachSurface(nav);
+      const s = surfaces.get(nav);
+      if (s) {
+        s.visible = true;
+        s.needsRect = true;
+        s.needsStyle = true;
+        s.backdropDirty = true;
+        s.dirty = true;
+      }
+    }
+    for (const host of Array.from(surfaces.keys())) {
+      if (host.id !== "mb-bottom-nav") detachSurface(host);
+    }
+    wake();
+    return;
   }
-  for (const el of targetRoot.querySelectorAll(SURFACE_SELECTOR)) {
-    list.push(el);
+
+  const scope = root && typeof root.querySelectorAll === "function" ? root : document;
+  const found = new Set();
+  if (scope instanceof HTMLElement && scope.matches(SURFACE_SELECTOR)) {
+    found.add(scope);
   }
-  return list;
+  for (const el of scope.querySelectorAll(SURFACE_SELECTOR)) {
+    found.add(el);
+  }
+  const bottomNav = document.getElementById("mb-bottom-nav");
+  if (bottomNav) found.add(bottomNav);
+
+  for (const host of Array.from(surfaces.keys())) {
+    if (!host.isConnected) detachSurface(host);
+  }
+  for (const host of found) {
+    attachSurface(host);
+  }
+  for (const surface of surfaces.values()) {
+    surface.needsRect = true;
+    surface.needsStyle = true;
+    surface.backdropDirty = true;
+    surface.dirty = true;
+  }
+  wake();
 }
 
 function scheduleScan() {
   if (!active || scanRafId) return;
-  const myGen = engineGen;
   scanRafId = window.requestAnimationFrame(() => {
     scanRafId = 0;
-    if (!active || myGen !== engineGen) return;
-    refreshLiquidGlassSurfaces(document);
+    if (!active) return;
+    scanContainer(document);
   });
 }
 
-function onPointerMoveWindow(e) {
-  if (!active || e.pointerType !== "mouse") return;
+function markBackdropsDirty({ throttle = true } = {}) {
+  const now = performance.now();
+  if (throttle && now - lastBackdropTick < 55) return;
+  lastBackdropTick = now;
+  for (const surface of surfaces.values()) {
+    surface.needsRect = true;
+    surface.backdropDirty = true;
+    surface.dirty = true;
+  }
+  wake();
+}
+
+function onGlobalPointerMove(e) {
+  if (e.pointerType !== "mouse" || isReducedMotionPref()) return;
   pointer.x = e.clientX;
   pointer.y = e.clientY;
   pointer.active = true;
@@ -916,99 +1364,176 @@ function onPointerMoveWindow(e) {
   wake();
 }
 
-function onPointerLeaveDoc() {
-  if (!active) return;
+function onGlobalPointerLeave() {
   pointer.active = false;
-  pointer.moved = true;
   wake();
 }
 
-function onWindowScroll() {
-  if (!active || !pointer.active || pointer.mix <= 0.002) return;
-  let anyVisible = false;
-  for (const surface of surfaces.values()) {
-    if (!surface.visible) continue;
-    surface.needsRect = true;
-    surface.dirty = true;
-    anyVisible = true;
+function onGlobalScroll() {
+  if (!active) return;
+  if (isReducedMotionPref()) {
+    if (scrollDebounceId) clearTimeout(scrollDebounceId);
+    scrollDebounceId = setTimeout(() => {
+      scrollDebounceId = 0;
+      markBackdropsDirty({ throttle: false });
+    }, 120);
+    return;
   }
-  if (anyVisible) wake();
+  markBackdropsDirty({ throttle: true });
+  if (scrollDebounceId) clearTimeout(scrollDebounceId);
+  scrollDebounceId = setTimeout(() => {
+    scrollDebounceId = 0;
+    markBackdropsDirty({ throttle: false });
+  }, 110);
 }
 
-function onWindowResize() {
+function onGlobalResize() {
   if (!active) return;
   for (const surface of surfaces.values()) {
     surface.needsRect = true;
     surface.needsStyle = true;
+    surface.backdropDirty = true;
     surface.dirty = true;
   }
+  if (lensController) lensController.trackDirty = true;
   wake();
 }
 
 function onVisibilityChange() {
-  if (!active) return;
   if (document.hidden) {
     if (rafId) {
-      window.cancelAnimationFrame(rafId);
+      cancelAnimationFrame(rafId);
       rafId = 0;
     }
     lastFrameTime = 0;
-  } else {
-    for (const surface of surfaces.values()) {
-      if (surface.visible) surface.dirty = true;
-    }
-    wake();
+  } else if (active) {
+    markBackdropsDirty({ throttle: false });
   }
 }
 
-function attachGlobalObservers() {
-  if (!io) {
-    io = new IntersectionObserver((entries) => {
-      let any = false;
-      for (const entry of entries) {
-        const surface = surfaces.get(entry.target);
-        if (!surface) continue;
-        surface.visible = entry.isIntersecting;
-        if (entry.isIntersecting) {
-          surface.needsRect = true;
-          surface.dirty = true;
-          any = true;
+function bindLandingAfterRender() {
+  if (detachAfterRender) {
+    try {
+      detachAfterRender();
+    } catch {}
+    detachAfterRender = null;
+  }
+  if (!bottomNavOnlyMode) return;
+  const reg = typeof window !== "undefined" ? window.__mbRegister3DAfterRender : null;
+  if (typeof reg !== "function") return;
+  detachAfterRender = reg((threeCanvas) => {
+    if (!active || !bottomNavOnlyMode) return;
+    const nav = document.getElementById("mb-bottom-nav");
+    if (!nav) return;
+    if (
+      nav.offsetWidth < 10 ||
+      nav.offsetHeight < 10 ||
+      nav.classList.contains("is-route-hidden") ||
+      nav.classList.contains("is-keyboard-hidden") ||
+      document.documentElement.classList.contains("mb-loader-active")
+    ) {
+      return;
+    }
+    const now = performance.now();
+    if (now - lastLandingTick < 72) return;
+    lastLandingTick = now;
+    const s = surfaces.get(nav);
+    if (!s) return;
+    s.visible = true;
+    s.needsRect = true;
+    s.backdropDirty = true;
+    s.dirty = true;
+    s.landingCanvas = threeCanvas;
+    drawSurface(s, threeCanvas);
+  });
+}
+
+function attachGlobalListeners() {
+  if (listenersAttached) return;
+  listenersAttached = true;
+
+  window.addEventListener("pointermove", onGlobalPointerMove, { passive: true });
+  document.addEventListener("pointerleave", onGlobalPointerLeave, { passive: true });
+  window.addEventListener("scroll", onGlobalScroll, { passive: true });
+  window.addEventListener("resize", onGlobalResize, { passive: true });
+  document.addEventListener("visibilitychange", onVisibilityChange, { passive: true });
+
+  const queries = [
+    "(prefers-reduced-transparency: reduce)",
+    "(forced-colors: active)",
+    "(prefers-reduced-motion: reduce)"
+  ];
+  for (const q of queries) {
+    if (typeof window.matchMedia !== "function") continue;
+    try {
+      const mql = window.matchMedia(q);
+      const handler = () => {
+        if (!canRunEngine()) {
+          destroyLiquidGlassEngine();
+        } else if (active) {
+          markBackdropsDirty({ throttle: false });
         }
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", handler);
+        mediaCleanup.push(() => mql.removeEventListener("change", handler));
       }
-      if (any) wake();
-    });
+    } catch {}
   }
 
-  if (!ro) {
+  if (typeof IntersectionObserver !== "undefined") {
+    io = new IntersectionObserver(
+      (entries) => {
+        let woke = false;
+        for (const entry of entries) {
+          const surface = surfaces.get(entry.target);
+          if (!surface) continue;
+          surface.visible = entry.isIntersecting;
+          if (entry.isIntersecting) {
+            surface.needsRect = true;
+            surface.backdropDirty = true;
+            surface.dirty = true;
+            woke = true;
+          }
+        }
+        if (woke) wake();
+      },
+      { rootMargin: "48px 0px" }
+    );
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
     ro = new ResizeObserver((entries) => {
-      let any = false;
+      let woke = false;
       for (const entry of entries) {
         const surface = surfaces.get(entry.target);
         if (!surface) continue;
         surface.needsRect = true;
         surface.needsStyle = true;
+        surface.backdropDirty = true;
         surface.dirty = true;
-        any = true;
+        woke = true;
       }
-      if (any) wake();
+      if (woke) wake();
     });
   }
 
-  if (!mo && document.body) {
-    mo = new MutationObserver((mutations) => {
+  if (typeof MutationObserver !== "undefined" && document.body) {
+    mo = new MutationObserver((records) => {
       let needsScan = false;
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node instanceof Element && !node.classList.contains(CANVAS_CLASS)) {
+      for (const rec of records) {
+        for (const node of rec.addedNodes) {
+          if (node instanceof Element && !node.classList.contains(CANVAS_CLASS) && !node.classList.contains(LENS_CANVAS_CLASS)) {
             needsScan = true;
             break;
           }
         }
-        if (needsScan) break;
-        for (const node of m.removedNodes) {
-          if (node instanceof Element && !internalRemovals.has(node)) {
-            needsScan = true;
-            break;
+        if (!needsScan) {
+          for (const node of rec.removedNodes) {
+            if (node instanceof Element && !internalRemovals.has(node) && !node.classList.contains(CANVAS_CLASS)) {
+              needsScan = true;
+              break;
+            }
           }
         }
         if (needsScan) break;
@@ -1016,18 +1541,12 @@ function attachGlobalObservers() {
       if (needsScan) scheduleScan();
     });
     mo.observe(document.body, { childList: true, subtree: true });
-  }
 
-  if (!attrMo && document.documentElement) {
     attrMo = new MutationObserver(() => {
       if (!canRunEngine()) {
         destroyLiquidGlassEngine();
-      } else {
-        for (const surface of surfaces.values()) {
-          surface.needsStyle = true;
-          surface.dirty = true;
-        }
-        wake();
+      } else if (active) {
+        markBackdropsDirty({ throttle: false });
       }
     });
     attrMo.observe(document.documentElement, {
@@ -1035,154 +1554,124 @@ function attachGlobalObservers() {
       attributeFilter: ["data-theme", "data-motion-pref", "data-mb-namespace", "class"]
     });
   }
-
-  if (!listenersAttached) {
-    listenersAttached = true;
-    window.addEventListener("pointermove", onPointerMoveWindow, { passive: true });
-    document.documentElement.addEventListener("pointerleave", onPointerLeaveDoc, { passive: true });
-    window.addEventListener("scroll", onWindowScroll, { passive: true, capture: true });
-    window.addEventListener("resize", onWindowResize, { passive: true });
-    document.addEventListener("visibilitychange", onVisibilityChange, { passive: true });
-
-    const guardQueries = [
-      "(prefers-reduced-motion: reduce)",
-      "(prefers-reduced-transparency: reduce)",
-      "(forced-colors: active)"
-    ];
-    for (const q of guardQueries) {
-      if (typeof window.matchMedia !== "function") continue;
-      const mq = window.matchMedia(q);
-      const handler = () => {
-        if (!canRunEngine()) {
-          destroyLiquidGlassEngine();
-        }
-      };
-      if (typeof mq.addEventListener === "function") {
-        mq.addEventListener("change", handler);
-        mediaCleanup.push(() => mq.removeEventListener("change", handler));
-      } else if (typeof mq.addListener === "function") {
-        mq.addListener(handler);
-        mediaCleanup.push(() => mq.removeListener(handler));
-      }
-    }
-  }
 }
 
-export function initLiquidGlassEngine(rootEl = typeof document !== "undefined" ? document : null) {
-  if (typeof document !== "undefined" && document.documentElement?.dataset?.theme === "liquid-glass") {
-    hadLiquidTheme = true;
-  }
-
-  if (!canRunEngine()) {
-    if (active) destroyLiquidGlassEngine();
-    return false;
-  }
-
-  if (!active) {
-    const state = initSharedWebGL2();
-    if (!state) return false;
-    active = true;
-    engineGen += 1;
-    attachGlobalObservers();
-  }
-
-  refreshLiquidGlassSurfaces(rootEl);
-  return true;
-}
-
-export function refreshLiquidGlassSurfaces(rootEl = typeof document !== "undefined" ? document : null) {
-  if (!canRunEngine()) {
-    if (active) destroyLiquidGlassEngine();
-    return 0;
-  }
-
-  if (!active) {
-    if (!initLiquidGlassEngine(rootEl)) return 0;
-  }
-
-  pruneDisconnected();
-  let added = 0;
-  const targets = collectTargets(rootEl);
-  for (const el of targets) {
-    if (attachSurface(el)) added += 1;
-  }
-
-  if (typeof document !== "undefined" && rootEl !== document) {
-    for (const el of collectTargets(document)) {
-      if (attachSurface(el)) added += 1;
-    }
-  }
-
-  if (added > 0 || surfaces.size > 0) {
-    for (const surface of surfaces.values()) {
-      surface.needsRect = true;
-      surface.needsStyle = true;
-      surface.dirty = true;
-    }
-    wake();
-  }
-
-  return surfaces.size;
-}
-
-export function destroyLiquidGlassEngine(options = {}) {
-  const preserveLostFlag = Boolean(options && options.preserveLostFlag);
-  active = false;
-  hadLiquidTheme = false;
-  engineGen += 1;
-
-  if (rafId) {
-    window.cancelAnimationFrame(rafId);
-    rafId = 0;
-  }
-  if (scanRafId) {
-    window.cancelAnimationFrame(scanRafId);
-    scanRafId = 0;
-  }
-  lastFrameTime = 0;
-
-  for (const host of Array.from(surfaces.keys())) {
-    detachSurface(host);
-  }
-  surfaces.clear();
-
-  if (io) {
-    io.disconnect();
-    io = null;
-  }
-  if (ro) {
-    ro.disconnect();
-    ro = null;
-  }
-  if (mo) {
-    mo.disconnect();
-    mo = null;
-  }
-  if (attrMo) {
-    attrMo.disconnect();
-    attrMo = null;
-  }
-
-  if (listenersAttached) {
-    listenersAttached = false;
-    window.removeEventListener("pointermove", onPointerMoveWindow);
-    document.documentElement.removeEventListener("pointerleave", onPointerLeaveDoc);
-    window.removeEventListener("scroll", onWindowScroll, { capture: true });
-    window.removeEventListener("resize", onWindowResize);
-    document.removeEventListener("visibilitychange", onVisibilityChange);
-  }
-
-  while (mediaCleanup.length > 0) {
+function detachGlobalListeners() {
+  if (!listenersAttached) return;
+  listenersAttached = false;
+  window.removeEventListener("pointermove", onGlobalPointerMove);
+  document.removeEventListener("pointerleave", onGlobalPointerLeave);
+  window.removeEventListener("scroll", onGlobalScroll);
+  window.removeEventListener("resize", onGlobalResize);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  while (mediaCleanup.length) {
     const fn = mediaCleanup.pop();
     try {
       fn();
     } catch {}
   }
+  if (io) {
+    try {
+      io.disconnect();
+    } catch {}
+    io = null;
+  }
+  if (ro) {
+    try {
+      ro.disconnect();
+    } catch {}
+    ro = null;
+  }
+  if (mo) {
+    try {
+      mo.disconnect();
+    } catch {}
+    mo = null;
+  }
+  if (attrMo) {
+    try {
+      attrMo.disconnect();
+    } catch {}
+    attrMo = null;
+  }
+}
 
-  pointer.active = false;
-  pointer.moved = false;
-  pointer.mix = 0;
+export function initLiquidGlassEngine(container = document, { bottomNavOnly = false } = {}) {
+  if (!canRunEngine()) {
+    destroyLiquidGlassEngine();
+    return false;
+  }
+  const state = initSharedWebGL2();
+  if (!state) {
+    document.documentElement?.classList?.remove("mb-glass-webgl");
+    return false;
+  }
+  bottomNavOnlyMode = Boolean(bottomNavOnly);
+  active = true;
+  document.documentElement?.classList?.add("mb-glass-webgl");
+  attachGlobalListeners();
+  scanContainer(container || document);
+  bindLandingAfterRender();
+  if (bottomNavOnlyMode) {
+    setTimeout(() => {
+      if (active && bottomNavOnlyMode) {
+        bindLandingAfterRender();
+        markBackdropsDirty({ throttle: false });
+      }
+    }, 280);
+  }
+  return true;
+}
 
+export function notifyGlassLensSync(barEl = null) {
+  if (!active || !lensController) return;
+  const target = barEl || lensController.navEl;
+  if (target) {
+    target.dispatchEvent(new CustomEvent("mb:bottom-nav-sync"));
+  }
+}
+
+export function refreshGlassBackdrops() {
+  if (!active) return;
+  markBackdropsDirty({ throttle: false });
+}
+
+export function destroyLiquidGlassEngine({ preserveLostFlag = false } = {}) {
+  active = false;
+  bottomNavOnlyMode = false;
+  if (detachAfterRender) {
+    try {
+      detachAfterRender();
+    } catch {}
+    detachAfterRender = null;
+  }
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  if (scanRafId) {
+    cancelAnimationFrame(scanRafId);
+    scanRafId = 0;
+  }
+  if (scrollDebounceId) {
+    clearTimeout(scrollDebounceId);
+    scrollDebounceId = 0;
+  }
+  lastFrameTime = 0;
+  detachGlobalListeners();
+  for (const host of Array.from(surfaces.keys())) {
+    detachSurface(host);
+  }
+  if (lensController) {
+    lensController.cleanup();
+    lensController = null;
+  }
+  if (typeof document !== "undefined") {
+    document.documentElement?.classList?.remove("mb-glass-webgl");
+    for (const stale of document.querySelectorAll(`.${CANVAS_CLASS}, .${LENS_CANVAS_CLASS}`)) {
+      stale.remove();
+    }
+  }
   disposeSharedWebGL2();
   if (!preserveLostFlag) {
     glLost = false;

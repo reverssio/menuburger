@@ -11,6 +11,7 @@ import {
   PREFS_STORAGE_KEY
 } from "/shared/config.js";
 import { requestJson } from "./api.js";
+import { runThemeTransition, triggerCrossTabThemeFade } from "./theme-transition.js";
 
 function safeGet(key) {
   try {
@@ -90,17 +91,65 @@ function applyThemeMeta(theme) {
   } catch {}
   const isLanding = path === "/" || path === "/index.html";
   upsertHeadMeta("color-scheme", isDark ? "dark" : "light");
-  upsertHeadMeta("theme-color", isDark ? "#1c0c04" : (isLanding ? "#e8971c" : "#f6e6c8"));
+  upsertHeadMeta("theme-color", isDark ? "#170c06" : (isLanding ? "#e8971c" : "#f6e6c8"));
+}
+
+let glassMediaWatchAttached = false;
+
+function isMobileBottomNavViewport() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  try {
+    return Boolean(window.matchMedia("(max-width: 767px) and (min-height: 501px)").matches);
+  } catch {
+    return false;
+  }
+}
+
+function isGlassSuppressedByMedia() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  try {
+    return Boolean(
+      window.matchMedia("(forced-colors: active)").matches ||
+      window.matchMedia("(prefers-reduced-transparency: reduce)").matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+function ensureGlassMediaWatch() {
+  if (glassMediaWatchAttached || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+  glassMediaWatchAttached = true;
+  const queries = [
+    "(forced-colors: active)",
+    "(prefers-reduced-transparency: reduce)",
+    "(max-width: 767px) and (min-height: 501px)"
+  ];
+  for (const q of queries) {
+    try {
+      const mql = window.matchMedia(q);
+      const onChange = () => {
+        syncLiquidGlassForContainer();
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+      } else if (typeof mql.addListener === "function") {
+        mql.addListener(onChange);
+      }
+    } catch {}
+  }
 }
 
 function ensureLiquidGlassState(theme, container = null) {
   if (typeof document === "undefined") return;
+  ensureGlassMediaWatch();
   let path = "";
   try {
     path = window.location.pathname || "";
   } catch {}
   const isLanding = path === "/" || path === "/index.html" || document.documentElement?.dataset?.mbNamespace === "landing";
-  if (theme !== "liquid-glass" || isLanding) {
+  const shouldDisable = theme !== "liquid-glass" || isGlassSuppressedByMedia() || (isLanding && !isMobileBottomNavViewport());
+  if (shouldDisable) {
     glassGen += 1;
     if (glassEngineMod) {
       try {
@@ -114,7 +163,7 @@ function ensureLiquidGlassState(theme, container = null) {
   const target = container || document;
   if (glassEngineMod) {
     try {
-      glassEngineMod.initLiquidGlassEngine(target);
+      glassEngineMod.initLiquidGlassEngine(target, { bottomNavOnly: isLanding });
     } catch {}
     return;
   }
@@ -134,8 +183,16 @@ function ensureLiquidGlassState(theme, container = null) {
   glassLoadPromise.then((mod) => {
     if (!mod || gen !== glassGen) return;
     if (document.documentElement?.dataset?.theme !== "liquid-glass") return;
+    if (isGlassSuppressedByMedia()) return;
+    let curPath = "";
     try {
-      mod.initLiquidGlassEngine(target);
+      curPath = window.location.pathname || "";
+    } catch {}
+    const curLanding =
+      curPath === "/" || curPath === "/index.html" || document.documentElement?.dataset?.mbNamespace === "landing";
+    if (curLanding && !isMobileBottomNavViewport()) return;
+    try {
+      mod.initLiquidGlassEngine(target, { bottomNavOnly: curLanding });
     } catch {}
   });
 }
@@ -145,12 +202,14 @@ function applyMotionPrefToDom(pref) {
   document.documentElement.dataset.motionPref = normalizeMotionPref(pref);
 }
 
-function applyThemePrefToDom(pref, container = null) {
+function applyThemePrefToDom(pref, container = null, { deferGlass = false } = {}) {
   if (typeof document === "undefined") return;
   const valid = normalizeThemePref(pref);
   document.documentElement.dataset.theme = valid;
   applyThemeMeta(valid);
-  ensureLiquidGlassState(valid, container);
+  if (!deferGlass) {
+    ensureLiquidGlassState(valid, container);
+  }
 }
 
 function notifyUiPrefs(prefs) {
@@ -182,8 +241,9 @@ export function getUiPrefs() {
   };
 }
 
-export function saveUiPrefs(patchObj, { broadcast = true } = {}) {
+export function saveUiPrefs(patchObj, { broadcast = true, animate = false, originEl = null } = {}) {
   const current = getUiPrefs();
+  const prevTheme = current.themePref;
   const next = {
     themePref: VALID_THEME_PREFS.includes(patchObj?.themePref)
       ? patchObj.themePref
@@ -199,9 +259,29 @@ export function saveUiPrefs(patchObj, { broadcast = true } = {}) {
           : current.defaultServiceMode
   };
   safeSet(CUSTOMER_UI_PREFS_KEY, JSON.stringify(next));
-  applyMotionPrefToDom(next.motionPref);
-  applyThemePrefToDom(next.themePref);
-  notifyUiPrefs(next);
+  const applyVisualsNow = (deferGlass = false) => {
+    applyMotionPrefToDom(next.motionPref);
+    applyThemePrefToDom(next.themePref, null, { deferGlass });
+    notifyUiPrefs(next);
+  };
+  if (animate && prevTheme !== next.themePref) {
+    runThemeTransition({
+      fromTheme: prevTheme,
+      toTheme: next.themePref,
+      originEl,
+      applyDom: () => {
+        if (prevTheme === "liquid-glass" && next.themePref !== "liquid-glass") {
+          ensureLiquidGlassState(next.themePref, document);
+        }
+        applyVisualsNow(next.themePref === "liquid-glass");
+      },
+      onSettled: () => {
+        ensureLiquidGlassState(getUiPrefs().themePref, document);
+      }
+    });
+  } else {
+    applyVisualsNow(false);
+  }
   if (broadcast && bc) {
     try {
       bc.postMessage({ type: "ui-prefs-changed", prefs: next });
@@ -247,6 +327,10 @@ if (typeof BroadcastChannel !== "undefined") {
           defaultServiceMode:
             incoming.defaultServiceMode === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP
         };
+        const curTheme = document.documentElement?.dataset?.theme || "default";
+        if (curTheme !== normalized.themePref) {
+          triggerCrossTabThemeFade();
+        }
         applyMotionPrefToDom(normalized.motionPref);
         applyThemePrefToDom(normalized.themePref);
         notifyUiPrefs(normalized);
@@ -261,6 +345,10 @@ if (typeof window !== "undefined") {
   window.addEventListener("storage", (ev) => {
     if (ev.key === CUSTOMER_UI_PREFS_KEY || ev.key === null) {
       const next = getUiPrefs();
+      const curTheme = document.documentElement?.dataset?.theme || "default";
+      if (curTheme !== next.themePref) {
+        triggerCrossTabThemeFade();
+      }
       applyMotionPrefToDom(next.motionPref);
       applyThemePrefToDom(next.themePref);
       notifyUiPrefs(next);
