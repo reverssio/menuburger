@@ -11,6 +11,8 @@ const GROUPS = {
   passwordReset: { ipMax: 6, ipWinSec: 900, acctMax: 3, acctWinSec: 1800, failClosed: true },
   passwordChange: { ipMax: 10, ipWinSec: 900, acctMax: 5, acctWinSec: 900, failClosed: true },
   verifyCallback: { ipMax: 12, ipWinSec: 900, acctMax: 0, acctWinSec: 0, failClosed: true },
+  mfaSend: { ipMax: 6, ipWinSec: 900, acctMax: 4, acctWinSec: 900, failClosed: true },
+  mfaVerify: { ipMax: 12, ipWinSec: 900, acctMax: 8, acctWinSec: 900, failClosed: true },
   orders: { ipMax: 12, ipWinSec: 300, acctMax: 8, acctWinSec: 300, failClosed: true },
   promo: { ipMax: 15, ipWinSec: 300, acctMax: 10, acctWinSec: 300, failClosed: false },
   track: { ipMax: 20, ipWinSec: 300, acctMax: 0, acctWinSec: 0, failClosed: false },

@@ -1,5 +1,5 @@
 import { getCartStore } from "./cart-store.js";
-import { initCustomerAuth } from "./customer-auth.js";
+import { initCustomerAuth, syncLiquidGlassForContainer } from "./customer-auth.js";
 import { isReducedMotion } from "./motion.js";
 import { closeAllOverlays, forceReleaseAllScrollLocks } from "./scroll-lock.js";
 import { mountFloatingBottomNav, syncFloatingBottomNav } from "./ui-shell.js";
@@ -183,6 +183,7 @@ async function mountNamespace(namespace, container, { deferPrune = false } = {})
           ? () => ctrl.unmount()
           : null;
   }
+  syncLiquidGlassForContainer(container);
 }
 
 export function navigateTo(url) {
@@ -321,6 +322,21 @@ export function initCustomerRouter() {
             pruneStaleStylesheets(nextNs);
           }
           const nextContainer = data.next?.container;
+          syncLiquidGlassForContainer(nextContainer);
+          if (
+            nextContainer &&
+            (!document.activeElement || document.activeElement === document.body || !document.contains(document.activeElement))
+          ) {
+            const focusTarget = nextContainer.querySelector("h1, main") || nextContainer;
+            if (focusTarget && typeof focusTarget.focus === "function") {
+              if (!focusTarget.hasAttribute("tabindex")) {
+                focusTarget.setAttribute("tabindex", "-1");
+              }
+              try {
+                focusTarget.focus({ preventScroll: true });
+              } catch {}
+            }
+          }
           const reduced = isReducedMotion() || !window.gsap;
           if (!reduced && nextContainer) {
             const enterNodes = nextContainer.querySelectorAll("[data-enter]");

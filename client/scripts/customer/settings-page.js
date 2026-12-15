@@ -7,15 +7,30 @@ import {
 } from "/scripts/core/cart-store.js";
 import {
   clearAllLocalCustomerData,
+  confirmDisableTwoFactor,
+  confirmEnableTwoFactor,
   customerSignOut,
   customerSignOutAll,
   getCustomerAuthState,
+  getCustomerTwoFactorStatus,
   getUiPrefs,
   initCustomerAuth,
   saveUiPrefs,
+  startDisableTwoFactor,
+  startEnableTwoFactor,
+  subscribeUiPrefs,
   updateCustomerProfile
 } from "/scripts/core/customer-auth.js";
 import { createIcon, ensureIconSprite } from "/scripts/core/icons.js";
+import {
+  announceFormMessage,
+  bindAccessibleFieldValidation,
+  clearFieldError,
+  clearFormErrorSummary,
+  ensureLiveAnnouncer,
+  setFieldError,
+  showFormErrorSummary
+} from "/scripts/core/form-feedback.js";
 import { createSubpageLenis, revealTextWithSplitType } from "/scripts/core/motion.js";
 import { initCustomerRouter, registerPageController } from "/scripts/core/router-barba.js";
 import {
@@ -28,6 +43,7 @@ import {
 registerPageController("settings", {
   async mount(container) {
     ensureIconSprite();
+    ensureLiveAnnouncer();
     const headerHost = container.querySelector("#settings-header-host");
     const root = container.querySelector("#settings-root");
     const cartStore = getCartStore();
@@ -37,8 +53,69 @@ registerPageController("settings", {
     let disposed = false;
     let detachHeader = () => {};
     let revertSplit = () => {};
+    let detachFieldBindings = [];
     let branches = [];
     let authState = getCustomerAuthState();
+    let mfaResendTimerId = 0;
+    let activeMfaResendBtn = null;
+    let mfaState = {
+      enabled: Boolean(authState.customer?.twoFactorEnabled),
+      recoveryCodesRemaining: Number(authState.customer?.recoveryCodesRemaining) || 0,
+      hasPassword: authState.customer?.hasPassword !== false,
+      step: "idle",
+      maskedEmail: "",
+      useRecovery: false,
+      recoveryCodes: [],
+      resendReadyAtMs: 0,
+      notice: ""
+    };
+
+    const clearFieldBindings = () => {
+      for (const fn of detachFieldBindings) {
+        try {
+          fn();
+        } catch {}
+      }
+      detachFieldBindings = [];
+    };
+
+    const stopMfaResendTimer = () => {
+      if (mfaResendTimerId) {
+        clearInterval(mfaResendTimerId);
+        mfaResendTimerId = 0;
+      }
+      activeMfaResendBtn = null;
+    };
+
+    const syncMfaResendBtn = () => {
+      if (!activeMfaResendBtn) return;
+      const rem = Math.max(0, Math.ceil((mfaState.resendReadyAtMs - Date.now()) / 1000));
+      if (rem > 0) {
+        activeMfaResendBtn.disabled = true;
+        activeMfaResendBtn.textContent = `Resend code (${rem}s)`;
+      } else {
+        activeMfaResendBtn.disabled = false;
+        activeMfaResendBtn.textContent = "Resend code";
+        if (mfaResendTimerId) {
+          clearInterval(mfaResendTimerId);
+          mfaResendTimerId = 0;
+        }
+      }
+    };
+
+    const startMfaResendTimer = (seconds = 60) => {
+      const sec = Math.max(1, Math.trunc(Number(seconds) || 60));
+      mfaState.resendReadyAtMs = Date.now() + sec * 1000;
+      if (mfaResendTimerId) clearInterval(mfaResendTimerId);
+      mfaResendTimerId = setInterval(() => {
+        if (disposed) {
+          stopMfaResendTimer();
+          return;
+        }
+        syncMfaResendBtn();
+      }, 1000);
+      syncMfaResendBtn();
+    };
 
     const renderHeader = () => {
       detachHeader();
@@ -67,6 +144,16 @@ registerPageController("settings", {
     const render = () => {
       if (disposed || !root) return;
       revertSplit();
+      clearFieldBindings();
+      activeMfaResendBtn = null;
+      if (!authState.authenticated) {
+        stopMfaResendTimer();
+        mfaState.enabled = false;
+        mfaState.recoveryCodesRemaining = 0;
+        mfaState.step = "idle";
+        mfaState.recoveryCodes = [];
+        mfaState.notice = "";
+      }
       root.textContent = "";
 
       const uiPrefs = getUiPrefs();
@@ -85,19 +172,30 @@ registerPageController("settings", {
       title.textContent = "SETTINGS";
       const sub = document.createElement("p");
       sub.className = "set-sub";
-      sub.textContent = "Configure your preferred MenuBurger kitchen, default service mode, motion comfort, and active sessions.";
+      sub.textContent = "Pick your MenuBurger branch, default service mode, theme, motion setting, and active sessions.";
       headCopy.appendChild(kicker);
       headCopy.appendChild(title);
       headCopy.appendChild(sub);
       head.appendChild(headCopy);
 
+      const themeLabel =
+        uiPrefs.themePref === "liquid-glass"
+          ? "Liquid Glass"
+          : uiPrefs.themePref === "dark"
+            ? "Dark Mode"
+            : "Default";
       const activeBranchObj = branches.find((b) => b.id === currentBranchId) || null;
       const headStatus = document.createElement("div");
       headStatus.className = "set-head__status";
       const sRows = [
         { k: "Kitchen", v: activeBranchObj ? activeBranchObj.shortName || activeBranchObj.name : "Choose below" },
-        { k: "Motion", v: uiPrefs.motionPreference === "reduced" ? "Reduced" : uiPrefs.motionPreference === "full" ? "Full" : "System default" },
-        { k: "Session", v: authState.authenticated ? "Signed in" : "Guest" }
+        { k: "Theme", v: themeLabel },
+        {
+          k: "Motion",
+          v: uiPrefs.motionPref === "reduce" ? "Reduced" : uiPrefs.motionPref === "no-preference" ? "Full" : "System default"
+        },
+        { k: "Session", v: authState.authenticated ? "Signed in" : "Guest" },
+        { k: "Two-Factor", v: authState.authenticated ? (mfaState.enabled ? "Email OTP on" : "Off") : "Guest" }
       ];
       for (const r of sRows) {
         const row = document.createElement("div");
@@ -123,9 +221,10 @@ registerPageController("settings", {
       rail.setAttribute("aria-label", "Settings sections");
       const railItems = [
         { href: "#set-ordering", num: "01", label: "Branch & Mode" },
-        { href: "#set-motion", num: "02", label: "Motion Preview" },
-        { href: "#set-account", num: "03", label: "Sessions & Data" },
-        { href: "#set-help", num: "04", label: "Branch Info" }
+        { href: "#set-appearance", num: "02", label: "Appearance" },
+        { href: "#set-motion", num: "03", label: "Motion Preview" },
+        { href: "#set-account", num: "04", label: "Account & Security" },
+        { href: "#set-help", num: "05", label: "Branch Info" }
       ];
       for (const r of railItems) {
         const a = document.createElement("a");
@@ -255,6 +354,112 @@ registerPageController("settings", {
       orderPanel.appendChild(modeRow);
       deck.appendChild(orderPanel);
 
+      const appearancePanel = document.createElement("section");
+      appearancePanel.id = "set-appearance";
+      appearancePanel.className = "set-panel";
+      const appHead = document.createElement("div");
+      appHead.className = "set-panel__head";
+      appHead.appendChild(createIcon("ico-eye", { size: 19 }));
+      const appTitle = document.createElement("h2");
+      appTitle.className = "set-panel__title";
+      appTitle.textContent = "Appearance & Theme";
+      appHead.appendChild(appTitle);
+      appearancePanel.appendChild(appHead);
+
+      const themeRow = document.createElement("div");
+      themeRow.className = "set-row";
+      const tLbl = document.createElement("div");
+      tLbl.className = "set-row__label";
+      tLbl.textContent = "Color Theme";
+      const tDesc = document.createElement("p");
+      tDesc.className = "set-row__desc";
+      tDesc.textContent = "Pick warm cream, frosted glass panels, or espresso dark mode across customer and staff screens.";
+
+      const themeGrid = document.createElement("div");
+      themeGrid.className = "set-theme-grid";
+      themeGrid.setAttribute("role", "radiogroup");
+      themeGrid.setAttribute("aria-label", "Color theme");
+
+      const themeOptions = [
+        {
+          value: "default",
+          label: "Default",
+          desc: "Warm cream cards, espresso ink, and gold highlights."
+        },
+        {
+          value: "liquid-glass",
+          label: "Liquid Glass",
+          desc: "Frosted translucent panels with crisp specular rims."
+        },
+        {
+          value: "dark",
+          label: "Dark Mode",
+          desc: "Deep espresso surfaces with high-contrast cream text and gold buttons."
+        }
+      ];
+
+      const selectTheme = (opt) => {
+        if (uiPrefs.themePref === opt.value) return;
+        saveUiPrefs({ themePref: opt.value });
+        persistProfilePref({ themePref: opt.value });
+        showToast(`Theme set to ${opt.label}.`);
+      };
+
+      themeOptions.forEach((opt, idx) => {
+        const active = uiPrefs.themePref === opt.value;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `set-theme-opt${active ? " is-active" : ""}`;
+        btn.setAttribute("role", "radio");
+        btn.setAttribute("aria-checked", String(active));
+        btn.setAttribute("tabindex", active ? "0" : "-1");
+
+        const headRow = document.createElement("span");
+        headRow.className = "set-theme-opt__head";
+        const nm = document.createElement("span");
+        nm.className = "set-theme-opt__name";
+        nm.textContent = opt.label;
+        headRow.appendChild(nm);
+        if (active) {
+          const badge = document.createElement("span");
+          badge.className = "set-theme-opt__badge";
+          badge.textContent = "Active";
+          headRow.appendChild(badge);
+        }
+
+        const desc = document.createElement("span");
+        desc.className = "set-theme-opt__desc";
+        desc.textContent = opt.desc;
+
+        btn.appendChild(headRow);
+        btn.appendChild(desc);
+
+        btn.addEventListener("click", () => selectTheme(opt));
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+            e.preventDefault();
+            const nextIdx = (idx + 1) % themeOptions.length;
+            selectTheme(themeOptions[nextIdx]);
+            const nextEl = root.querySelectorAll('#set-appearance [role="radio"]')[nextIdx];
+            if (nextEl) nextEl.focus();
+          } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const prevIdx = (idx - 1 + themeOptions.length) % themeOptions.length;
+            selectTheme(themeOptions[prevIdx]);
+            const prevEl = root.querySelectorAll('#set-appearance [role="radio"]')[prevIdx];
+            if (prevEl) prevEl.focus();
+          }
+        });
+
+        themeGrid.appendChild(btn);
+      });
+
+      themeRow.appendChild(tLbl);
+      themeRow.appendChild(tDesc);
+      themeRow.appendChild(themeGrid);
+      appearancePanel.appendChild(themeRow);
+      deck.appendChild(appearancePanel);
+
       const motionPanel = document.createElement("section");
       motionPanel.id = "set-motion";
       motionPanel.className = "set-panel";
@@ -337,7 +542,7 @@ registerPageController("settings", {
       acctHead.appendChild(createIcon("ico-user", { size: 19 }));
       const acctTitle = document.createElement("h2");
       acctTitle.className = "set-panel__title";
-      acctTitle.textContent = "Account & Device Data";
+      acctTitle.textContent = "Account & Security";
       acctHead.appendChild(acctTitle);
       acctPanel.appendChild(acctHead);
 
@@ -421,7 +626,7 @@ registerPageController("settings", {
       clearBtn.addEventListener("click", () => {
         openConfirmSheet({
           title: "Clear device data?",
-          message: "This clears your local browser cart, saved branch choice, cached orders, and motion preferences on this device. Account orders stored on the server are not deleted.",
+          message: "This clears your local browser cart, saved branch choice, cached orders, and theme and motion preferences on this device. Account orders stored on the server are not deleted.",
           confirmLabel: "Clear device data",
           cancelLabel: "Cancel",
           danger: true,
@@ -439,6 +644,582 @@ registerPageController("settings", {
       acctRow.appendChild(acctDesc);
       acctRow.appendChild(acctActions);
       acctPanel.appendChild(acctRow);
+
+      const mfaBox = document.createElement("div");
+      mfaBox.className = "set-mfa-box";
+      mfaBox.id = "set-mfa";
+
+      const mfaHead = document.createElement("div");
+      mfaHead.className = "set-mfa-head";
+      const mfaTitleWrap = document.createElement("div");
+      mfaTitleWrap.className = "set-mfa-title-wrap";
+      mfaTitleWrap.appendChild(createIcon("ico-shield", { size: 18 }));
+      const mfaLabel = document.createElement("div");
+      mfaLabel.className = "set-row__label";
+      mfaLabel.textContent = "Email Two-Factor Authentication";
+      mfaTitleWrap.appendChild(mfaLabel);
+
+      const mfaBadge = document.createElement("span");
+      mfaBadge.className = `set-mfa-badge ${authState.authenticated && mfaState.enabled ? "set-mfa-badge--on" : "set-mfa-badge--off"}`;
+      mfaBadge.textContent = authState.authenticated ? (mfaState.enabled ? "Enabled" : "Off") : "Sign in required";
+      mfaHead.appendChild(mfaTitleWrap);
+      mfaHead.appendChild(mfaBadge);
+      mfaBox.appendChild(mfaHead);
+
+      const mfaDesc = document.createElement("p");
+      mfaDesc.className = "set-row__desc";
+      mfaDesc.textContent = "Optional. Off by default. When turned on, we send a 6-digit code to your email each time you sign in.";
+      mfaBox.appendChild(mfaDesc);
+
+      if (!authState.authenticated) {
+        const guestHint = document.createElement("p");
+        guestHint.className = "set-row__desc";
+        guestHint.textContent = "Sign in to turn on email verification codes and save backup recovery codes for your account.";
+        const guestActions = document.createElement("div");
+        guestActions.className = "set-actions";
+        const signInLink = document.createElement("a");
+        signInLink.className = "mb-btn mb-btn--primary";
+        signInLink.href = "/login?next=/settings";
+        signInLink.textContent = "Sign in";
+        guestActions.appendChild(signInLink);
+        mfaBox.appendChild(guestHint);
+        mfaBox.appendChild(guestActions);
+      } else if (mfaState.step === "recovery-codes") {
+        const codesCard = document.createElement("div");
+        codesCard.className = "set-mfa-card set-mfa-card--codes";
+
+        const cTitle = document.createElement("h3");
+        cTitle.className = "set-mfa-codes-title";
+        cTitle.textContent = "Save your 8 one-time recovery codes";
+
+        const cCopy = document.createElement("p");
+        cCopy.className = "set-mfa-codes-copy";
+        cCopy.textContent = "Keep these codes somewhere safe. Each code works once to sign in or turn off 2FA if you cannot reach your email. We only show them now.";
+
+        const cGrid = document.createElement("div");
+        cGrid.className = "set-mfa-codes-grid";
+        for (const codeVal of mfaState.recoveryCodes) {
+          const item = document.createElement("div");
+          item.className = "set-mfa-code-item";
+          item.textContent = codeVal;
+          cGrid.appendChild(item);
+        }
+
+        const cActions = document.createElement("div");
+        cActions.className = "set-actions";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "mb-btn mb-btn--primary";
+        copyBtn.textContent = "Copy all codes";
+        copyBtn.addEventListener("click", async () => {
+          const payloadText = mfaState.recoveryCodes.join("\n");
+          try {
+            await navigator.clipboard.writeText(payloadText);
+            copyBtn.textContent = "Copied";
+            showToast("Recovery codes copied.");
+          } catch {
+            showToast("Select and copy the codes above.");
+          }
+        });
+
+        const doneBtn = document.createElement("button");
+        doneBtn.type = "button";
+        doneBtn.className = "mb-btn mb-btn--secondary";
+        doneBtn.textContent = "I saved my codes";
+        doneBtn.addEventListener("click", () => {
+          mfaState.step = "idle";
+          mfaState.recoveryCodes = [];
+          render();
+        });
+
+        cActions.appendChild(copyBtn);
+        cActions.appendChild(doneBtn);
+        codesCard.appendChild(cTitle);
+        codesCard.appendChild(cCopy);
+        codesCard.appendChild(cGrid);
+        codesCard.appendChild(cActions);
+        mfaBox.appendChild(codesCard);
+      } else if (mfaState.step === "enabling") {
+        const card = document.createElement("div");
+        card.className = "set-mfa-card";
+
+        const form = document.createElement("form");
+        form.className = "set-mfa-form";
+        form.noValidate = true;
+
+        const summaryHost = document.createElement("div");
+        summaryHost.hidden = true;
+        form.appendChild(summaryHost);
+
+        const hint = document.createElement("p");
+        hint.className = "set-mfa-hint";
+        hint.textContent = `Enter the 6-digit code sent to ${mfaState.maskedEmail || authState.customer?.email || "your email"}.`;
+        form.appendChild(hint);
+
+        const field = document.createElement("div");
+        field.className = "set-mfa-field";
+        const lbl = document.createElement("label");
+        lbl.className = "set-mfa-label";
+        lbl.htmlFor = "set-mfa-enable-code";
+        lbl.textContent = "6-digit verification code";
+        const input = document.createElement("input");
+        input.id = "set-mfa-enable-code";
+        input.name = "code";
+        input.type = "text";
+        input.inputMode = "numeric";
+        input.autocomplete = "one-time-code";
+        input.maxLength = 6;
+        input.pattern = "\\d{6}";
+        input.placeholder = "000000";
+        input.className = "set-mfa-input set-mfa-input--otp";
+        const errEl = document.createElement("div");
+        errEl.id = "set-mfa-enable-code-err";
+        errEl.className = "mb-field-error";
+        errEl.hidden = true;
+
+        input.addEventListener("input", () => {
+          input.value = input.value.replace(/\D/g, "").slice(0, 6);
+          clearFieldError(input, errEl);
+        });
+        const validateEnableOtp = (val) =>
+          /^\d{6}$/.test(String(val || "").trim())
+            ? { valid: true }
+            : "Enter the 6-digit verification code from your email.";
+        detachFieldBindings.push(bindAccessibleFieldValidation(input, errEl, validateEnableOtp));
+
+        field.appendChild(lbl);
+        field.appendChild(input);
+        field.appendChild(errEl);
+        form.appendChild(field);
+
+        const actions = document.createElement("div");
+        actions.className = "set-actions";
+
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "submit";
+        confirmBtn.className = "mb-btn mb-btn--primary";
+        confirmBtn.textContent = "Confirm & turn on 2FA";
+
+        const resendBtn = document.createElement("button");
+        resendBtn.type = "button";
+        resendBtn.className = "mb-btn mb-btn--secondary";
+        activeMfaResendBtn = resendBtn;
+        syncMfaResendBtn();
+        resendBtn.addEventListener("click", async () => {
+          clearFormErrorSummary(summaryHost);
+          resendBtn.disabled = true;
+          resendBtn.textContent = "Sending...";
+          try {
+            const res = await startEnableTwoFactor();
+            if (disposed) return;
+            mfaState.maskedEmail = res?.maskedEmail || mfaState.maskedEmail;
+            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            showToast(`Sent a fresh code to ${mfaState.maskedEmail || "your email"}.`);
+          } catch (err) {
+            if (disposed) return;
+            syncMfaResendBtn();
+            const msg = err?.message || "Could not resend verification code.";
+            showFormErrorSummary(summaryHost, [{ message: msg }], { title: "Could not resend code" });
+            announceFormMessage(msg);
+          }
+        });
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "mb-btn mb-btn--ghost";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => {
+          stopMfaResendTimer();
+          mfaState.step = "idle";
+          render();
+        });
+
+        actions.appendChild(confirmBtn);
+        actions.appendChild(resendBtn);
+        actions.appendChild(cancelBtn);
+        form.appendChild(actions);
+
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          clearFormErrorSummary(summaryHost);
+          clearFieldError(input, errEl);
+          const check = validateEnableOtp(input.value);
+          if (check !== true && check?.valid !== true) {
+            const msg = typeof check === "string" ? check : "Enter the 6-digit verification code.";
+            setFieldError(input, errEl, msg, { shake: true });
+            showFormErrorSummary(summaryHost, [{ inputEl: input, label: "Verification code", message: msg }], {
+              firstInputEl: input,
+              title: "Check your verification code"
+            });
+            announceFormMessage(msg);
+            return;
+          }
+          confirmBtn.disabled = true;
+          confirmBtn.textContent = "Verifying...";
+          try {
+            const res = await confirmEnableTwoFactor({ code: input.value.trim() });
+            if (disposed) return;
+            stopMfaResendTimer();
+            authState = getCustomerAuthState();
+            mfaState.enabled = true;
+            mfaState.recoveryCodes = Array.isArray(res?.recoveryCodes) ? res.recoveryCodes : [];
+            mfaState.recoveryCodesRemaining = Number(res?.recoveryCodesRemaining) || mfaState.recoveryCodes.length;
+            mfaState.step = "recovery-codes";
+            render();
+            showToast("Email two-factor authentication turned on.");
+          } catch (err) {
+            if (disposed) return;
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = "Confirm & turn on 2FA";
+            const msg = err?.message || "Could not verify code.";
+            setFieldError(input, errEl, msg, { shake: true });
+            showFormErrorSummary(summaryHost, [{ inputEl: input, label: "Verification code", message: msg }], {
+              firstInputEl: input,
+              title: "Verification failed"
+            });
+            announceFormMessage(msg);
+          }
+        });
+
+        card.appendChild(form);
+        mfaBox.appendChild(card);
+      } else if (mfaState.step === "disabling") {
+        const card = document.createElement("div");
+        card.className = "set-mfa-card";
+
+        const form = document.createElement("form");
+        form.className = "set-mfa-form";
+        form.noValidate = true;
+
+        const summaryHost = document.createElement("div");
+        summaryHost.hidden = true;
+        form.appendChild(summaryHost);
+
+        if (mfaState.notice) {
+          const noteEl = document.createElement("p");
+          noteEl.className = "set-row__desc";
+          noteEl.textContent = mfaState.notice;
+          form.appendChild(noteEl);
+        }
+
+        const hint = document.createElement("p");
+        hint.className = "set-mfa-hint";
+        hint.textContent = mfaState.useRecovery
+          ? "Confirm your identity with a saved recovery code (XXXX-XXXX)."
+          : `Enter the 6-digit code sent to ${mfaState.maskedEmail || authState.customer?.email || "your email"}.`;
+        form.appendChild(hint);
+
+        let curPwInput = null;
+        let curPwErr = null;
+        if (mfaState.hasPassword !== false) {
+          const pwField = document.createElement("div");
+          pwField.className = "set-mfa-field";
+          const pwLbl = document.createElement("label");
+          pwLbl.className = "set-mfa-label";
+          pwLbl.htmlFor = "set-mfa-disable-pw";
+          pwLbl.textContent = "Current password";
+          curPwInput = document.createElement("input");
+          curPwInput.id = "set-mfa-disable-pw";
+          curPwInput.name = "currentPassword";
+          curPwInput.type = "password";
+          curPwInput.autocomplete = "current-password";
+          curPwInput.placeholder = "Enter your current password";
+          curPwInput.className = "set-mfa-input";
+          curPwErr = document.createElement("div");
+          curPwErr.id = "set-mfa-disable-pw-err";
+          curPwErr.className = "mb-field-error";
+          curPwErr.hidden = true;
+          curPwInput.addEventListener("input", () => clearFieldError(curPwInput, curPwErr));
+          detachFieldBindings.push(
+            bindAccessibleFieldValidation(curPwInput, curPwErr, (val) =>
+              val ? { valid: true } : "Enter your current password."
+            )
+          );
+          pwField.appendChild(pwLbl);
+          pwField.appendChild(curPwInput);
+          pwField.appendChild(curPwErr);
+          form.appendChild(pwField);
+        }
+
+        const codeField = document.createElement("div");
+        codeField.className = "set-mfa-field";
+        const codeLbl = document.createElement("label");
+        codeLbl.className = "set-mfa-label";
+        codeLbl.htmlFor = mfaState.useRecovery ? "set-mfa-disable-recovery" : "set-mfa-disable-code";
+        codeLbl.textContent = mfaState.useRecovery ? "Recovery code" : "6-digit verification code";
+
+        const codeInput = document.createElement("input");
+        if (mfaState.useRecovery) {
+          codeInput.id = "set-mfa-disable-recovery";
+          codeInput.name = "recoveryCode";
+          codeInput.type = "text";
+          codeInput.inputMode = "text";
+          codeInput.autocomplete = "off";
+          codeInput.maxLength = 9;
+          codeInput.spellcheck = false;
+          codeInput.placeholder = "ABCD-2345";
+          codeInput.className = "set-mfa-input set-mfa-input--recovery";
+        } else {
+          codeInput.id = "set-mfa-disable-code";
+          codeInput.name = "code";
+          codeInput.type = "text";
+          codeInput.inputMode = "numeric";
+          codeInput.autocomplete = "one-time-code";
+          codeInput.maxLength = 6;
+          codeInput.pattern = "\\d{6}";
+          codeInput.placeholder = "000000";
+          codeInput.className = "set-mfa-input set-mfa-input--otp";
+        }
+        const codeErr = document.createElement("div");
+        codeErr.id = `${codeInput.id}-err`;
+        codeErr.className = "mb-field-error";
+        codeErr.hidden = true;
+
+        codeInput.addEventListener("input", () => {
+          if (mfaState.useRecovery) {
+            codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 9);
+          } else {
+            codeInput.value = codeInput.value.replace(/\D/g, "").slice(0, 6);
+          }
+          clearFieldError(codeInput, codeErr);
+        });
+
+        const validateDisableCode = (val) => {
+          if (mfaState.useRecovery) {
+            const cleaned = String(val || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+            return cleaned.length === 8 ? { valid: true } : "Enter your 8-character recovery code (XXXX-XXXX).";
+          }
+          return /^\d{6}$/.test(String(val || "").trim())
+            ? { valid: true }
+            : "Enter the 6-digit verification code from your email.";
+        };
+        detachFieldBindings.push(bindAccessibleFieldValidation(codeInput, codeErr, validateDisableCode));
+
+        codeField.appendChild(codeLbl);
+        codeField.appendChild(codeInput);
+        codeField.appendChild(codeErr);
+        form.appendChild(codeField);
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "set-mfa-link-btn";
+        toggleBtn.textContent = mfaState.useRecovery
+          ? "Use a 6-digit email code instead"
+          : "Use a recovery code instead";
+        toggleBtn.addEventListener("click", async () => {
+          mfaState.useRecovery = !mfaState.useRecovery;
+          mfaState.notice = "";
+          if (!mfaState.useRecovery && !mfaState.maskedEmail) {
+            try {
+              const res = await startDisableTwoFactor();
+              if (disposed) return;
+              mfaState.maskedEmail = res?.maskedEmail || "";
+              startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            } catch (err) {
+              if (disposed) return;
+              mfaState.notice = err?.message || "Could not send email code. You can still use a recovery code.";
+            }
+          }
+          render();
+        });
+        form.appendChild(toggleBtn);
+
+        const actions = document.createElement("div");
+        actions.className = "set-actions";
+
+        const offBtn = document.createElement("button");
+        offBtn.type = "submit";
+        offBtn.className = "mb-btn mb-btn--danger";
+        offBtn.textContent = "Turn off 2FA";
+
+        if (!mfaState.useRecovery) {
+          const resendBtn = document.createElement("button");
+          resendBtn.type = "button";
+          resendBtn.className = "mb-btn mb-btn--secondary";
+          activeMfaResendBtn = resendBtn;
+          syncMfaResendBtn();
+          resendBtn.addEventListener("click", async () => {
+            clearFormErrorSummary(summaryHost);
+            resendBtn.disabled = true;
+            resendBtn.textContent = "Sending...";
+            try {
+              const res = await startDisableTwoFactor();
+              if (disposed) return;
+              mfaState.maskedEmail = res?.maskedEmail || mfaState.maskedEmail;
+              startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+              showToast(`Sent a fresh code to ${mfaState.maskedEmail || "your email"}.`);
+            } catch (err) {
+              if (disposed) return;
+              syncMfaResendBtn();
+              const msg = err?.message || "Could not resend verification code.";
+              showFormErrorSummary(summaryHost, [{ message: msg }], { title: "Could not resend code" });
+              announceFormMessage(msg);
+            }
+          });
+          actions.appendChild(offBtn);
+          actions.appendChild(resendBtn);
+        } else {
+          actions.appendChild(offBtn);
+        }
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "mb-btn mb-btn--ghost";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => {
+          stopMfaResendTimer();
+          mfaState.step = "idle";
+          mfaState.notice = "";
+          render();
+        });
+        actions.appendChild(cancelBtn);
+        form.appendChild(actions);
+
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          clearFormErrorSummary(summaryHost);
+          if (curPwInput) clearFieldError(curPwInput, curPwErr);
+          clearFieldError(codeInput, codeErr);
+
+          const errs = [];
+          if (curPwInput && !curPwInput.value) {
+            errs.push({
+              inputEl: curPwInput,
+              errEl: curPwErr,
+              label: "Current password",
+              message: "Enter your current password."
+            });
+          }
+          const codeCheck = validateDisableCode(codeInput.value);
+          if (codeCheck !== true && codeCheck?.valid !== true) {
+            const msg = typeof codeCheck === "string" ? codeCheck : "Check this field.";
+            errs.push({
+              inputEl: codeInput,
+              errEl: codeErr,
+              label: mfaState.useRecovery ? "Recovery code" : "Verification code",
+              message: msg
+            });
+          }
+          if (errs.length > 0) {
+            for (const item of errs) {
+              setFieldError(item.inputEl, item.errEl, item.message, { shake: true });
+            }
+            showFormErrorSummary(summaryHost, errs, {
+              firstInputEl: errs[0].inputEl,
+              title: "Check your confirmation details"
+            });
+            announceFormMessage(errs.map((item) => `${item.label}: ${item.message}`).join(" "));
+            return;
+          }
+
+          offBtn.disabled = true;
+          offBtn.textContent = "Turning off...";
+          try {
+            await confirmDisableTwoFactor({
+              currentPassword: curPwInput ? curPwInput.value : "",
+              useRecoveryCode: mfaState.useRecovery,
+              code: mfaState.useRecovery ? "" : codeInput.value.trim(),
+              recoveryCode: mfaState.useRecovery ? codeInput.value.trim() : ""
+            });
+            if (disposed) return;
+            stopMfaResendTimer();
+            authState = getCustomerAuthState();
+            mfaState.enabled = false;
+            mfaState.recoveryCodesRemaining = 0;
+            mfaState.step = "idle";
+            mfaState.notice = "";
+            render();
+            showToast("Email two-factor authentication turned off.");
+          } catch (err) {
+            if (disposed) return;
+            offBtn.disabled = false;
+            offBtn.textContent = "Turn off 2FA";
+            const msg = err?.message || "Could not turn off two-factor authentication.";
+            const isPwErr = err?.payload?.field === "currentPassword" && curPwInput;
+            const targetInput = isPwErr ? curPwInput : codeInput;
+            const targetErr = isPwErr ? curPwErr : codeErr;
+            const targetLabel = isPwErr
+              ? "Current password"
+              : mfaState.useRecovery
+                ? "Recovery code"
+                : "Verification code";
+            setFieldError(targetInput, targetErr, msg, { shake: true });
+            showFormErrorSummary(summaryHost, [{ inputEl: targetInput, label: targetLabel, message: msg }], {
+              firstInputEl: targetInput,
+              title: "Could not turn off 2FA"
+            });
+            announceFormMessage(msg);
+          }
+        });
+
+        card.appendChild(form);
+        mfaBox.appendChild(card);
+      } else if (mfaState.enabled) {
+        const meta = document.createElement("div");
+        meta.className = "set-mfa-meta";
+        meta.textContent = `${mfaState.recoveryCodesRemaining} backup recovery ${mfaState.recoveryCodesRemaining === 1 ? "code" : "codes"} remaining`;
+        mfaBox.appendChild(meta);
+
+        const mfaActions = document.createElement("div");
+        mfaActions.className = "set-actions";
+        const disableStartBtn = document.createElement("button");
+        disableStartBtn.type = "button";
+        disableStartBtn.className = "mb-btn mb-btn--secondary";
+        disableStartBtn.textContent = "Turn off 2FA";
+        disableStartBtn.addEventListener("click", async () => {
+          disableStartBtn.disabled = true;
+          disableStartBtn.textContent = "Sending code...";
+          try {
+            const res = await startDisableTwoFactor();
+            if (disposed) return;
+            mfaState.step = "disabling";
+            mfaState.useRecovery = false;
+            mfaState.maskedEmail = res?.maskedEmail || "";
+            mfaState.notice = "";
+            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            render();
+            showToast(`Sent a verification code to ${mfaState.maskedEmail || "your email"}.`);
+          } catch (err) {
+            if (disposed) return;
+            mfaState.step = "disabling";
+            mfaState.useRecovery = true;
+            mfaState.maskedEmail = "";
+            mfaState.notice = err?.message || "Email verification could not be sent. Use a backup recovery code instead.";
+            render();
+          }
+        });
+        mfaActions.appendChild(disableStartBtn);
+        mfaBox.appendChild(mfaActions);
+      } else {
+        const mfaActions = document.createElement("div");
+        mfaActions.className = "set-actions";
+        const enableStartBtn = document.createElement("button");
+        enableStartBtn.type = "button";
+        enableStartBtn.className = "mb-btn mb-btn--primary";
+        enableStartBtn.textContent = "Turn on email 2FA";
+        enableStartBtn.addEventListener("click", async () => {
+          enableStartBtn.disabled = true;
+          enableStartBtn.textContent = "Sending code...";
+          try {
+            const res = await startEnableTwoFactor();
+            if (disposed) return;
+            mfaState.step = "enabling";
+            mfaState.maskedEmail = res?.maskedEmail || "";
+            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            render();
+            showToast(`Sent a 6-digit code to ${mfaState.maskedEmail || "your email"}.`);
+          } catch (err) {
+            if (disposed) return;
+            enableStartBtn.disabled = false;
+            enableStartBtn.textContent = "Turn on email 2FA";
+            showToast(err?.message || "Could not start 2FA setup right now.");
+          }
+        });
+        mfaActions.appendChild(enableStartBtn);
+        mfaBox.appendChild(mfaActions);
+      }
+
+      acctPanel.appendChild(mfaBox);
       deck.appendChild(acctPanel);
 
       const helpPanel = document.createElement("section");
@@ -497,6 +1278,10 @@ registerPageController("settings", {
     renderHeader();
     render();
 
+    const unsubUiPrefs = subscribeUiPrefs(() => {
+      if (!disposed) render();
+    });
+
     const [authRes, branchList] = await Promise.all([
       initCustomerAuth().catch(() => getCustomerAuthState()),
       fetchBranches().catch(() => [])
@@ -504,11 +1289,30 @@ registerPageController("settings", {
     if (disposed) return () => {};
     authState = authRes;
     branches = Array.isArray(branchList) ? branchList : [];
+    mfaState.enabled = Boolean(authState.customer?.twoFactorEnabled);
+    mfaState.recoveryCodesRemaining = Number(authState.customer?.recoveryCodesRemaining) || 0;
     renderHeader();
     render();
 
+    if (authState.authenticated) {
+      getCustomerTwoFactorStatus()
+        .then((res) => {
+          if (disposed || !res?.ok) return;
+          mfaState.enabled = Boolean(res.enabled);
+          mfaState.recoveryCodesRemaining = Number(res.recoveryCodesRemaining) || 0;
+          if (typeof res.hasPassword === "boolean") {
+            mfaState.hasPassword = res.hasPassword;
+          }
+          render();
+        })
+        .catch(() => {});
+    }
+
     return () => {
       disposed = true;
+      unsubUiPrefs();
+      stopMfaResendTimer();
+      clearFieldBindings();
       revertSplit();
       detachHeader();
       detachOffline();

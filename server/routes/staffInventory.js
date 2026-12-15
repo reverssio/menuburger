@@ -24,8 +24,8 @@ export async function handleStaffInventoryRoutes(req, res, urlObj) {
       ? `select=*,ingredients(name,unit,sku)&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=50`
       : "select=*,ingredients(name,unit,sku)&order=created_at.desc&limit=50";
     const txFilter = branchParam
-      ? `select=*,ingredients(name,unit,sku)&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=60`
-      : "select=*,ingredients(name,unit,sku)&order=created_at.desc&limit=60";
+      ? `select=*,ingredients(name,unit,sku)&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=250`
+      : "select=*,ingredients(name,unit,sku)&order=created_at.desc&limit=250";
 
     const canSeeAdj = ["administrator", "branch_manager", "inventory_staff", "accountant"].includes(auth.user.roleCode);
     const canSeeTx = ["administrator", "branch_manager", "inventory_staff", "procurement_officer", "accountant"].includes(auth.user.roleCode);

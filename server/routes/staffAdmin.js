@@ -33,7 +33,9 @@ export async function handleStaffAdminRoutes(req, res, urlObj) {
     const userSelect =
       auth.user.roleCode === "administrator"
         ? "select=id,username,email,full_name,role_code,branch_id,is_active,must_change_password,failed_login_attempts,locked_until,last_login_at,created_at,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc"
-        : "select=id,username,email,full_name,role_code,branch_id,is_active,created_at,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc";
+        : auth.user.roleCode === "branch_manager"
+          ? "select=id,username,email,full_name,role_code,branch_id,is_active,locked_until,last_login_at,created_at,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc"
+          : "select=id,username,email,full_name,role_code,branch_id,is_active,created_at,branches(id,name),roles(code,name,is_branch_scoped)&order=created_at.asc";
 
     const [usersRes, rolesRes] = await Promise.all([
       select("staff_users", userSelect, auth.token),

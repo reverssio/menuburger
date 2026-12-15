@@ -1,23 +1,43 @@
 import { PASSWORD_MIN_LENGTH } from "/shared/config.js";
-import { validateCustomerName, validateEmail, validatePasswordPolicy, validatePhilippineMobile } from "/shared/validation.js";
+import {
+  attachAutoCapitalizeNameInput,
+  evaluatePasswordStrength,
+  formatCustomerName,
+  validateCustomerName,
+  validateEmail,
+  validatePasswordPolicy,
+  validatePhilippineMobile
+} from "/shared/validation.js";
 import { fetchBranches } from "/scripts/core/api.js";
 import { getCartStore } from "/scripts/core/cart-store.js";
 import {
   customerForgotPassword,
+  customerResendTwoFactor,
   customerResendVerification,
   customerResetPassword,
   customerSignIn,
   customerSignUp,
   customerVerifyCallback,
+  customerVerifyTwoFactor,
   fetchAuthProviders,
   initCustomerAuth
 } from "/scripts/core/customer-auth.js";
+import {
+  animateBannerReveal,
+  announceFormMessage,
+  bindAccessibleFieldValidation,
+  clearFieldError,
+  clearFormErrorSummary,
+  ensureLiveAnnouncer,
+  setFieldError,
+  showFormErrorSummary
+} from "/scripts/core/form-feedback.js";
 import { createIcon, ensureIconSprite } from "/scripts/core/icons.js";
 import { createSubpageLenis, revealTextWithSplitType } from "/scripts/core/motion.js";
 import { initCustomerRouter, navigateTo, registerPageController } from "/scripts/core/router-barba.js";
 import { mountOfflineBanner, showToast, syncAccountDataAfterAuth } from "/scripts/core/ui-shell.js";
 
-function resolveSafeNextUrl(fallback = "/account") {
+function resolveSafeNextUrl(fallback = "/") {
   const params = new URLSearchParams(window.location.search);
   const candidate = params.get("next");
   if (!candidate || typeof candidate !== "string") return fallback;
@@ -38,18 +58,19 @@ function resolveSafeNextUrl(fallback = "/account") {
 }
 
 function buildPasswordChecklist(password) {
+  const strength = evaluatePasswordStrength(password);
   const val = String(password || "");
   return [
-    { label: `${PASSWORD_MIN_LENGTH}+ characters`, met: val.length >= PASSWORD_MIN_LENGTH },
-    { label: "Uppercase letter", met: /[A-Z]/.test(val) },
-    { label: "Lowercase letter", met: /[a-z]/.test(val) },
-    { label: "Number (0-9)", met: /\d/.test(val) },
-    { label: "Symbol (!@#...)", met: /[^A-Za-z0-9]/.test(val) },
+    { label: `>= ${PASSWORD_MIN_LENGTH} characters`, met: strength.lengthOk },
+    { label: "Uppercase letter", met: strength.hasUpper },
+    { label: "Lowercase letter", met: strength.hasLower },
+    { label: "Number", met: strength.hasDigit },
+    { label: "Symbol", met: strength.hasSymbol },
     { label: "No spaces", met: val.length > 0 && !/\s/.test(val) }
   ];
 }
 
-function createPasswordField({ id, labelText, autocomplete, placeholder = "", showChecklist = false }) {
+function createPasswordField({ id, name = "password", errorKey = "password", labelText, autocomplete, placeholder = "", showChecklist = false }) {
   const wrap = document.createElement("div");
   wrap.className = "auth-field";
 
@@ -63,6 +84,7 @@ function createPasswordField({ id, labelText, autocomplete, placeholder = "", sh
 
   const input = document.createElement("input");
   input.id = id;
+  input.name = name;
   input.type = "password";
   input.className = "auth-input auth-input--with-eye";
   input.autocomplete = autocomplete;
@@ -86,7 +108,9 @@ function createPasswordField({ id, labelText, autocomplete, placeholder = "", sh
   inputWrap.appendChild(eyeBtn);
 
   const errEl = document.createElement("div");
+  errEl.id = `${id}-err`;
   errEl.className = "mb-field-error";
+  errEl.dataset.error = errorKey;
   errEl.hidden = true;
 
   wrap.appendChild(lbl);
@@ -193,6 +217,7 @@ function buildBrandRail() {
 
 async function mountAuthPage(container) {
   ensureIconSprite();
+  ensureLiveAnnouncer();
   const root = container.querySelector("#auth-root");
   if (!root) return () => {};
 
@@ -202,10 +227,84 @@ async function mountAuthPage(container) {
 
   let disposed = false;
   let revertSplit = () => {};
+  let detachNameAutoCap = () => {};
+  let detachFieldBindings = [];
   let providers = { email: true, google: false, facebook: false };
   let hasRecoverySession = false;
   let banner = null;
   let unverifiedEmail = "";
+  let fieldErrors = {};
+  let resendTimerId = 0;
+  let resendReadyAtMs = 0;
+  let activeResendBtn = null;
+  let twoFactor = {
+    maskedEmail: "",
+    useRecovery: false,
+    challengeDead: false,
+    resendCooldownSec: 60
+  };
+  const draft = {
+    fullName: "",
+    email: "",
+    contactNumber: ""
+  };
+
+  const clearFieldBindings = () => {
+    for (const fn of detachFieldBindings) {
+      try {
+        fn();
+      } catch {}
+    }
+    detachFieldBindings = [];
+  };
+
+  const stopResendTimer = () => {
+    if (resendTimerId) {
+      clearInterval(resendTimerId);
+      resendTimerId = 0;
+    }
+    activeResendBtn = null;
+  };
+
+  const getResendRemainingSec = () => {
+    if (!resendReadyAtMs) return 0;
+    return Math.max(0, Math.ceil((resendReadyAtMs - Date.now()) / 1000));
+  };
+
+  const syncResendButton = () => {
+    if (!activeResendBtn) return;
+    const rem = getResendRemainingSec();
+    if (twoFactor.challengeDead) {
+      activeResendBtn.disabled = true;
+      activeResendBtn.textContent = "Resend code";
+      return;
+    }
+    if (rem > 0) {
+      activeResendBtn.disabled = true;
+      activeResendBtn.textContent = `Resend code (${rem}s)`;
+    } else {
+      activeResendBtn.disabled = false;
+      activeResendBtn.textContent = "Resend code";
+      if (resendTimerId) {
+        clearInterval(resendTimerId);
+        resendTimerId = 0;
+      }
+    }
+  };
+
+  const startResendTimer = (seconds = 60) => {
+    const sec = Math.max(1, Math.trunc(Number(seconds) || 60));
+    resendReadyAtMs = Date.now() + sec * 1000;
+    if (resendTimerId) clearInterval(resendTimerId);
+    resendTimerId = setInterval(() => {
+      if (disposed) {
+        stopResendTimer();
+        return;
+      }
+      syncResendButton();
+    }, 1000);
+    syncResendButton();
+  };
 
   const params = new URLSearchParams(window.location.search);
   const initialModeAttr = root.dataset.initialMode === "signup" ? "signup" : "login";
@@ -215,10 +314,20 @@ async function mountAuthPage(container) {
       ? "reset"
       : initialModeAttr;
 
-  const safeNext = resolveSafeNextUrl("/account");
+  const safeNext = resolveSafeNextUrl("/");
   const closeDest = safeNext.startsWith("/checkout") ? "/cart" : safeNext === "/account" ? "/order" : safeNext;
 
-  const completeSignedInNavigation = async () => {
+  const markGreetingPending = () => {
+    try {
+      window.sessionStorage.setItem("menuburger_greeting_pending", "1");
+      window.sessionStorage.removeItem("menuburger_greeting_dismissed");
+    } catch {}
+  };
+
+  const completeSignedInNavigation = async ({ freshAuth = true } = {}) => {
+    if (freshAuth) {
+      markGreetingPending();
+    }
     let branches = [];
     try {
       branches = await fetchBranches();
@@ -235,6 +344,10 @@ async function mountAuthPage(container) {
   const render = () => {
     if (disposed) return;
     revertSplit();
+    detachNameAutoCap();
+    detachNameAutoCap = () => {};
+    clearFieldBindings();
+    activeResendBtn = null;
     root.textContent = "";
 
     const closeBtn = document.createElement("button");
@@ -276,6 +389,11 @@ async function mountAuthPage(container) {
       sub.textContent = safeNext.startsWith("/checkout")
         ? "Create an account to complete your checkout — your cart stays intact."
         : "Order across Tunasan and Biñan and keep every receipt in one place.";
+    } else if (mode === "twofactor") {
+      title.textContent = twoFactor.useRecovery ? "Use a recovery code" : "Verify your sign-in";
+      sub.textContent = twoFactor.useRecovery
+        ? "Enter one of the backup codes saved when you turned on two-factor verification."
+        : `We sent a 6-digit verification code to ${twoFactor.maskedEmail || "your email"}.`;
     } else if (mode === "forgot") {
       title.textContent = "Reset password";
       sub.textContent = "Enter your account email and we will send a password reset link.";
@@ -309,6 +427,7 @@ async function mountAuthPage(container) {
         mode = "login";
         banner = null;
         unverifiedEmail = "";
+        fieldErrors = {};
         render();
       });
 
@@ -323,6 +442,7 @@ async function mountAuthPage(container) {
         mode = "signup";
         banner = null;
         unverifiedEmail = "";
+        fieldErrors = {};
         render();
       });
 
@@ -335,41 +455,106 @@ async function mountAuthPage(container) {
       const bEl = document.createElement("div");
       bEl.className = `auth-banner auth-banner--${banner.type || "info"}`;
       bEl.setAttribute("role", banner.type === "error" ? "alert" : "status");
+      const bRow = document.createElement("div");
+      bRow.className = "auth-banner__row";
       const msg = document.createElement("span");
+      msg.className = "auth-banner__text";
       msg.textContent = banner.message;
-      bEl.appendChild(msg);
+      bRow.appendChild(msg);
+      bEl.appendChild(bRow);
 
-      if (unverifiedEmail) {
-        const resendBtn = document.createElement("button");
-        resendBtn.type = "button";
-        resendBtn.className = "mb-btn mb-btn--secondary";
-        resendBtn.textContent = "Resend verification email";
-        resendBtn.addEventListener("click", async () => {
-          resendBtn.disabled = true;
-          try {
-            const res = await customerResendVerification(unverifiedEmail);
-            banner = { type: "info", message: res?.message || "Verification link sent. Check your inbox." };
+      const showResend = Boolean(unverifiedEmail) && banner.canResendVerification !== false;
+      const showReset = Boolean(banner.canResetPassword && banner.conflictEmail);
+
+      if (showResend || showReset) {
+        const actionsEl = document.createElement("div");
+        actionsEl.style.display = "flex";
+        actionsEl.style.flexWrap = "wrap";
+        actionsEl.style.gap = "8px";
+
+        if (showResend) {
+          const resendBtn = document.createElement("button");
+          resendBtn.type = "button";
+          resendBtn.className = "mb-btn mb-btn--secondary";
+          resendBtn.textContent = "Resend verification email";
+          resendBtn.addEventListener("click", async () => {
+            resendBtn.disabled = true;
+            try {
+              const res = await customerResendVerification(unverifiedEmail);
+              banner = { type: "info", message: res?.message || "Verification link sent. Check your inbox." };
+              unverifiedEmail = "";
+              fieldErrors = {};
+              render();
+            } catch (err) {
+              banner = {
+                type: "error",
+                message: err?.message || "Could not resend verification email right now.",
+                conflictEmail: banner?.conflictEmail || unverifiedEmail,
+                canResendVerification: true,
+                canResetPassword: Boolean(banner?.canResetPassword)
+              };
+              render();
+            }
+          });
+          actionsEl.appendChild(resendBtn);
+        }
+
+        if (showReset) {
+          const resetBtn = document.createElement("button");
+          resetBtn.type = "button";
+          resetBtn.className = "mb-btn mb-btn--secondary";
+          resetBtn.textContent = showResend ? "Reset password" : "Reset your password";
+          resetBtn.addEventListener("click", () => {
+            draft.email = banner.conflictEmail || draft.email;
+            mode = "forgot";
+            banner = null;
             unverifiedEmail = "";
+            fieldErrors = {};
             render();
-          } catch (err) {
-            banner = { type: "error", message: err?.message || "Could not resend verification email right now." };
-            render();
-          }
-        });
-        bEl.appendChild(resendBtn);
+          });
+          actionsEl.appendChild(resetBtn);
+        }
+
+        bEl.appendChild(actionsEl);
       }
 
       card.appendChild(bEl);
+      animateBannerReveal(bEl);
+      if (banner.type === "error" && banner.message) {
+        announceFormMessage(banner.message);
+      }
     }
 
     const form = document.createElement("form");
     form.className = "auth-form";
     form.noValidate = true;
+    form.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target?.tagName !== "TEXTAREA" && (e.isComposing || e.keyCode === 229)) {
+        e.preventDefault();
+      }
+    });
 
-    const showErr = (el, input, msg) => {
-      el.textContent = msg || "";
-      el.hidden = !msg;
-      if (input) input.classList.toggle("mb-input-error", Boolean(msg));
+    const summaryHost = document.createElement("div");
+    summaryHost.hidden = true;
+    form.appendChild(summaryHost);
+
+    const fieldRefsByKey = {};
+    const applySummaryAndErrors = (entries, summaryTitle = "Check the highlighted fields") => {
+      if (!entries.length) {
+        clearFormErrorSummary(summaryHost);
+        return false;
+      }
+      for (const item of entries) {
+        if (item.inputEl && item.errEl) {
+          setFieldError(item.inputEl, item.errEl, item.message, { shake: true });
+        }
+      }
+      showFormErrorSummary(summaryHost, entries, {
+        firstInputEl: entries[0]?.inputEl || null,
+        title: summaryTitle
+      });
+      announceFormMessage(entries.map((e) => (e.label ? `${e.label}: ${e.message}` : e.message)).join(" "));
+      return true;
     };
 
     if (mode === "login") {
@@ -381,23 +566,45 @@ async function mountAuthPage(container) {
       emailLbl.textContent = "Email address";
       const emailInput = document.createElement("input");
       emailInput.id = "auth-login-email";
+      emailInput.name = "email";
       emailInput.type = "email";
       emailInput.className = "auth-input";
       emailInput.autocomplete = "email";
       emailInput.placeholder = "you@example.com";
+      emailInput.value = draft.email;
       const emailErr = document.createElement("div");
+      emailErr.id = "auth-login-email-err";
       emailErr.className = "mb-field-error";
+      emailErr.dataset.error = "email";
       emailErr.hidden = true;
+      emailInput.addEventListener("input", () => {
+        draft.email = emailInput.value;
+        clearFieldError(emailInput, emailErr);
+        delete fieldErrors.email;
+      });
       emailField.appendChild(emailLbl);
       emailField.appendChild(emailInput);
       emailField.appendChild(emailErr);
 
       const pw = createPasswordField({
         id: "auth-login-password",
+        name: "password",
+        errorKey: "password",
         labelText: "Password",
         autocomplete: "current-password",
         placeholder: "Enter your password"
       });
+      pw.input.addEventListener("input", () => {
+        clearFieldError(pw.input, pw.errEl);
+        delete fieldErrors.password;
+      });
+
+      detachFieldBindings.push(
+        bindAccessibleFieldValidation(emailInput, emailErr, (val) => validateEmail(val)),
+        bindAccessibleFieldValidation(pw.input, pw.errEl, (val) => (val ? { valid: true } : "Enter your password."))
+      );
+      fieldRefsByKey.email = { inputEl: emailInput, errEl: emailErr, label: "Email address" };
+      fieldRefsByKey.password = { inputEl: pw.input, errEl: pw.errEl, label: "Password" };
 
       const forgotRow = document.createElement("div");
       forgotRow.style.display = "flex";
@@ -410,6 +617,7 @@ async function mountAuthPage(container) {
         mode = "forgot";
         banner = null;
         unverifiedEmail = "";
+        fieldErrors = {};
         render();
       });
       forgotRow.appendChild(forgotBtn);
@@ -426,37 +634,289 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        showErr(emailErr, emailInput, "");
-        showErr(pw.errEl, pw.input, "");
+        clearFieldError(emailInput, emailErr);
+        clearFieldError(pw.input, pw.errEl);
+        clearFormErrorSummary(summaryHost);
         banner = null;
         unverifiedEmail = "";
+        fieldErrors = {};
+        draft.email = emailInput.value;
 
+        const errs = [];
         const eCheck = validateEmail(emailInput.value);
         if (!eCheck.valid) {
-          showErr(emailErr, emailInput, eCheck.error);
-          emailInput.focus();
-          return;
+          errs.push({ inputEl: emailInput, errEl: emailErr, label: "Email address", message: eCheck.error });
         }
         if (!pw.input.value) {
-          showErr(pw.errEl, pw.input, "Enter your password.");
-          pw.input.focus();
-          return;
+          errs.push({ inputEl: pw.input, errEl: pw.errEl, label: "Password", message: "Enter your password." });
         }
+        if (applySummaryAndErrors(errs, "Check your sign-in details")) return;
 
         submitBtn.disabled = true;
         submitBtn.textContent = "Signing in...";
         try {
-          await customerSignIn({ email: eCheck.value, password: pw.input.value });
+          const res = await customerSignIn({ email: eCheck.value, password: pw.input.value });
           if (disposed) return;
+          if (res?.requiresTwoFactor) {
+            twoFactor = {
+              maskedEmail: res.maskedEmail || "your email",
+              useRecovery: false,
+              challengeDead: false,
+              resendCooldownSec: Number(res.resendCooldownSec) || 60
+            };
+            mode = "twofactor";
+            banner = null;
+            fieldErrors = {};
+            startResendTimer(twoFactor.resendCooldownSec);
+            render();
+            announceFormMessage(`Enter the 6-digit code sent to ${twoFactor.maskedEmail}.`);
+            return;
+          }
           showToast("Signed in to MenuBurger.");
           await completeSignedInNavigation();
         } catch (err) {
           if (disposed) return;
+          draft.email = eCheck.value;
           if (err?.payload?.reason === "email-not-verified") {
             unverifiedEmail = err.payload.email || eCheck.value;
           }
           banner = { type: "error", message: err?.message || "Invalid email or password." };
           render();
+        }
+      });
+    } else if (mode === "twofactor") {
+      const codeField = document.createElement("div");
+      codeField.className = "auth-field";
+
+      const hintEl = document.createElement("p");
+      hintEl.className = "auth-otp-hint";
+      hintEl.textContent = twoFactor.useRecovery
+        ? "Enter one of the 8-character recovery codes (XXXX-XXXX) from your backup list."
+        : `Enter the 6-digit code sent to ${twoFactor.maskedEmail || "your email"}.`;
+
+      const codeLbl = document.createElement("label");
+      codeLbl.className = "auth-label";
+      codeLbl.htmlFor = twoFactor.useRecovery ? "auth-2fa-recovery" : "auth-2fa-code";
+      codeLbl.textContent = twoFactor.useRecovery ? "Recovery code" : "6-digit verification code";
+
+      const codeInput = document.createElement("input");
+      if (twoFactor.useRecovery) {
+        codeInput.id = "auth-2fa-recovery";
+        codeInput.name = "recoveryCode";
+        codeInput.type = "text";
+        codeInput.inputMode = "text";
+        codeInput.autocomplete = "off";
+        codeInput.maxLength = 9;
+        codeInput.spellcheck = false;
+        codeInput.placeholder = "ABCD-2345";
+        codeInput.className = "auth-input auth-input--recovery";
+      } else {
+        codeInput.id = "auth-2fa-code";
+        codeInput.name = "code";
+        codeInput.type = "text";
+        codeInput.inputMode = "numeric";
+        codeInput.autocomplete = "one-time-code";
+        codeInput.maxLength = 6;
+        codeInput.pattern = "\\d{6}";
+        codeInput.placeholder = "000000";
+        codeInput.className = "auth-input auth-input--otp";
+      }
+      codeInput.disabled = twoFactor.challengeDead;
+
+      const codeErr = document.createElement("div");
+      codeErr.id = `${codeInput.id}-err`;
+      codeErr.className = "mb-field-error";
+      codeErr.dataset.error = twoFactor.useRecovery ? "recoveryCode" : "code";
+      codeErr.hidden = true;
+
+      codeInput.addEventListener("input", () => {
+        if (twoFactor.useRecovery) {
+          codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 9);
+        } else {
+          codeInput.value = codeInput.value.replace(/\D/g, "").slice(0, 6);
+        }
+        clearFieldError(codeInput, codeErr);
+        delete fieldErrors[codeErr.dataset.error];
+      });
+
+      const validateTwoFactorValue = (val) => {
+        if (twoFactor.useRecovery) {
+          const cleaned = String(val || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+          return cleaned.length === 8 ? { valid: true } : "Enter your 8-character recovery code (XXXX-XXXX).";
+        }
+        return /^\d{6}$/.test(String(val || "").trim())
+          ? { valid: true }
+          : "Enter the 6-digit code from your email.";
+      };
+
+      detachFieldBindings.push(bindAccessibleFieldValidation(codeInput, codeErr, validateTwoFactorValue));
+      fieldRefsByKey[codeErr.dataset.error] = {
+        inputEl: codeInput,
+        errEl: codeErr,
+        label: twoFactor.useRecovery ? "Recovery code" : "Verification code"
+      };
+
+      codeField.appendChild(hintEl);
+      codeField.appendChild(codeLbl);
+      codeField.appendChild(codeInput);
+      codeField.appendChild(codeErr);
+      form.appendChild(codeField);
+
+      const submitBtn = document.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.className = "mb-btn mb-btn--primary auth-submit";
+      submitBtn.textContent = "Verify and sign in";
+      submitBtn.disabled = twoFactor.challengeDead;
+      form.appendChild(submitBtn);
+
+      if (!twoFactor.useRecovery) {
+        const resendBtn = document.createElement("button");
+        resendBtn.type = "button";
+        resendBtn.className = "mb-btn mb-btn--secondary auth-resend-btn";
+        activeResendBtn = resendBtn;
+        syncResendButton();
+        resendBtn.addEventListener("click", async () => {
+          resendBtn.disabled = true;
+          resendBtn.textContent = "Sending...";
+          try {
+            const res = await customerResendTwoFactor();
+            if (disposed) return;
+            twoFactor.challengeDead = false;
+            banner = {
+              type: "info",
+              message: `Sent a fresh 6-digit code to ${twoFactor.maskedEmail || "your email"}.`
+            };
+            fieldErrors = {};
+            startResendTimer(Number(res?.resendCooldownSec) || 60);
+            render();
+            announceFormMessage(banner.message);
+          } catch (err) {
+            if (disposed) return;
+            const reason = err?.payload?.reason || "";
+            if (reason === "cooldown" && Number(err?.payload?.retryAfterSec) > 0) {
+              startResendTimer(Number(err.payload.retryAfterSec));
+              banner = { type: "error", message: err.message };
+              render();
+              return;
+            }
+            if (reason === "expired" || reason === "max-attempts" || reason === "max-resends" || reason === "mfa-required" || reason === "invalid") {
+              twoFactor.challengeDead = true;
+              stopResendTimer();
+            } else {
+              syncResendButton();
+            }
+            banner = { type: "error", message: err?.message || "Could not resend verification code." };
+            render();
+          }
+        });
+        form.appendChild(resendBtn);
+      }
+
+      const linksRow = document.createElement("div");
+      linksRow.className = "auth-twofactor-links";
+
+      const toggleRecoveryBtn = document.createElement("button");
+      toggleRecoveryBtn.type = "button";
+      toggleRecoveryBtn.className = "auth-link-btn";
+      toggleRecoveryBtn.textContent = twoFactor.useRecovery
+        ? "Use a 6-digit email code instead"
+        : "Use a recovery code instead";
+      toggleRecoveryBtn.addEventListener("click", () => {
+        twoFactor.useRecovery = !twoFactor.useRecovery;
+        banner = null;
+        fieldErrors = {};
+        render();
+      });
+
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "auth-link-btn";
+      backBtn.textContent = "Back to sign in";
+      backBtn.addEventListener("click", () => {
+        stopResendTimer();
+        twoFactor = { maskedEmail: "", useRecovery: false, challengeDead: false, resendCooldownSec: 60 };
+        mode = "login";
+        banner = null;
+        fieldErrors = {};
+        render();
+      });
+
+      linksRow.appendChild(toggleRecoveryBtn);
+      linksRow.appendChild(backBtn);
+      form.appendChild(linksRow);
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (twoFactor.challengeDead) return;
+        clearFieldError(codeInput, codeErr);
+        clearFormErrorSummary(summaryHost);
+        banner = null;
+        fieldErrors = {};
+
+        const valCheck = validateTwoFactorValue(codeInput.value);
+        if (valCheck !== true && valCheck?.valid !== true) {
+          const msg = typeof valCheck === "string" ? valCheck : "Check this field.";
+          applySummaryAndErrors(
+            [
+              {
+                inputEl: codeInput,
+                errEl: codeErr,
+                label: twoFactor.useRecovery ? "Recovery code" : "Verification code",
+                message: msg
+              }
+            ],
+            "Check your verification code"
+          );
+          return;
+        }
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Verifying...";
+        try {
+          const res = await customerVerifyTwoFactor(
+            twoFactor.useRecovery
+              ? { useRecoveryCode: true, recoveryCode: codeInput.value.trim() }
+              : { code: codeInput.value.trim() }
+          );
+          if (disposed) return;
+          stopResendTimer();
+          if (twoFactor.useRecovery && typeof res?.recoveryCodesRemaining === "number") {
+            showToast(`Signed in. ${res.recoveryCodesRemaining} recovery codes left.`);
+          } else {
+            showToast("Signed in to MenuBurger.");
+          }
+          await completeSignedInNavigation();
+        } catch (err) {
+          if (disposed) return;
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Verify and sign in";
+          const reason = err?.payload?.reason || "";
+          const msg = err?.message || "Verification failed.";
+          if (
+            err?.payload?.locked ||
+            reason === "expired" ||
+            reason === "max-attempts" ||
+            reason === "mfa-required" ||
+            reason === "invalid"
+          ) {
+            twoFactor.challengeDead = true;
+            stopResendTimer();
+            fieldErrors = { [codeErr.dataset.error]: msg };
+            banner = { type: "error", message: msg };
+            render();
+            return;
+          }
+          applySummaryAndErrors(
+            [
+              {
+                inputEl: codeInput,
+                errEl: codeErr,
+                label: twoFactor.useRecovery ? "Recovery code" : "Verification code",
+                message: msg
+              }
+            ],
+            "Verification failed"
+          );
         }
       });
     } else if (mode === "signup") {
@@ -468,14 +928,27 @@ async function mountAuthPage(container) {
       nameLbl.textContent = "Full name";
       const nameInput = document.createElement("input");
       nameInput.id = "auth-signup-name";
+      nameInput.name = "fullName";
       nameInput.type = "text";
       nameInput.className = "auth-input";
       nameInput.autocomplete = "name";
       nameInput.maxLength = 40;
-      nameInput.placeholder = "Juan Dela Cruz";
+      nameInput.placeholder = "JAMES BOND";
+      nameInput.value = formatCustomerName(draft.fullName, { preserveTrailingSpace: true });
       const nameErr = document.createElement("div");
+      nameErr.id = "auth-signup-name-err";
       nameErr.className = "mb-field-error";
+      nameErr.dataset.error = "fullName";
       nameErr.hidden = true;
+      detachNameAutoCap = attachAutoCapitalizeNameInput(nameInput);
+      nameInput.addEventListener("input", () => {
+        draft.fullName = nameInput.value;
+        clearFieldError(nameInput, nameErr);
+        delete fieldErrors.fullName;
+      });
+      nameInput.addEventListener("blur", () => {
+        draft.fullName = nameInput.value;
+      });
       nameField.appendChild(nameLbl);
       nameField.appendChild(nameInput);
       nameField.appendChild(nameErr);
@@ -488,13 +961,22 @@ async function mountAuthPage(container) {
       emailLbl.textContent = "Email address";
       const emailInput = document.createElement("input");
       emailInput.id = "auth-signup-email";
+      emailInput.name = "email";
       emailInput.type = "email";
       emailInput.className = "auth-input";
       emailInput.autocomplete = "email";
       emailInput.placeholder = "you@example.com";
+      emailInput.value = draft.email;
       const emailErr = document.createElement("div");
+      emailErr.id = "auth-signup-email-err";
       emailErr.className = "mb-field-error";
+      emailErr.dataset.error = "email";
       emailErr.hidden = true;
+      emailInput.addEventListener("input", () => {
+        draft.email = emailInput.value;
+        clearFieldError(emailInput, emailErr);
+        delete fieldErrors.email;
+      });
       emailField.appendChild(emailLbl);
       emailField.appendChild(emailInput);
       emailField.appendChild(emailErr);
@@ -514,25 +996,53 @@ async function mountAuthPage(container) {
       phoneRow.appendChild(phoneOpt);
       const phoneInput = document.createElement("input");
       phoneInput.id = "auth-signup-phone";
+      phoneInput.name = "contactNumber";
       phoneInput.type = "tel";
       phoneInput.inputMode = "tel";
       phoneInput.className = "auth-input";
       phoneInput.autocomplete = "tel";
       phoneInput.placeholder = "09171234567";
+      phoneInput.value = draft.contactNumber;
       const phoneErr = document.createElement("div");
+      phoneErr.id = "auth-signup-phone-err";
       phoneErr.className = "mb-field-error";
+      phoneErr.dataset.error = "contactNumber";
       phoneErr.hidden = true;
+      phoneInput.addEventListener("input", () => {
+        draft.contactNumber = phoneInput.value;
+        clearFieldError(phoneInput, phoneErr);
+        delete fieldErrors.contactNumber;
+      });
       phoneField.appendChild(phoneRow);
       phoneField.appendChild(phoneInput);
       phoneField.appendChild(phoneErr);
 
       const pw = createPasswordField({
         id: "auth-signup-password",
+        name: "password",
+        errorKey: "password",
         labelText: "Password",
         autocomplete: "new-password",
         placeholder: "At least 12 characters",
         showChecklist: true
       });
+      pw.input.addEventListener("input", () => {
+        clearFieldError(pw.input, pw.errEl);
+        delete fieldErrors.password;
+      });
+
+      detachFieldBindings.push(
+        bindAccessibleFieldValidation(nameInput, nameErr, (val) => validateCustomerName(val)),
+        bindAccessibleFieldValidation(emailInput, emailErr, (val) => validateEmail(val)),
+        bindAccessibleFieldValidation(phoneInput, phoneErr, (val) =>
+          val.trim() ? validatePhilippineMobile(val.trim()) : { valid: true }
+        ),
+        bindAccessibleFieldValidation(pw.input, pw.errEl, (val) => validatePasswordPolicy(val))
+      );
+      fieldRefsByKey.fullName = { inputEl: nameInput, errEl: nameErr, label: "Full name" };
+      fieldRefsByKey.email = { inputEl: emailInput, errEl: emailErr, label: "Email address" };
+      fieldRefsByKey.contactNumber = { inputEl: phoneInput, errEl: phoneErr, label: "Mobile number" };
+      fieldRefsByKey.password = { inputEl: pw.input, errEl: pw.errEl, label: "Password" };
 
       const submitBtn = document.createElement("button");
       submitBtn.type = "submit";
@@ -547,11 +1057,18 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        showErr(nameErr, nameInput, "");
-        showErr(emailErr, emailInput, "");
-        showErr(phoneErr, phoneInput, "");
-        showErr(pw.errEl, pw.input, "");
+        clearFieldError(nameInput, nameErr);
+        clearFieldError(emailInput, emailErr);
+        clearFieldError(phoneInput, phoneErr);
+        clearFieldError(pw.input, pw.errEl);
+        clearFormErrorSummary(summaryHost);
         banner = null;
+        fieldErrors = {};
+
+        draft.fullName = formatCustomerName(nameInput.value);
+        nameInput.value = draft.fullName;
+        draft.email = emailInput.value;
+        draft.contactNumber = phoneInput.value;
 
         const nCheck = validateCustomerName(nameInput.value);
         const eCheck = validateEmail(emailInput.value);
@@ -559,15 +1076,16 @@ async function mountAuthPage(container) {
         const mCheck = pRaw ? validatePhilippineMobile(pRaw) : { valid: true, value: "", error: "" };
         const pwCheck = validatePasswordPolicy(pw.input.value);
 
-        let firstBad = null;
-        if (!nCheck.valid) { showErr(nameErr, nameInput, nCheck.error); firstBad ||= nameInput; }
-        if (!eCheck.valid) { showErr(emailErr, emailInput, eCheck.error); firstBad ||= emailInput; }
-        if (!mCheck.valid) { showErr(phoneErr, phoneInput, mCheck.error); firstBad ||= phoneInput; }
-        if (!pwCheck.valid) { showErr(pw.errEl, pw.input, pwCheck.error); firstBad ||= pw.input; }
-        if (firstBad) {
-          firstBad.focus();
-          return;
-        }
+        const errs = [];
+        if (!nCheck.valid) errs.push({ inputEl: nameInput, errEl: nameErr, label: "Full name", message: nCheck.error });
+        if (!eCheck.valid) errs.push({ inputEl: emailInput, errEl: emailErr, label: "Email address", message: eCheck.error });
+        if (!mCheck.valid) errs.push({ inputEl: phoneInput, errEl: phoneErr, label: "Mobile number", message: mCheck.error });
+        if (!pwCheck.valid) errs.push({ inputEl: pw.input, errEl: pw.errEl, label: "Password", message: pwCheck.error });
+        if (applySummaryAndErrors(errs, "Check your account details")) return;
+
+        draft.fullName = nCheck.value;
+        draft.email = eCheck.value;
+        draft.contactNumber = mCheck.value || pRaw;
 
         submitBtn.disabled = true;
         submitBtn.textContent = "Creating account...";
@@ -586,14 +1104,42 @@ async function mountAuthPage(container) {
           }
           mode = "login";
           unverifiedEmail = eCheck.value;
+          fieldErrors = {};
           banner = {
             type: "info",
-            message: res?.message || "Account created. Open the verification email we sent to activate your account before signing in."
+            message: res?.message || "Account created. Check your email inbox and open the verification link to activate your account.",
+            canResendVerification: true
           };
           render();
         } catch (err) {
           if (disposed) return;
-          banner = { type: "error", message: err?.message || "Could not create account." };
+          const payload = err?.payload || {};
+          const reason = payload.reason || "";
+          fieldErrors = payload.errors && typeof payload.errors === "object" ? { ...payload.errors } : {};
+          if (err?.status === 409 && reason === "email-exists-unverified") {
+            const targetEmail = payload.email || eCheck.value;
+            draft.email = targetEmail;
+            unverifiedEmail = targetEmail;
+            banner = {
+              type: "error",
+              message: err.message,
+              conflictEmail: targetEmail,
+              canResendVerification: payload.canResendVerification !== false,
+              canResetPassword: payload.canResetPassword !== false
+            };
+          } else if (err?.status === 409 && reason === "email-exists") {
+            draft.email = eCheck.value;
+            unverifiedEmail = "";
+            banner = {
+              type: "error",
+              message: err.message,
+              conflictEmail: eCheck.value,
+              canResetPassword: payload.canResetPassword !== false
+            };
+          } else {
+            unverifiedEmail = "";
+            banner = Object.keys(fieldErrors).length > 0 ? null : { type: "error", message: err?.message || "Could not create account." };
+          }
           render();
         }
       });
@@ -606,16 +1152,28 @@ async function mountAuthPage(container) {
       emailLbl.textContent = "Account email";
       const emailInput = document.createElement("input");
       emailInput.id = "auth-forgot-email";
+      emailInput.name = "email";
       emailInput.type = "email";
       emailInput.className = "auth-input";
       emailInput.autocomplete = "email";
       emailInput.placeholder = "you@example.com";
+      emailInput.value = draft.email;
       const emailErr = document.createElement("div");
+      emailErr.id = "auth-forgot-email-err";
       emailErr.className = "mb-field-error";
+      emailErr.dataset.error = "email";
       emailErr.hidden = true;
+      emailInput.addEventListener("input", () => {
+        draft.email = emailInput.value;
+        clearFieldError(emailInput, emailErr);
+        delete fieldErrors.email;
+      });
       emailField.appendChild(emailLbl);
       emailField.appendChild(emailInput);
       emailField.appendChild(emailErr);
+
+      detachFieldBindings.push(bindAccessibleFieldValidation(emailInput, emailErr, (val) => validateEmail(val)));
+      fieldRefsByKey.email = { inputEl: emailInput, errEl: emailErr, label: "Account email" };
 
       const submitBtn = document.createElement("button");
       submitBtn.type = "submit";
@@ -629,6 +1187,8 @@ async function mountAuthPage(container) {
       backBtn.addEventListener("click", () => {
         mode = "login";
         banner = null;
+        unverifiedEmail = "";
+        fieldErrors = {};
         render();
       });
 
@@ -638,13 +1198,19 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        showErr(emailErr, emailInput, "");
+        clearFieldError(emailInput, emailErr);
+        clearFormErrorSummary(summaryHost);
+        fieldErrors = {};
+        draft.email = emailInput.value;
         const eCheck = validateEmail(emailInput.value);
         if (!eCheck.valid) {
-          showErr(emailErr, emailInput, eCheck.error);
-          emailInput.focus();
+          applySummaryAndErrors(
+            [{ inputEl: emailInput, errEl: emailErr, label: "Account email", message: eCheck.error }],
+            "Check your email address"
+          );
           return;
         }
+        draft.email = eCheck.value;
         submitBtn.disabled = true;
         submitBtn.textContent = "Sending...";
         try {
@@ -662,6 +1228,8 @@ async function mountAuthPage(container) {
     } else if (mode === "reset") {
       const pw = createPasswordField({
         id: "auth-reset-password",
+        name: "newPassword",
+        errorKey: "newPassword",
         labelText: "New password",
         autocomplete: "new-password",
         placeholder: "At least 12 characters",
@@ -669,10 +1237,33 @@ async function mountAuthPage(container) {
       });
       const pwConfirm = createPasswordField({
         id: "auth-reset-confirm",
+        name: "confirmPassword",
+        errorKey: "confirmPassword",
         labelText: "Confirm new password",
         autocomplete: "new-password",
         placeholder: "Re-enter new password"
       });
+      pw.input.addEventListener("input", () => {
+        clearFieldError(pw.input, pw.errEl);
+        delete fieldErrors.newPassword;
+      });
+      pwConfirm.input.addEventListener("input", () => {
+        clearFieldError(pwConfirm.input, pwConfirm.errEl);
+        delete fieldErrors.confirmPassword;
+      });
+
+      detachFieldBindings.push(
+        bindAccessibleFieldValidation(pw.input, pw.errEl, (val) => validatePasswordPolicy(val)),
+        bindAccessibleFieldValidation(pwConfirm.input, pwConfirm.errEl, (val) =>
+          !val
+            ? "Confirm your new password."
+            : val !== pw.input.value
+              ? "Passwords do not match."
+              : { valid: true }
+        )
+      );
+      fieldRefsByKey.newPassword = { inputEl: pw.input, errEl: pw.errEl, label: "New password" };
+      fieldRefsByKey.confirmPassword = { inputEl: pwConfirm.input, errEl: pwConfirm.errEl, label: "Confirm password" };
 
       const submitBtn = document.createElement("button");
       submitBtn.type = "submit";
@@ -685,19 +1276,18 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        showErr(pw.errEl, pw.input, "");
-        showErr(pwConfirm.errEl, pwConfirm.input, "");
+        clearFieldError(pw.input, pw.errEl);
+        clearFieldError(pwConfirm.input, pwConfirm.errEl);
+        clearFormErrorSummary(summaryHost);
+        const errs = [];
         const check = validatePasswordPolicy(pw.input.value);
         if (!check.valid) {
-          showErr(pw.errEl, pw.input, check.error);
-          pw.input.focus();
-          return;
+          errs.push({ inputEl: pw.input, errEl: pw.errEl, label: "New password", message: check.error });
         }
         if (pw.input.value !== pwConfirm.input.value) {
-          showErr(pwConfirm.errEl, pwConfirm.input, "Passwords do not match.");
-          pwConfirm.input.focus();
-          return;
+          errs.push({ inputEl: pwConfirm.input, errEl: pwConfirm.errEl, label: "Confirm password", message: "Passwords do not match." });
         }
+        if (applySummaryAndErrors(errs, "Check your new password")) return;
         if (!hasRecoverySession) {
           banner = { type: "error", message: "Your reset link has expired. Request a fresh password reset link." };
           mode = "forgot";
@@ -719,6 +1309,17 @@ async function mountAuthPage(container) {
           render();
         }
       });
+    }
+
+    const hydratedErrors = [];
+    for (const [key, msg] of Object.entries(fieldErrors)) {
+      const ref = fieldRefsByKey[key];
+      if (ref && msg) {
+        hydratedErrors.push({ inputEl: ref.inputEl, errEl: ref.errEl, label: ref.label, message: msg });
+      }
+    }
+    if (hydratedErrors.length > 0) {
+      applySummaryAndErrors(hydratedErrors, "Check the highlighted fields");
     }
 
     card.appendChild(form);
@@ -801,6 +1402,7 @@ async function mountAuthPage(container) {
         if (res?.mode === "recovery") {
           hasRecoverySession = true;
           mode = "reset";
+          draft.email = res.email || draft.email;
           banner = { type: "info", message: `Resetting password for ${res.email}.` };
           render();
           return true;
@@ -846,7 +1448,7 @@ async function mountAuthPage(container) {
   if (!handledCallback && !disposed) {
     const auth = await initCustomerAuth();
     if (!disposed && auth.authenticated && mode !== "reset") {
-      await completeSignedInNavigation();
+      await completeSignedInNavigation({ freshAuth: false });
     } else if (!disposed) {
       render();
     }
@@ -854,7 +1456,10 @@ async function mountAuthPage(container) {
 
   return () => {
     disposed = true;
+    stopResendTimer();
+    clearFieldBindings();
     revertSplit();
+    detachNameAutoCap();
     detachOffline();
     lenisCtrl.destroy();
   };

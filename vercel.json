@@ -1,7 +1,26 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "mkdir -p public_empty && printf 'User-agent: *\\nDisallow: /staff/\\n' > public_empty/robots.txt",
+  "buildCommand": "mkdir -p public_empty/assets/video && printf 'User-agent: *\\nDisallow: /staff/\\n' > public_empty/robots.txt && cp -f client/assets/video/* public_empty/assets/video/",
   "outputDirectory": "public_empty",
+  "headers": [
+    {
+      "source": "/assets/video/(.*)",
+      "headers": [
+        {
+          "key": "Cross-Origin-Resource-Policy",
+          "value": "same-origin"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800"
+        }
+      ]
+    }
+  ],
   "functions": {
     "api/index.js": {
       "includeFiles": "{client,shared}/**"

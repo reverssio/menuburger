@@ -287,6 +287,77 @@ button { cursor: pointer; border: 0; background: none; }
   color: var(--cart-ink-brand);
 }
 
+.staff-locked-field {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-s);
+  background-color: var(--cart-well);
+  border: 1.5px solid var(--cart-hairline-strong);
+}
+
+.staff-locked-field__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.staff-locked-field__label {
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: var(--cart-ink-brand);
+}
+
+.staff-locked-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-block: 3px;
+  padding-inline: 9px;
+  border-radius: var(--radius-pill);
+  background-color: var(--cart-ink);
+  color: var(--brand-primary);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.staff-locked-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  inline-size: 100%;
+  min-block-size: 46px;
+  padding-inline: 14px;
+  padding-block: 10px;
+  border-radius: var(--radius-s);
+  border: 1.5px dashed var(--cart-hairline-strong);
+  background-color: var(--cart-band);
+  color: var(--cart-ink);
+  font-size: 1.15rem;
+  font-weight: 800;
+  cursor: default;
+  user-select: text;
+}
+
+.staff-locked-value__amount {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.staff-locked-note {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--cart-ink-muted);
+  line-height: 1.4;
+}
+
 .staff-input,
 .staff-select,
 .staff-textarea {

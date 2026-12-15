@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { CLIENT_DIR, IS_VERCEL, SHARED_DIR } from "../config/env.js";
 import { getActiveStaffSession } from "../middleware/auth.js";
+import { getActiveCustomerSession } from "../middleware/customerAuth.js";
 import { applySecurityHeaders } from "../middleware/securityHeaders.js";
 import { STAFF_ROLES } from "../../shared/config.js";
 
@@ -20,6 +21,9 @@ const MIME_TYPES = {
   ".woff2": "font/woff2",
   ".glb": "model/gltf-binary",
   ".wasm": "application/wasm",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".m4v": "video/mp4",
   ".txt": "text/plain; charset=utf-8"
 };
 
@@ -117,9 +121,14 @@ async function streamFile(req, res, filePath, statusCode = 200, { isStaff = fals
     ext === ".glb" ||
     ext === ".wasm" ||
     ext === ".webp" ||
+    ext === ".jpg" ||
+    ext === ".jpeg" ||
     ext === ".png" ||
     ext === ".svg" ||
-    ext === ".ico"
+    ext === ".ico" ||
+    ext === ".mp4" ||
+    ext === ".webm" ||
+    ext === ".m4v"
   ) {
     if (!IS_VERCEL && ext === ".webp") {
       res.setHeader("Cache-Control", "no-cache");
@@ -254,6 +263,12 @@ export async function serveStaticOrPage(req, res, rawPathname) {
   }
 
   if (CUSTOMER_ROUTES[normalized]) {
+    if (normalized === "/checkout") {
+      const customerCtx = await getActiveCustomerSession(req);
+      if (!customerCtx) {
+        return redirect(req, res, "/login?next=/checkout");
+      }
+    }
     const pagePath = path.join(CLIENT_DIR, CUSTOMER_ROUTES[normalized]);
     const status = normalized === "/404" ? 404 : 200;
     const noReferrer = normalized === "/login" || normalized === "/signup" || normalized === "/order-status" || normalized === "/account";

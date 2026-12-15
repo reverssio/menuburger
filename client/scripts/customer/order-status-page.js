@@ -15,10 +15,13 @@ import {
   cancelAccountOrder,
   fetchCustomerOrder,
   fetchCustomerOrders,
-  initCustomerAuth
+  getCustomerAuthState,
+  initCustomerAuth,
+  subscribeCustomerAuth
 } from "/scripts/core/customer-auth.js";
 import {
   cancelCustomerOrder,
+  fetchBranchMenu,
   fetchBranches,
   fetchOrderStatus
 } from "/scripts/core/api.js";
@@ -99,6 +102,11 @@ function normalizeOrder(raw, fallbackToken = "") {
         productName: it.productName ?? it.name ?? "Menu Item",
         variantId: it.variantId ?? "",
         variantLabel: it.variantLabel ?? "",
+        excluded: Array.isArray(it.excluded)
+          ? it.excluded
+          : Array.isArray(it.excludedOptions)
+            ? it.excludedOptions
+            : [],
         customizationSummary: it.customizationSummary ?? "",
         specialRequest: it.specialRequest ?? it.note ?? "",
         unitPrice: Number(it.unitPrice ?? 0) || 0,
@@ -759,6 +767,99 @@ registerPageController("order-status", {
     let showInlineLookup = false;
     let hasAnimatedHero = false;
     let usingAccountApi = false;
+    let isAuthenticated = Boolean(getCustomerAuthState().authenticated);
+
+    const addOrderItemsToCart = (order, menuData) => {
+      if (!isAuthenticated) return;
+      const menuItems = Array.isArray(menuData?.items) ? menuData.items : [];
+      const itemMap = new Map(menuItems.map((m) => [m.id, m]));
+      cartStore.setCatalog(menuData?.branch || null, menuItems);
+
+      let addedCount = 0;
+      let skippedCount = 0;
+
+      for (const line of order.items) {
+        const prod = itemMap.get(line.productId);
+        if (!prod || !prod.available || prod.soldOut) {
+          skippedCount += 1;
+          continue;
+        }
+        let variantId = "";
+        if (Array.isArray(prod.variants) && prod.variants.length > 0) {
+          const matched =
+            prod.variants.find((v) => v.id === line.variantId) ||
+            prod.variants.find((v) => v.isDefault) ||
+            prod.variants[0];
+          variantId = matched ? matched.id : "";
+        }
+        const validOptionIds = new Set((prod.options || []).map((o) => o.id));
+        const excludedOptions = (line.excluded || []).filter((k) => validOptionIds.has(k));
+
+        cartStore.addItem({
+          productId: prod.id,
+          variantId,
+          excludedOptions,
+          specialRequest: line.specialRequest || "",
+          qty: line.qty,
+          branchId: order.branchId
+        });
+        addedCount += 1;
+      }
+
+      if (addedCount === 0) {
+        showToast("None of the items from this order are currently available at this branch.");
+        return;
+      }
+      if (skippedCount > 0) {
+        showToast(`Added ${addedCount} available item${addedCount === 1 ? "" : "s"} (${skippedCount} unavailable skipped).`);
+      } else {
+        showToast(`Added items from ${order.orderNumber} to your cart.`);
+      }
+      navigateTo("/cart");
+    };
+
+    const handleReorder = async (order, triggerBtn) => {
+      if (!isAuthenticated) {
+        showToast("Sign in to reorder items into your tray.", {
+          actionLabel: "Sign in",
+          duration: 5000,
+          onAction: () => navigateTo("/login?next=/order")
+        });
+        return;
+      }
+      if (!order.branchId || !order.items.length) {
+        showToast("This order has no items available to reorder.");
+        return;
+      }
+      triggerBtn.disabled = true;
+      try {
+        const menuData = await fetchBranchMenu(order.branchId, { force: true });
+        if (destroyed) return;
+        const state = cartStore.getState();
+        if (state.totals.itemCount > 0 && state.branchId && state.branchId !== order.branchId) {
+          openConfirmSheet({
+            title: `Switch to ${order.branchName}?`,
+            message: `Your cart currently has ${state.totals.itemCount} item${state.totals.itemCount === 1 ? "" : "s"} from another branch. Reordering from ${order.branchName} will replace your current cart.`,
+            confirmLabel: "Switch & Reorder",
+            cancelLabel: "Keep current cart",
+            danger: true,
+            onConfirm: () => {
+              cartStore.switchBranch(order.branchId, { clearCart: true });
+              addOrderItemsToCart(order, menuData);
+            }
+          });
+          return;
+        }
+        if (state.branchId !== order.branchId) {
+          cartStore.switchBranch(order.branchId, { clearCart: false });
+        }
+        addOrderItemsToCart(order, menuData);
+      } catch (err) {
+        showToast(err?.message || "Unable to load branch menu for reorder.");
+      } finally {
+        if (!destroyed) triggerBtn.disabled = false;
+      }
+    };
 
     const renderHeader = (activeBranch, branches) => {
       detachHeader();
@@ -1074,6 +1175,25 @@ registerPageController("order-status", {
       ordersTxt.textContent = "Track in My Orders";
       ordersLink.appendChild(ordersTxt);
 
+      const reorderBtn = document.createElement("button");
+      reorderBtn.type = "button";
+      reorderBtn.className = isAuthenticated
+        ? "mb-btn mb-btn--secondary"
+        : "mb-btn mb-btn--secondary is-auth-locked";
+      if (!isAuthenticated) {
+        reorderBtn.setAttribute("aria-disabled", "true");
+        reorderBtn.style.opacity = "0.72";
+        reorderBtn.style.borderStyle = "dashed";
+        reorderBtn.setAttribute("aria-label", "Reorder (sign in required)");
+      } else {
+        reorderBtn.setAttribute("aria-label", "Reorder");
+      }
+      reorderBtn.appendChild(createIcon(isAuthenticated ? "ico-tray" : "ico-lock", { size: 18 }));
+      const reorderTxt = document.createElement("span");
+      reorderTxt.textContent = "Reorder";
+      reorderBtn.appendChild(reorderTxt);
+      reorderBtn.addEventListener("click", () => handleReorder(order, reorderBtn));
+
       const orderMoreLink = document.createElement("a");
       orderMoreLink.className = "mb-btn mb-btn--primary";
       orderMoreLink.href = "/order";
@@ -1083,6 +1203,7 @@ registerPageController("order-status", {
       orderMoreLink.appendChild(orderMoreTxt);
 
       primaryGroup.appendChild(ordersLink);
+      primaryGroup.appendChild(reorderBtn);
       primaryGroup.appendChild(orderMoreLink);
       footerActions.appendChild(primaryGroup);
 
@@ -1214,8 +1335,30 @@ registerPageController("order-status", {
       }
     };
 
+    const unsubAuth = subscribeCustomerAuth((nextAuth) => {
+      if (destroyed) return;
+      const nextAuthed = Boolean(nextAuth?.authenticated);
+      if (nextAuthed !== isAuthenticated) {
+        isAuthenticated = nextAuthed;
+        if (!isAuthenticated && usingAccountApi) {
+          usingAccountApi = false;
+          if (activeOrderNumber && activeToken) {
+            loadOrder(activeOrderNumber, activeToken, false);
+          } else {
+            currentOrder = null;
+            renderLookupOnly("Your session ended. Enter your order number and tracking code to view status.", activeOrderNumber, activeToken);
+          }
+          return;
+        }
+        if (currentOrder) {
+          renderOrderView();
+        }
+      }
+    });
+
     const auth = await initCustomerAuth();
     if (destroyed) return () => {};
+    isAuthenticated = Boolean(auth.authenticated);
 
     const params = new URLSearchParams(window.location.search);
     const paramOrder = (params.get("order") || "").trim();
@@ -1256,6 +1399,7 @@ registerPageController("order-status", {
 
     return () => {
       destroyed = true;
+      unsubAuth();
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       revertSplit();

@@ -12,7 +12,17 @@ import {
   getFixedPaymentMethod
 } from "/shared/config.js";
 import { formatPromoLine } from "/shared/discounts.js";
-import { validateCheckoutDetails } from "/shared/validation.js";
+import {
+  attachAutoCapitalizeNameInput,
+  formatCustomerName,
+  validateCashChangeFor,
+  validateCheckoutDetails,
+  validateCustomerName,
+  validateDeliveryAddress,
+  validateDeliveryLandmark,
+  validateOrderNote,
+  validatePhilippineMobile
+} from "/shared/validation.js";
 import {
   fetchBranchMenu,
   fetchBranches,
@@ -29,6 +39,15 @@ import {
   getCustomerCsrfToken,
   initCustomerAuth
 } from "/scripts/core/customer-auth.js";
+import {
+  announceFormMessage,
+  bindAccessibleFieldValidation,
+  clearFieldError as clearFieldFeedback,
+  clearFormErrorSummary,
+  ensureLiveAnnouncer,
+  setFieldError as setFieldFeedback,
+  showFormErrorSummary
+} from "/scripts/core/form-feedback.js";
 import {
   createIcon,
   createSpotIllustration,
@@ -151,6 +170,7 @@ function buildJourneyRail() {
 
 async function mountCheckoutPage(container) {
   ensureIconSprite();
+  ensureLiveAnnouncer();
   let disposed = false;
 
   const headerSlot = container.querySelector("#checkout-header-slot");
@@ -161,8 +181,19 @@ async function mountCheckoutPage(container) {
 
   let detachHeader = () => {};
   let detachSplit = () => {};
+  let detachNameAutoCap = () => {};
+  let detachFieldBindings = [];
   let unsubStore = () => {};
   let mobileBarEl = null;
+
+  const clearFieldBindings = () => {
+    for (const fn of detachFieldBindings) {
+      try {
+        fn();
+      } catch {}
+    }
+    detachFieldBindings = [];
+  };
 
   const removeMobileBar = () => {
     if (mobileBarEl) {
@@ -176,6 +207,8 @@ async function mountCheckoutPage(container) {
     unsubStore();
     detachHeader();
     detachSplit();
+    detachNameAutoCap();
+    clearFieldBindings();
     detachOffline();
     lenisCtrl.destroy();
     removeMobileBar();
@@ -212,7 +245,7 @@ async function mountCheckoutPage(container) {
     paymentMethod: getFixedPaymentMethod(initialOrderType),
     deliveryAddress: acct.defaultDeliveryAddress || prefs.deliveryAddress || "",
     deliveryLandmark: acct.defaultDeliveryLandmark || prefs.deliveryLandmark || "",
-    customerName: acct.fullName || prefs.customerName || "",
+    customerName: formatCustomerName(acct.fullName || prefs.customerName || ""),
     mobile: acct.contactNumber || prefs.mobile || "",
     cashChangeFor: "",
     orderNote: initialCartState.orderNote || ""
@@ -288,7 +321,7 @@ async function mountCheckoutPage(container) {
 
     const copy = document.createElement("p");
     copy.className = "mb-empty-card__copy";
-    copy.textContent = "Add at least one freshly seared burger, combo, or drink before proceeding to checkout.";
+    copy.textContent = "Add at least one item to your tray before checking out.";
 
     const actions = document.createElement("div");
     actions.style.display = "flex";
@@ -317,36 +350,34 @@ async function mountCheckoutPage(container) {
     mainEl.appendChild(card);
   };
 
-  const setFieldError = (fieldKey, message) => {
+  const CHECKOUT_FIELD_LABELS = {
+    orderType: "Order mode",
+    deliveryAddress: "Delivery address",
+    deliveryLandmark: "Landmark",
+    customerName: "Full name",
+    mobile: "Mobile number",
+    paymentMethod: "Payment method",
+    cashChangeFor: "Cash change",
+    orderNote: "Order note"
+  };
+
+  const setFieldError = (fieldKey, message, opts = { shake: true }) => {
     const input = fieldRefs[fieldKey];
     const errHost = errorRefs[fieldKey];
     if (!errHost) return;
-    errHost.textContent = "";
     if (message) {
-      const box = document.createElement("div");
-      box.className = "mb-field-error";
-      box.id = `co-err-${fieldKey}`;
-      box.setAttribute("role", "alert");
-      box.appendChild(createIcon("ico-alert", { size: 16 }));
-      const span = document.createElement("span");
-      span.textContent = message;
-      box.appendChild(span);
-      errHost.appendChild(box);
-      if (input) {
-        input.classList.add("mb-input-error");
-        input.setAttribute("aria-invalid", "true");
-        input.setAttribute("aria-describedby", box.id);
-      }
-    } else if (input) {
-      input.classList.remove("mb-input-error");
-      input.removeAttribute("aria-invalid");
-      input.removeAttribute("aria-describedby");
+      setFieldFeedback(input, errHost, message, opts);
+    } else {
+      clearFieldFeedback(input, errHost);
     }
   };
 
   const clearAllFieldErrors = () => {
     for (const key of Object.keys(errorRefs)) {
       setFieldError(key, "");
+    }
+    if (refs.errorSummaryHost) {
+      clearFormErrorSummary(refs.errorSummaryHost);
     }
   };
 
@@ -394,6 +425,7 @@ async function mountCheckoutPage(container) {
     banner.appendChild(actions);
     refs.submitErrorHost.appendChild(banner);
     banner.scrollIntoView({ behavior: isReducedMotion() ? "auto" : "smooth", block: "nearest" });
+    announceFormMessage(message);
   };
 
   const syncCtaButtons = (state) => {
@@ -680,15 +712,21 @@ async function mountCheckoutPage(container) {
     );
 
     if (!validation.valid) {
+      const summaryEntries = [];
       for (const [key, msg] of Object.entries(validation.errors)) {
-        setFieldError(key, msg);
+        setFieldError(key, msg, { shake: true });
+        summaryEntries.push({
+          inputEl: fieldRefs[key] || null,
+          label: CHECKOUT_FIELD_LABELS[key] || "",
+          message: msg
+        });
       }
       const firstKey = validation.firstErrorField;
-      const targetInput = firstKey ? fieldRefs[firstKey] : null;
-      if (targetInput) {
-        targetInput.scrollIntoView({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
-        targetInput.focus();
-      }
+      showFormErrorSummary(refs.errorSummaryHost, summaryEntries, {
+        firstInputEl: firstKey ? fieldRefs[firstKey] : null,
+        title: "Check your checkout details"
+      });
+      announceFormMessage(summaryEntries.map((item) => (item.label ? `${item.label}: ${item.message}` : item.message)).join(" "));
       return;
     }
 
@@ -762,15 +800,21 @@ async function mountCheckoutPage(container) {
 
       const reason = err?.payload?.reason || "";
       if (reason === "validation-error" && err?.payload?.errors) {
+        const summaryEntries = [];
         for (const [key, msg] of Object.entries(err.payload.errors)) {
-          setFieldError(key, msg);
+          setFieldError(key, msg, { shake: true });
+          summaryEntries.push({
+            inputEl: fieldRefs[key] || null,
+            label: CHECKOUT_FIELD_LABELS[key] || "",
+            message: msg
+          });
         }
         const firstKey = err.payload.firstErrorField;
-        const target = firstKey ? fieldRefs[firstKey] : null;
-        if (target) {
-          target.scrollIntoView({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
-          target.focus();
-        }
+        showFormErrorSummary(refs.errorSummaryHost, summaryEntries, {
+          firstInputEl: firstKey ? fieldRefs[firstKey] : null,
+          title: "Check your checkout details"
+        });
+        announceFormMessage(summaryEntries.map((item) => (item.label ? `${item.label}: ${item.message}` : item.message)).join(" "));
         return;
       }
 
@@ -789,6 +833,9 @@ async function mountCheckoutPage(container) {
 
   const buildCheckoutForm = (state) => {
     removeMobileBar();
+    detachNameAutoCap();
+    detachNameAutoCap = () => {};
+    clearFieldBindings();
     mainEl.textContent = "";
     formBuilt = true;
     refs = {};
@@ -826,10 +873,20 @@ async function mountCheckoutPage(container) {
     const form = document.createElement("form");
     form.className = "co-form-col";
     form.noValidate = true;
+    form.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target?.tagName !== "TEXTAREA" && (e.isComposing || e.keyCode === 229)) {
+        e.preventDefault();
+      }
+    });
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       handleSubmit();
     });
+
+    const errorSummaryHost = document.createElement("div");
+    errorSummaryHost.hidden = true;
+    refs.errorSummaryHost = errorSummaryHost;
+    form.appendChild(errorSummaryHost);
 
     const submitErrorHost = document.createElement("div");
     submitErrorHost.hidden = true;
@@ -1072,15 +1129,20 @@ async function mountCheckoutPage(container) {
 
     const nameInput = document.createElement("input");
     nameInput.id = "co-customer-name";
+    nameInput.name = "customerName";
     nameInput.type = "text";
     nameInput.className = "co-input";
     nameInput.maxLength = 40;
     nameInput.autocomplete = "name";
-    nameInput.placeholder = "Juan Dela Cruz";
+    nameInput.placeholder = "JAMES BOND";
     nameInput.value = formValues.customerName;
+    detachNameAutoCap = attachAutoCapitalizeNameInput(nameInput);
     nameInput.addEventListener("input", () => {
       formValues.customerName = nameInput.value;
       setFieldError("customerName", "");
+    });
+    nameInput.addEventListener("blur", () => {
+      formValues.customerName = nameInput.value;
     });
     fieldRefs.customerName = nameInput;
 
@@ -1275,6 +1337,31 @@ async function mountCheckoutPage(container) {
     payCard.appendChild(changeBox);
 
     form.appendChild(payCard);
+
+    detachFieldBindings.push(
+      bindAccessibleFieldValidation(fieldRefs.deliveryAddress, errorRefs.deliveryAddress, (val) =>
+        validateDeliveryAddress(val, cartStore.getState().orderType)
+      ),
+      bindAccessibleFieldValidation(fieldRefs.deliveryLandmark, errorRefs.deliveryLandmark, (val) =>
+        validateDeliveryLandmark(val, cartStore.getState().orderType)
+      ),
+      bindAccessibleFieldValidation(fieldRefs.customerName, errorRefs.customerName, (val) =>
+        validateCustomerName(val)
+      ),
+      bindAccessibleFieldValidation(fieldRefs.mobile, errorRefs.mobile, (val) =>
+        validatePhilippineMobile(val)
+      ),
+      bindAccessibleFieldValidation(fieldRefs.orderNote, errorRefs.orderNote, (val) =>
+        validateOrderNote(val)
+      ),
+      bindAccessibleFieldValidation(fieldRefs.cashChangeFor, errorRefs.cashChangeFor, (val) =>
+        validateCashChangeFor(
+          val,
+          getFixedPaymentMethod(cartStore.getState().orderType),
+          cartStore.getState().totals.total
+        )
+      )
+    );
 
     const summaryCol = document.createElement("aside");
     summaryCol.className = "co-summary-col";

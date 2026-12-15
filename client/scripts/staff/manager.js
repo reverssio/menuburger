@@ -6,7 +6,14 @@ import {
 } from "/shared/config.js";
 import { ORDER_STATUS_LABELS, getNextStatusForOrder } from "/shared/statusFlow.js";
 import { staffApi } from "/scripts/staff/staff-api.js";
-import { formatTimestamp, initStaffWorkspace, showStaffModal } from "/scripts/staff/staff-shell.js";
+import {
+  buildLockedSettlementModalBody,
+  buildOrderSettledRow,
+  formatCustomerName,
+  formatTimestamp,
+  initStaffWorkspace,
+  showStaffModal
+} from "/scripts/staff/staff-shell.js";
 
 const TABS = [
   { id: "overview", label: "Branch Overview" },
@@ -519,44 +526,7 @@ function openCancelOrderModal(order) {
 }
 
 function openCompleteOrderModal(order) {
-  const wrap = el("div", { style: { display: "grid", gap: "10px" } });
-  const tenderInput = el("input", {
-    id: "mgr-complete-tender",
-    className: "staff-input",
-    type: "number",
-    min: String(order.total_php || 0),
-    step: "1",
-    value: String(order.cash_change_for_php || order.total_php || 0)
-  });
-  const changeLine = el("p", { className: "staff-mono", style: { fontWeight: "800" } });
-  const errBox = el("div");
-
-  function updateChange() {
-    const tendered = Number.parseInt(tenderInput.value, 10);
-    const total = Number(order.total_php || 0);
-    if (!Number.isFinite(tendered) || tendered < total) {
-      changeLine.textContent = `Amount due: ${formatPeso(total)}`;
-    } else {
-      changeLine.textContent = `Change due: ${formatPeso(tendered - total)}`;
-    }
-  }
-  tenderInput.addEventListener("input", updateChange);
-  updateChange();
-
-  wrap.appendChild(
-    el("p", {
-      className: "staff-muted",
-      textContent: `Order ${order.order_number} · ${ORDER_TYPE_LABELS[order.order_type] || order.order_type} · ${PAYMENT_METHOD_LABELS[order.payment_method] || order.payment_method}`
-    })
-  );
-  wrap.appendChild(
-    el("div", { className: "staff-field" }, [
-      el("label", { htmlFor: "mgr-complete-tender", textContent: `Amount Tendered (PHP, Total ${formatPeso(order.total_php)})` }),
-      tenderInput
-    ])
-  );
-  wrap.appendChild(changeLine);
-  wrap.appendChild(errBox);
+  const { wrap, errorBox, lockedTendered, changeDue } = buildLockedSettlementModalBody(order, "mgr-locked-tender");
 
   showStaffModal({
     title: `Complete & Settle ${order.order_number}`,
@@ -564,25 +534,24 @@ function openCompleteOrderModal(order) {
     actions: [
       { label: "Cancel", className: "staff-btn staff-btn--secondary" },
       {
-        label: "Mark Completed",
+        label: "Complete & Settle",
         className: "staff-btn staff-btn--accent",
         onClick: async () => {
-          errBox.textContent = "";
-          const tendered = Number.parseInt(tenderInput.value, 10);
-          if (!Number.isFinite(tendered) || tendered < Number(order.total_php || 0)) {
-            errBox.appendChild(el("div", { className: "staff-alert", textContent: "Amount tendered must be at least the order total." }));
-            return true;
-          }
+          errorBox.textContent = "";
           try {
             await staffApi.advanceOrder(order.id, {
               nextStatus: "completed",
-              amountTenderedPhp: tendered
+              note: "Settled and handed off",
+              amountTenderedPhp: lockedTendered
             });
-            showBanner(`Order ${order.order_number} marked completed.`, true);
+            showBanner(
+              `Order ${order.order_number} settled (${formatPeso(lockedTendered)} tendered, ${formatPeso(changeDue)} change).`,
+              true
+            );
             await loadActiveTab();
             return false;
           } catch (err) {
-            errBox.appendChild(el("div", { className: "staff-alert", textContent: err.message }));
+            errorBox.appendChild(el("div", { className: "staff-alert", textContent: err.message }));
             return true;
           }
         }
@@ -719,7 +688,7 @@ async function renderOrdersTab(panel) {
       actions.appendChild(advBtn);
     }
 
-    if (!isTerminal) {
+    if (order.status === "placed") {
       actions.appendChild(
         el("button", {
           type: "button",
@@ -748,7 +717,7 @@ async function renderOrdersTab(panel) {
           })
         ]),
         el("div", { style: { display: "grid", gap: "3px", fontSize: "0.86rem" } }, [
-          el("div", { style: { fontWeight: "800" }, textContent: `${order.customer_name} · ${order.customer_mobile}` }),
+          el("div", { style: { fontWeight: "800" }, textContent: `${formatCustomerName(order.customer_name)} · ${order.customer_mobile}` }),
           order.order_type === "delivery" && order.delivery_address
             ? el("div", { className: "staff-muted", textContent: `Address: ${order.delivery_address}${order.delivery_landmark ? ` (${order.delivery_landmark})` : ""}` })
             : null,
@@ -766,6 +735,7 @@ async function renderOrdersTab(panel) {
           }),
           el("span", { className: "staff-mono", style: { fontSize: "1.1rem" }, textContent: formatPeso(order.total_php) })
         ]),
+        buildOrderSettledRow(order),
         actions.childNodes.length ? actions : null
       ])
     );
@@ -837,17 +807,23 @@ async function renderMenuTab(panel) {
 
   const rows = filteredItems.map((item) => {
     const bmi = bmiMap[item.id] || { is_available: true, is_sold_out: false, price_override_php: null };
+    const hasVariants = (variantsByItem[item.id] || []).length > 0;
     const availCb = el("input", { type: "checkbox", checked: Boolean(bmi.is_available) });
     const soldCb = el("input", { type: "checkbox", checked: Boolean(bmi.is_sold_out) });
-    const overrideInput = el("input", {
-      className: "staff-input",
-      type: "number",
-      min: "0",
-      step: "1",
-      placeholder: "Use base",
-      style: { inlineSize: "120px", minBlockSize: "38px", paddingInline: "10px" },
-      value: bmi.price_override_php !== null && bmi.price_override_php !== undefined ? String(bmi.price_override_php) : ""
-    });
+    const overrideInput = hasVariants
+      ? null
+      : el("input", {
+          className: "staff-input",
+          type: "number",
+          min: "0",
+          step: "1",
+          placeholder: "Use base",
+          style: { inlineSize: "120px", minBlockSize: "38px", paddingInline: "10px" },
+          value: bmi.price_override_php !== null && bmi.price_override_php !== undefined ? String(bmi.price_override_php) : ""
+        });
+    const overrideCell = hasVariants
+      ? el("span", { className: "staff-mono staff-muted", textContent: "Priced by variant" })
+      : overrideInput;
 
     const saveBtn = el("button", {
       type: "button",
@@ -857,13 +833,16 @@ async function renderMenuTab(panel) {
       onClick: async () => {
         saveBtn.disabled = true;
         try {
-          await staffApi.updateBranchItem({
+          const payload = {
             branchId: state.user.branchId,
             menuItemId: item.id,
             is_available: availCb.checked,
-            is_sold_out: soldCb.checked,
-            price_override_php: overrideInput.value.trim() === "" ? null : Number.parseInt(overrideInput.value, 10)
-          });
+            is_sold_out: soldCb.checked
+          };
+          if (!hasVariants && overrideInput) {
+            payload.price_override_php = overrideInput.value.trim() === "" ? null : Number.parseInt(overrideInput.value, 10);
+          }
+          await staffApi.updateBranchItem(payload);
           showBanner(`Saved branch menu settings for ${item.name}.`, true);
           await loadActiveTab();
         } catch (err) {
@@ -886,7 +865,7 @@ async function renderMenuTab(panel) {
       el("span", { className: "staff-mono", textContent: baseDisplay }),
       el("label", { style: { display: "inline-flex", gap: "6px", alignItems: "center", fontWeight: "700" } }, [availCb, "Available"]),
       el("label", { style: { display: "inline-flex", gap: "6px", alignItems: "center", fontWeight: "700" } }, [soldCb, "Sold Out"]),
-      overrideInput,
+      overrideCell,
       saveBtn
     ];
   });

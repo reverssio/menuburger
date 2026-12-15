@@ -8,7 +8,10 @@ import { ORDER_STATUS_LABELS, canStaffTransition } from "/shared/statusFlow.js";
 import { createIcon } from "/scripts/core/icons.js";
 import { staffApi } from "/scripts/staff/staff-api.js";
 import {
+  buildLockedSettlementModalBody,
+  formatCustomerName,
   formatTimestamp,
+  getOrderPaymentRecord,
   initStaffWorkspace,
   showStaffModal
 } from "/scripts/staff/staff-shell.js";
@@ -65,12 +68,6 @@ const bannerHost = document.getElementById("staff-banner");
 const kpiHost = document.getElementById("staff-kpis");
 const tabsHost = document.getElementById("staff-tabs");
 const panelHost = document.getElementById("staff-panel");
-
-function getPaymentRecord(order) {
-  if (!order || !order.payments) return null;
-  if (Array.isArray(order.payments)) return order.payments[0] || null;
-  return order.payments;
-}
 
 function setBanner(message, type = "ok") {
   state.bannerMessage = message;
@@ -315,7 +312,7 @@ function openCancelModal(order) {
 
   const info = document.createElement("p");
   info.className = "staff-muted";
-  info.textContent = `Cancelling ${order.order_number} (${order.customer_name}) will void payment and restore deducted branch inventory.`;
+  info.textContent = `Cancelling ${order.order_number} (${formatCustomerName(order.customer_name)}) will void payment and restore deducted branch inventory.`;
   wrap.appendChild(info);
 
   const field = document.createElement("div");
@@ -381,132 +378,7 @@ function openCancelModal(order) {
 }
 
 function openSettleModal(order) {
-  const totalDue = Number(order.total_php) || 0;
-  const paymentLabel = PAYMENT_METHOD_LABELS[order.payment_method] || order.payment_method;
-  const defaultTendered =
-    order.cash_change_for_php && Number(order.cash_change_for_php) >= totalDue
-      ? Number(order.cash_change_for_php)
-      : totalDue;
-
-  const wrap = document.createElement("div");
-  wrap.style.display = "grid";
-  wrap.style.gap = "14px";
-
-  const summary = document.createElement("div");
-  summary.style.display = "grid";
-  summary.style.gap = "8px";
-  summary.style.padding = "12px 14px";
-  summary.style.borderRadius = "var(--radius-s)";
-  summary.style.backgroundColor = "var(--cart-well)";
-
-  summary.appendChild(makeLabeledRow("Order", `${order.order_number} · ${order.customer_name}`, { bold: true }));
-  summary.appendChild(
-    makeLabeledRow(
-      "Fulfillment & Payment",
-      `${ORDER_TYPE_LABELS[order.order_type] || order.order_type} · ${paymentLabel}`
-    )
-  );
-  summary.appendChild(makeLabeledRow("Total Due", formatPeso(totalDue), { bold: true, large: true }));
-  if (order.cash_change_for_php) {
-    summary.appendChild(
-      makeLabeledRow("Customer Change Request", `Bill of ${formatPeso(order.cash_change_for_php)}`)
-    );
-  }
-  wrap.appendChild(summary);
-
-  const field = document.createElement("div");
-  field.className = "staff-field";
-
-  const lbl = document.createElement("label");
-  lbl.htmlFor = `settle-tendered-${order.id}`;
-  lbl.textContent = "Amount Tendered (₱)";
-
-  const input = document.createElement("input");
-  input.id = `settle-tendered-${order.id}`;
-  input.type = "number";
-  input.inputMode = "numeric";
-  input.min = String(totalDue);
-  input.step = "1";
-  input.className = "staff-input staff-mono";
-  input.value = String(defaultTendered);
-
-  field.appendChild(lbl);
-  field.appendChild(input);
-  wrap.appendChild(field);
-
-  const quickRow = document.createElement("div");
-  quickRow.style.display = "flex";
-  quickRow.style.flexWrap = "wrap";
-  quickRow.style.gap = "8px";
-
-  const quickCandidates = [totalDue, 500, 1000].filter((val, idx, arr) => val >= totalDue && arr.indexOf(val) === idx);
-  for (const preset of quickCandidates) {
-    const qBtn = document.createElement("button");
-    qBtn.type = "button";
-    qBtn.className = "staff-btn staff-btn--secondary";
-    qBtn.style.minBlockSize = "36px";
-    qBtn.style.paddingInline = "12px";
-    qBtn.style.fontSize = "0.8rem";
-    qBtn.textContent = preset === totalDue ? `Exact (${formatPeso(preset)})` : formatPeso(preset);
-    qBtn.addEventListener("click", () => {
-      input.value = String(preset);
-      updateChangePreview();
-    });
-    quickRow.appendChild(qBtn);
-  }
-  wrap.appendChild(quickRow);
-
-  const changeBox = document.createElement("div");
-  changeBox.style.padding = "12px 14px";
-  changeBox.style.borderRadius = "var(--radius-s)";
-  changeBox.style.display = "flex";
-  changeBox.style.justifyContent = "space-between";
-  changeBox.style.alignItems = "center";
-  changeBox.style.fontWeight = "800";
-
-  const changeLabel = document.createElement("span");
-  const changeValue = document.createElement("span");
-  changeValue.className = "staff-mono";
-  changeValue.style.fontSize = "1.15rem";
-  changeBox.appendChild(changeLabel);
-  changeBox.appendChild(changeValue);
-  wrap.appendChild(changeBox);
-
-  const errorBox = document.createElement("div");
-  wrap.appendChild(errorBox);
-
-  function parseTendered() {
-    const raw = input.value.trim();
-    if (!raw) return Number.NaN;
-    const parsed = Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) ? parsed : Number.NaN;
-  }
-
-  function updateChangePreview() {
-    const tendered = parseTendered();
-    if (!Number.isFinite(tendered)) {
-      changeBox.style.backgroundColor = "var(--cart-error-surface)";
-      changeBox.style.color = "var(--cart-error)";
-      changeLabel.textContent = "Enter amount tendered";
-      changeValue.textContent = "—";
-      return;
-    }
-    const diff = tendered - totalDue;
-    if (diff < 0) {
-      changeBox.style.backgroundColor = "var(--cart-error-surface)";
-      changeBox.style.color = "var(--cart-error)";
-      changeLabel.textContent = "Insufficient amount";
-      changeValue.textContent = `Short by ${formatPeso(Math.abs(diff))}`;
-    } else {
-      changeBox.style.backgroundColor = "var(--cart-success-surface)";
-      changeBox.style.color = "var(--cart-success)";
-      changeLabel.textContent = "Change to Return";
-      changeValue.textContent = formatPeso(diff);
-    }
-  }
-
-  input.addEventListener("input", updateChangePreview);
-  updateChangePreview();
+  const { wrap, errorBox, lockedTendered, changeDue } = buildLockedSettlementModalBody(order, "cashier-locked-tender");
 
   showStaffModal({
     title: `Settle & Complete ${order.order_number}`,
@@ -518,24 +390,14 @@ function openSettleModal(order) {
         className: "staff-btn",
         onClick: async () => {
           errorBox.textContent = "";
-          const amountTenderedPhp = parseTendered();
-          if (!Number.isFinite(amountTenderedPhp) || amountTenderedPhp < totalDue) {
-            const err = document.createElement("div");
-            err.className = "staff-alert";
-            err.textContent = `Amount tendered must be at least ${formatPeso(totalDue)}.`;
-            errorBox.appendChild(err);
-            input.focus();
-            return true;
-          }
           try {
             await staffApi.advanceOrder(order.id, {
               nextStatus: "completed",
               note: "Settled and handed off",
-              amountTenderedPhp
+              amountTenderedPhp: lockedTendered
             });
-            const change = Math.max(0, amountTenderedPhp - totalDue);
             setBanner(
-              `Order ${order.order_number} settled (${formatPeso(amountTenderedPhp)} tendered, ${formatPeso(change)} change).`,
+              `Order ${order.order_number} settled (${formatPeso(lockedTendered)} tendered, ${formatPeso(changeDue)} change).`,
               "ok"
             );
             await loadOrders(false);
@@ -551,9 +413,6 @@ function openSettleModal(order) {
       }
     ]
   });
-
-  input.focus();
-  input.select();
 }
 
 function buildOrderTicket(order) {
@@ -563,7 +422,7 @@ function buildOrderTicket(order) {
     order.status === "ready_for_pickup" ||
     order.status === "ready_for_delivery";
   const isBusy = state.busyOrderIds.has(order.id);
-  const paymentRecord = getPaymentRecord(order);
+  const paymentRecord = getOrderPaymentRecord(order);
 
   const card = document.createElement("article");
   card.className = `staff-ticket${isUrgent ? " staff-ticket--urgent" : ""}`;
@@ -624,7 +483,7 @@ function buildOrderTicket(order) {
   customerLine.style.fontSize = "0.94rem";
 
   const custName = document.createElement("span");
-  custName.textContent = order.customer_name;
+  custName.textContent = formatCustomerName(order.customer_name);
 
   const custMobile = document.createElement("span");
   custMobile.className = "staff-mono";

@@ -17,6 +17,151 @@ const HAS_LETTER_RE = /\p{L}/u;
 const PH_LOCAL_MOBILE_RE = /^09\d{9}$/;
 const PH_INTL_MOBILE_RE = /^\+639\d{9}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const THEME_PREFS = ["default", "liquid-glass", "dark"];
+const NAME_PARTICLES = new Set([
+  "de",
+  "del",
+  "dela",
+  "la",
+  "las",
+  "los",
+  "da",
+  "dos",
+  "das",
+  "van",
+  "von",
+  "der",
+  "den",
+  "y"
+]);
+const NAME_ROMANS = new Set(["ii", "iii", "iv", "vi", "vii", "viii"]);
+
+function capitalizeNameAtom(atom) {
+  if (!atom) return "";
+  const chars = Array.from(atom);
+  return chars[0].toUpperCase() + chars.slice(1).join("").toLowerCase();
+}
+
+export function formatCustomerName(raw, { preserveTrailingSpace = false } = {}) {
+  if (typeof raw !== "string") return "";
+  const hasTrailingSpace = preserveTrailingSpace && /\s$/.test(raw);
+  const clean = raw.trim().replace(/\s+/g, " ");
+  if (!clean) return "";
+
+  const words = clean.split(" ");
+  const out = words.map((word, idx) => {
+    const lower = word.toLowerCase();
+    if (idx > 0 && NAME_PARTICLES.has(lower)) {
+      return lower;
+    }
+    if (idx > 0 && NAME_ROMANS.has(lower)) {
+      return word.toUpperCase();
+    }
+    if (idx > 0 && (lower === "jr" || lower === "jr.")) {
+      return word.endsWith(".") ? "Jr." : "Jr";
+    }
+    if (idx > 0 && (lower === "sr" || lower === "sr.")) {
+      return word.endsWith(".") ? "Sr." : "Sr";
+    }
+    return word
+      .split("-")
+      .map((seg) =>
+        seg
+          .replace(/\u2019/g, "'")
+          .split("'")
+          .map(capitalizeNameAtom)
+          .join("'")
+      )
+      .join("-");
+  });
+
+  let formatted = out.join(" ").slice(0, 80);
+  if (hasTrailingSpace && formatted.length < 80) {
+    formatted += " ";
+  }
+  return formatted;
+}
+
+function mapCaretPosition(raw, formatted, rawPos) {
+  if (typeof rawPos !== "number" || rawPos <= 0) return 0;
+  const before = raw.slice(0, rawPos);
+  const nonSpaceBefore = before.replace(/\s+/g, "").length;
+  if (nonSpaceBefore === 0) return 0;
+  const endedWithSpace = /\s$/.test(before);
+  let seen = 0;
+  for (let i = 0; i < formatted.length; i += 1) {
+    if (!/\s/.test(formatted[i])) {
+      seen += 1;
+      if (seen === nonSpaceBefore) {
+        let pos = i + 1;
+        if (endedWithSpace && pos < formatted.length && /\s/.test(formatted[pos])) {
+          pos += 1;
+        }
+        return pos;
+      }
+    }
+  }
+  return formatted.length;
+}
+
+export function attachAutoCapitalizeNameInput(inputEl) {
+  if (!inputEl || typeof inputEl.addEventListener !== "function") {
+    return () => {};
+  }
+  let isComposing = false;
+
+  const applyFormatting = (preserveTrailingSpace) => {
+    const raw = inputEl.value;
+    const next = formatCustomerName(raw, { preserveTrailingSpace });
+    if (next === raw) return;
+    const selStart = inputEl.selectionStart;
+    const selEnd = inputEl.selectionEnd;
+    const hasSelection = typeof selStart === "number" && typeof selEnd === "number";
+    inputEl.value = next;
+    if (
+      preserveTrailingSpace &&
+      hasSelection &&
+      typeof document !== "undefined" &&
+      document.activeElement === inputEl &&
+      typeof inputEl.setSelectionRange === "function"
+    ) {
+      const nextStart = mapCaretPosition(raw, next, selStart);
+      const nextEnd = selEnd === selStart ? nextStart : mapCaretPosition(raw, next, selEnd);
+      inputEl.setSelectionRange(nextStart, nextEnd);
+    }
+  };
+
+  const onCompositionStart = () => {
+    isComposing = true;
+  };
+
+  const onCompositionEnd = () => {
+    isComposing = false;
+    applyFormatting(true);
+  };
+
+  const onInput = (e) => {
+    if (isComposing || e?.isComposing) return;
+    applyFormatting(true);
+  };
+
+  const onBlur = () => {
+    isComposing = false;
+    applyFormatting(false);
+  };
+
+  inputEl.addEventListener("compositionstart", onCompositionStart);
+  inputEl.addEventListener("compositionend", onCompositionEnd);
+  inputEl.addEventListener("input", onInput);
+  inputEl.addEventListener("blur", onBlur);
+
+  return () => {
+    inputEl.removeEventListener("compositionstart", onCompositionStart);
+    inputEl.removeEventListener("compositionend", onCompositionEnd);
+    inputEl.removeEventListener("input", onInput);
+    inputEl.removeEventListener("blur", onBlur);
+  };
+}
 
 export function validateEmail(raw) {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
@@ -28,8 +173,8 @@ export function validateEmail(raw) {
 }
 
 export function validateCustomerName(raw) {
-  const value = typeof raw === "string" ? raw.trim() : "";
-  if (!value) return { valid: false, value, error: "Enter your name." };
+  const value = formatCustomerName(raw);
+  if (!value) return { valid: false, value: "", error: "Enter your name." };
   if (value.length < 2) return { valid: false, value, error: "Name must be at least 2 characters." };
   if (value.length > 40) return { valid: false, value, error: "Name must be 40 characters or fewer." };
   if (!NAME_ALLOWED_RE.test(value) || !HAS_LETTER_RE.test(value)) {
@@ -270,8 +415,30 @@ export function validateCustomerProfile(input = {}) {
     }
   }
 
+  if (input.themePref !== undefined) {
+    const raw = String(input.themePref || "").trim().toLowerCase();
+    if (!THEME_PREFS.includes(raw)) {
+      errors.themePref = "Choose a valid theme preference.";
+    } else {
+      out.themePref = raw;
+    }
+  }
+
   const firstErrorField = Object.keys(errors)[0] || null;
   return { valid: !firstErrorField, firstErrorField, errors, normalized: out };
+}
+
+export function evaluatePasswordStrength(pw) {
+  const val = typeof pw === "string" ? pw : "";
+  const lengthOk = val.length >= PASSWORD_MIN_LENGTH;
+  const withinByteLimit = new TextEncoder().encode(val).length <= 72;
+  const noSpaces = val.length > 0 && !/\s/.test(val);
+  const hasUpper = /[A-Z]/.test(val);
+  const hasLower = /[a-z]/.test(val);
+  const hasDigit = /\d/.test(val);
+  const hasSymbol = /[^A-Za-z0-9]/.test(val);
+  const valid = lengthOk && withinByteLimit && noSpaces && hasUpper && hasLower && hasDigit && hasSymbol;
+  return { valid, lengthOk, hasUpper, hasLower, hasDigit, hasSymbol };
 }
 
 export function validatePasswordPolicy(password) {

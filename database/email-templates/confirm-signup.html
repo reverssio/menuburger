@@ -29,12 +29,12 @@
             <td style="padding:28px 28px 24px 28px;">
               <h1 style="margin:0 0 12px 0;font-size:24px;font-weight:800;line-height:1.2;color:#2a1205;letter-spacing:-0.02em;">Confirm your email address</h1>
               <p style="margin:0 0 16px 0;font-size:15px;line-height:1.6;color:#2a1205;">
-                Welcome to MenuBurger! Tap the button below to verify <strong>{{ .Email }}</strong> and activate your customer account so you can order across our Tunasan and Bi&ntilde;an branches, keep your cart synced, and track orders live.
+                Welcome to MenuBurger! Confirm <strong>{{ .Email }}</strong> to finish setting up your account for orders at our Tunasan and Bi&ntilde;an branches.
               </p>
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0;">
                 <tr>
                   <td align="center" bgcolor="#ffe538" style="background-color:#ffe538;border:2px solid #2a1205;border-radius:12px;">
-                    <a href="{{ .ConfirmationURL }}" target="_blank" style="display:inline-block;padding:14px 28px;font-size:15px;font-weight:800;color:#2a1205;text-decoration:none;letter-spacing:0.01em;">Confirm Email Address</a>
+                    <a href="{{ .ConfirmationURL }}" target="_blank" style="display:inline-block;padding:14px 28px;font-size:15px;font-weight:800;color:#2a1205;text-decoration:none;letter-spacing:0.01em;">Confirm Email</a>
                   </td>
                 </tr>
               </table>
@@ -42,13 +42,13 @@
                 <tr>
                   <td style="padding:14px 16px;">
                     <div style="font-size:12px;font-weight:700;color:#6d3400;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px;">Button not working?</div>
-                    <div style="font-size:12px;line-height:1.5;color:#5e3c20;margin-bottom:6px;">Copy and paste this confirmation link into your browser:</div>
+                    <div style="font-size:12px;line-height:1.5;color:#5e3c20;margin-bottom:6px;">Or paste this link into your browser:</div>
                     <div style="font-family:'Courier New',Courier,monospace;font-size:12px;line-height:1.45;color:#2a1205;word-break:break-all;">{{ .ConfirmationURL }}</div>
                   </td>
                 </tr>
               </table>
               <p style="margin:0;font-size:13px;line-height:1.55;color:#5e3c20;">
-                If you did not create a MenuBurger account with this email address, you can safely ignore this message and no account will be activated.
+                If you didn't sign up for MenuBurger, ignore this email. No account will be created.
               </p>
             </td>
           </tr>

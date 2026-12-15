@@ -7,12 +7,12 @@ import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../ut
 async function auditStaffAction(req, auth, eventType, targetTable, targetId, details = {}, branchId = null) {
   await rpc("server_record_staff_audit", {
     p_server_secret: SESSION_SECRET,
-    p_actor_user_id: auth.user.id,
+    p_actor_id: auth.user.id,
     p_actor_role: auth.user.roleCode,
     p_branch_id: branchId || auth.user.branchId || null,
     p_event_type: eventType,
-    p_target_table: targetTable,
-    p_target_id: String(targetId || ""),
+    p_entity_type: targetTable,
+    p_entity_id: String(targetId || ""),
     p_details: details,
     p_ip: getClientIp(req)
   });
@@ -120,6 +120,17 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
       if (body.price_override_php === null || body.price_override_php === "") {
         updates.price_override_php = null;
       } else {
+        const varCheck = await select(
+          "menu_item_variants",
+          `select=id&menu_item_id=eq.${encodeURIComponent(menuItemId)}&limit=1`,
+          auth.token
+        );
+        if (varCheck.ok && Array.isArray(varCheck.data) && varCheck.data.length > 0) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: "Variant-priced items do not use a single override price."
+          });
+        }
         const p = Number.parseInt(String(body.price_override_php), 10);
         if (!Number.isFinite(p) || p < 0 || p > 100000) return sendJson(res, 400, { ok: false, error: "Invalid branch override price." });
         updates.price_override_php = p;
@@ -234,8 +245,10 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
 
     if (method === "DELETE") {
       const deleted = await remove("discounts", `id=eq.${id}`, auth.token);
-      if (!deleted.ok) return sendJson(res, 400, { ok: false, error: "Could not delete discount." });
-      await auditStaffAction(req, auth, "discount_deleted", "discounts", id, {});
+      if (!deleted.ok || !Array.isArray(deleted.data) || deleted.data.length === 0) {
+        return sendJson(res, 404, { ok: false, error: "Discount not found or not permitted for your branch." });
+      }
+      await auditStaffAction(req, auth, "discount_deleted", "discounts", id, {}, deleted.data[0]?.branch_id || null);
       return sendJson(res, 200, { ok: true });
     }
     const body = await readJsonBody(req);

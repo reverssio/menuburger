@@ -4,7 +4,7 @@ import { getCartStore } from "../core/cart-store.js";
 import { attachStageParallax, isReducedMotion } from "../core/motion.js";
 import { initCustomerRouter, registerPageController } from "../core/router-barba.js";
 import { registerLenis } from "../core/scroll-lock.js";
-import { createProductStage, disposeStageCleanups, mountOfflineBanner } from "../core/ui-shell.js";
+import { createProductStage, disposeStageCleanups, mountOfflineBanner, showToast } from "../core/ui-shell.js";
 import SplitText from "../../vendor/SplitText.js";
 import {
   appState,
@@ -14,6 +14,7 @@ import {
   resetState
 } from "./burger3d.js";
 import { BRAND, LAYERS, PIECE_ORDER, TOTAL_CALORIES } from "./content.js";
+import { mountLandingGreeting } from "./greeting.js";
 import { initLoader } from "./loader.js";
 
 const themes = {
@@ -197,6 +198,7 @@ export function mountLanding(container) {
   document.documentElement.style.setProperty("--nav-bg", themes.intro.bg);
 
   cleanups.push(mountOfflineBanner());
+  cleanups.push(mountLandingGreeting(root));
   hydrateContent(root);
 
   let disposed = false;
@@ -651,6 +653,147 @@ export function mountLanding(container) {
   cleanups.push(cartStore.subscribe(syncCartUI));
   syncCartUI(cartStore.getState());
 
+  const filmSection = root.querySelector("#film");
+  const filmTitleEl = filmSection?.querySelector(".film__title");
+  const filmTitleSplit = filmTitleEl ? SplitText.create(filmTitleEl, { type: "words", mask: "words" }) : null;
+
+  if (filmSection) {
+    ScrollTrigger.create({
+      trigger: filmSection,
+      start: "top 65%",
+      end: "bottom 35%",
+      onToggle: (e) => {
+        if (e.isActive) {
+          appState.p.order = 1;
+          switchTheme(root, themes.intro, "N°04 · Reel");
+        }
+      },
+      onLeaveBack: () => switchTheme(root, themes.intro, "N°04 Order")
+    });
+
+    if (filmTitleSplit) {
+      gsap.from(filmTitleSplit.words, {
+        yPercent: 112,
+        duration: isReduced ? 0.01 : 0.9,
+        stagger: isReduced ? 0 : 0.05,
+        ease: "expo.out",
+        scrollTrigger: {
+          trigger: filmSection,
+          start: "top 75%",
+          once: true
+        }
+      });
+    }
+
+    gsap.from(filmSection.querySelectorAll("[data-fade]"), {
+      autoAlpha: 0,
+      y: 22,
+      duration: isReduced ? 0.01 : 0.75,
+      stagger: isReduced ? 0 : 0.07,
+      ease: "expo.out",
+      scrollTrigger: {
+        trigger: filmSection,
+        start: "top 86%",
+        once: true
+      }
+    });
+
+    const videoEl = filmSection.querySelector("#mb-launch-video");
+    const playBtn = filmSection.querySelector("#mb-film-play");
+    const shareBtn = filmSection.querySelector("#mb-film-share");
+    const filmNoteEl = filmSection.querySelector("#mb-film-note");
+    const isSaveData = Boolean(navigator.connection && navigator.connection.saveData);
+
+    if (filmNoteEl) {
+      if (isSaveData) {
+        filmNoteEl.textContent = "Data saver is on · 20-second clip (under 1 MB) — tap play when ready";
+      } else if (isReduced) {
+        filmNoteEl.textContent = "Reduced motion is on · 20-second clip (under 1 MB) — tap play when ready";
+      }
+    }
+
+    if (videoEl) {
+      videoEl.preload = "none";
+      const syncPlayOverlay = () => {
+        if (!playBtn) return;
+        const isPlaying = !videoEl.paused && !videoEl.ended;
+        playBtn.classList.toggle("is-hidden", isPlaying);
+        playBtn.setAttribute("aria-hidden", isPlaying ? "true" : "false");
+        playBtn.tabIndex = isPlaying ? -1 : 0;
+      };
+      syncPlayOverlay();
+      addListener(videoEl, "play", syncPlayOverlay);
+      addListener(videoEl, "playing", syncPlayOverlay);
+      addListener(videoEl, "pause", syncPlayOverlay);
+      addListener(videoEl, "ended", syncPlayOverlay);
+      if (playBtn) {
+        addListener(playBtn, "click", () => {
+          const playResult = videoEl.play();
+          if (playResult && typeof playResult.catch === "function") {
+            playResult.catch(() => {
+              syncPlayOverlay();
+            });
+          }
+        });
+      }
+      cleanups.push(() => {
+        try {
+          videoEl.pause();
+        } catch {}
+      });
+    }
+
+    if (shareBtn) {
+      const copyFallback = (text) => {
+        const helper = document.createElement("textarea");
+        helper.value = text;
+        helper.setAttribute("readonly", "");
+        helper.style.position = "fixed";
+        helper.style.insetBlockStart = "-9999px";
+        document.body.appendChild(helper);
+        helper.select();
+        let copied = false;
+        try {
+          copied = document.execCommand("copy");
+        } catch {
+          copied = false;
+        }
+        helper.remove();
+        return copied;
+      };
+
+      addListener(shareBtn, "click", async () => {
+        const shareUrl = new URL("/#film", window.location.origin).href;
+        const sharePayload = {
+          title: "MenuBurger",
+          text: "Watch MenuBurger's 20-second tour from grill to bag.",
+          url: shareUrl
+        };
+        if (typeof navigator.share === "function") {
+          try {
+            await navigator.share(sharePayload);
+            return;
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+          }
+        }
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          try {
+            await navigator.clipboard.writeText(shareUrl);
+            copied = true;
+          } catch {
+            copied = false;
+          }
+        }
+        if (!copied) {
+          copied = copyFallback(shareUrl);
+        }
+        showToast(copied ? "Link copied to clipboard." : "Copy the page link from your address bar.");
+      });
+    }
+  }
+
   ScrollTrigger.create({
     trigger: root.querySelector("#finale"),
     start: "top bottom",
@@ -665,7 +808,9 @@ export function mountLanding(container) {
     start: "top 70%",
     end: "+=999999",
     onToggle: (e) =>
-      e.isActive ? switchTheme(root, themes.finale, `N°05 ${BRAND.name}`) : switchTheme(root, themes.intro, "N°04 Order")
+      e.isActive
+        ? switchTheme(root, themes.finale, `N°05 ${BRAND.name}`)
+        : switchTheme(root, themes.intro, filmSection ? "N°04 · Reel" : "N°04 Order")
   });
 
   ScrollTrigger.create({
@@ -804,7 +949,7 @@ export function mountLanding(container) {
     gsap.ticker.remove(tickerCallback);
     ScrollTrigger.removeEventListener("refresh", updateFinaleChars);
     ScrollTrigger.getAll().forEach((t) => t.kill());
-    const splits = [heroSplit, anatomyTitleSplit, ...layerTitleSplits, spinStatementSplit, orderTitleSplit];
+    const splits = [heroSplit, anatomyTitleSplit, ...layerTitleSplits, spinStatementSplit, orderTitleSplit, filmTitleSplit];
     for (const sp of splits) {
       if (sp && typeof sp.revert === "function") {
         try {

@@ -4,6 +4,7 @@ import { requireStaff } from "../middleware/auth.js";
 import { getClientIp } from "../middleware/rateLimit.js";
 import { applySecurityHeaders } from "../middleware/securityHeaders.js";
 import { escapeCsvCell, isValidSlugId, sendJson } from "../utils/http.js";
+import { formatCustomerName } from "../../shared/validation.js";
 
 export async function handleStaffReportRoutes(req, res, urlObj) {
   const { pathname, searchParams } = urlObj;
@@ -13,7 +14,9 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "branch_manager", "accountant"] });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const rawBranch = !auth.user.branchId ? (searchParams.get("branchId") || "").trim() : "";
+    const rawBranch = !auth.user.branchId
+      ? (searchParams.get("branchId") || searchParams.get("branch") || "").trim()
+      : "";
     if (rawBranch && !isValidSlugId(rawBranch)) {
       return sendJson(res, 400, { ok: false, error: "Invalid branchId filter." });
     }
@@ -120,7 +123,9 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
     const auth = await requireStaff(req, { roles: ["administrator", "branch_manager", "accountant"] });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const rawBranch = !auth.user.branchId ? (searchParams.get("branchId") || "").trim() : "";
+    const rawBranch = !auth.user.branchId
+      ? (searchParams.get("branchId") || searchParams.get("branch") || "").trim()
+      : "";
     if (rawBranch && !isValidSlugId(rawBranch)) {
       return sendJson(res, 400, { ok: false, error: "Invalid branchId filter." });
     }
@@ -134,12 +139,12 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
 
     await rpc("server_record_staff_audit", {
       p_server_secret: SESSION_SECRET,
-      p_actor_user_id: auth.user.id,
+      p_actor_id: auth.user.id,
       p_actor_role: auth.user.roleCode,
       p_branch_id: branchParam || auth.user.branchId || null,
       p_event_type: "sales_report_exported",
-      p_target_table: "orders",
-      p_target_id: branchParam || "all",
+      p_entity_type: "orders",
+      p_entity_id: branchParam || "all",
       p_details: { rowCount: (ordersRes.data || []).length },
       p_ip: getClientIp(req)
     });
@@ -169,7 +174,7 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
           o.order_type,
           o.payment_method,
           o.status,
-          o.customer_name,
+          formatCustomerName(o.customer_name || ""),
           o.subtotal_php,
           o.delivery_fee_php,
           o.discount_type || "",

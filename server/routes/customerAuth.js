@@ -1,38 +1,48 @@
+import crypto from "node:crypto";
 import { SESSION_SECRET, SUPABASE_URL, getTrustedOrigin } from "../config/env.js";
 import {
   authGetSettings,
   authGetUser,
   authRecoverPassword,
   authResendVerification,
+  authSendEmailOtp,
   authSignIn,
   authSignOut,
   authSignUp,
+  authVerifyEmailOtp,
   authVerifyOtp,
   insert,
   patch,
   rpc,
   select
 } from "../db/supabase.js";
-import { generateRandomToken } from "../middleware/auth.js";
+import { generateRandomToken, hashSessionToken } from "../middleware/auth.js";
 import {
+  buildMfaChallengeCookie,
+  buildMfaPendingTokensCookie,
   buildOAuthStateCookie,
   buildRecoveryCookie,
   clearCustomerSessionCookie,
+  clearMfaChallengeCookie,
+  clearMfaPendingTokensCookie,
   clearRecoveryCookie,
   getActiveCustomerSession,
   issueCustomerSession,
+  readMfaChallengeCookie,
+  readMfaPendingTokensCookie,
   readRecoveryCookie,
   requireCustomer
 } from "../middleware/customerAuth.js";
 import { applySecurityHeaders } from "../middleware/securityHeaders.js";
 import { consumeRateLimit, getClientIp } from "../middleware/rateLimit.js";
-import { enforceMinDelay, readJsonBody, sendJson } from "../utils/http.js";
+import { enforceMinDelay, logServerEvent, readJsonBody, sendJson } from "../utils/http.js";
 import { normalizeCustomerOrder, handlePlaceCustomerOrder } from "./public.js";
 import {
   ORDER_TYPES,
   ORDER_TYPE_PICKUP
 } from "../../shared/config.js";
 import {
+  formatCustomerName,
   validateCustomerName,
   validateCustomerProfile,
   validateEmail,
@@ -40,11 +50,11 @@ import {
   validatePhilippineMobile
 } from "../../shared/validation.js";
 
-function mapCustomerRow(row, emailVerified = true) {
+function mapCustomerRow(row, emailVerified = true, extra = {}) {
   if (!row || typeof row !== "object") return null;
-  return {
+  const mapped = {
     id: row.id,
-    fullName: row.full_name || "",
+    fullName: formatCustomerName(row.full_name || ""),
     email: row.email || "",
     contactNumber: row.contact_number || "",
     defaultDeliveryAddress: row.default_delivery_address || null,
@@ -52,8 +62,316 @@ function mapCustomerRow(row, emailVerified = true) {
     preferredBranchId: row.preferred_branch_id || null,
     preferredServiceMode: row.preferred_service_mode || ORDER_TYPE_PICKUP,
     reducedMotionPref: row.reduced_motion_pref || "system",
+    themePref: row.theme_pref || "default",
     emailVerified: Boolean(emailVerified),
+    twoFactorEnabled: Boolean(extra.twoFactorEnabled),
     createdAt: row.created_at || null
+  };
+  if (typeof extra.recoveryCodesRemaining === "number") {
+    mapped.recoveryCodesRemaining = extra.recoveryCodesRemaining;
+  }
+  return mapped;
+}
+
+const RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MFA_CHALLENGE_TTL_SEC = 600;
+const MFA_RESEND_COOLDOWN_SEC = 60;
+
+function normalizeRecoveryCode(rawCode) {
+  return String(rawCode || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+}
+
+function hashRecoveryCode(customerId, rawCode) {
+  const normalized = normalizeRecoveryCode(rawCode);
+  return crypto.createHmac("sha256", SESSION_SECRET).update(`recovery:${customerId}:${normalized}`).digest("hex");
+}
+
+function generateRecoveryCodes(count = 8) {
+  const codes = [];
+  const seen = new Set();
+  while (codes.length < count) {
+    const buf = crypto.randomBytes(8);
+    let raw = "";
+    for (let i = 0; i < 8; i += 1) {
+      raw += RECOVERY_ALPHABET[buf[i] % RECOVERY_ALPHABET.length];
+    }
+    const formatted = `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+    if (!seen.has(formatted)) {
+      seen.add(formatted);
+      codes.push(formatted);
+    }
+  }
+  return codes;
+}
+
+function maskEmail(email) {
+  const raw = String(email || "").trim();
+  const at = raw.indexOf("@");
+  if (at <= 0) return "***";
+  const local = raw.slice(0, at);
+  const domain = raw.slice(at + 1);
+  const prefix = local.length <= 1 ? local : local.slice(0, 2);
+  return `${prefix}***@${domain}`;
+}
+
+async function fetchHydratedCustomer({
+  customerId,
+  accessToken,
+  fallbackEmail = "",
+  fallbackFullName = "",
+  fallbackContactNumber = "",
+  emailVerified = true,
+  twoFactorEnabled = false,
+  recoveryCodesRemaining = undefined
+}) {
+  const profileRes = await select("customers", "select=*&limit=1", accessToken);
+  if (profileRes.ok && Array.isArray(profileRes.data) && profileRes.data[0]) {
+    return mapCustomerRow(profileRes.data[0], emailVerified, {
+      twoFactorEnabled,
+      recoveryCodesRemaining
+    });
+  }
+  const fallback = {
+    id: customerId,
+    fullName: formatCustomerName(fallbackFullName || "Customer"),
+    email: fallbackEmail,
+    contactNumber: fallbackContactNumber || "",
+    defaultDeliveryAddress: null,
+    defaultDeliveryLandmark: null,
+    preferredBranchId: null,
+    preferredServiceMode: ORDER_TYPE_PICKUP,
+    reducedMotionPref: "system",
+    themePref: "default",
+    emailVerified: Boolean(emailVerified),
+    twoFactorEnabled: Boolean(twoFactorEnabled)
+  };
+  if (typeof recoveryCodesRemaining === "number") {
+    fallback.recoveryCodesRemaining = recoveryCodesRemaining;
+  }
+  return fallback;
+}
+
+async function sendOtpEmailOrError(email, req) {
+  const otpRes = await authSendEmailOtp(email);
+  if (otpRes.ok) {
+    return { ok: true };
+  }
+  const errCode = String(otpRes.data?.error_code || "").toLowerCase();
+  const errMsg = String(otpRes.data?.msg || otpRes.data?.error_description || otpRes.data?.message || "");
+  const isRateLimited =
+    otpRes.status === 429 ||
+    errCode.includes("rate_limit") ||
+    /rate\s*limit|too many|wait.*seconds|security purposes/i.test(errMsg);
+  logServerEvent("warn", "mfa_otp_send_failed", { status: otpRes.status, rateLimited: isRateLimited }, req);
+  if (isRateLimited) {
+    return {
+      ok: false,
+      status: 429,
+      reason: "rate-limited",
+      error: "Verification email limit reached. Wait a minute and try again."
+    };
+  }
+  return {
+    ok: false,
+    status: 503,
+    reason: "otp-send-failed",
+    error: "Could not send a verification code right now. Try again shortly."
+  };
+}
+
+function mapChallengeInvalidReason(reason) {
+  if (reason === "expired") {
+    return { reason: "expired", error: "This verification code has expired. Request a new code." };
+  }
+  if (reason === "max-attempts") {
+    return { reason: "max-attempts", error: "Too many incorrect attempts. Start verification again." };
+  }
+  return { reason: "invalid", error: "Verification session is no longer valid. Start again." };
+}
+
+function mapOtpFailureResponse(failRes, defaultMessage) {
+  const locked = Boolean(failRes?.data?.locked);
+  const remainingAttempts = Number(failRes?.data?.remaining ?? 0);
+  if (locked) {
+    return {
+      locked: true,
+      remainingAttempts: 0,
+      reason: "max-attempts",
+      error: "Too many incorrect attempts. Start verification again."
+    };
+  }
+  return {
+    locked: false,
+    remainingAttempts,
+    reason: "invalid-code",
+    error:
+      remainingAttempts > 0
+        ? `${defaultMessage} ${remainingAttempts} ${remainingAttempts === 1 ? "attempt" : "attempts"} left.`
+        : defaultMessage
+  };
+}
+
+function clearMfaCookies(req, includePending = true) {
+  const cookies = [clearMfaChallengeCookie(req)];
+  if (includePending) cookies.push(clearMfaPendingTokensCookie(req));
+  return cookies;
+}
+
+function sendRateLimitRejection(res, limit, busyMsg, limitMsg) {
+  return sendJson(
+    res,
+    limit.status,
+    {
+      ok: false,
+      reason: "rate-limited",
+      error: limit.status === 503 ? busyMsg : limitMsg
+    },
+    { "Retry-After": String(limit.retryAfterSec) }
+  );
+}
+
+async function startMfaEmailChallenge({ req, res, customerId, email, purpose, ip }) {
+  const otpSend = await sendOtpEmailOrError(email, req);
+  if (!otpSend.ok) {
+    sendJson(res, otpSend.status, {
+      ok: false,
+      reason: otpSend.reason,
+      error: otpSend.error
+    });
+    return null;
+  }
+
+  const rawChallenge = generateRandomToken(32);
+  const tokenHash = hashSessionToken(rawChallenge);
+  const chRes = await rpc("customer_mfa_challenge_create", {
+    p_server_secret: SESSION_SECRET,
+    p_customer_id: customerId,
+    p_token_hash: tokenHash,
+    p_purpose: purpose,
+    p_ttl_seconds: MFA_CHALLENGE_TTL_SEC,
+    p_ip: ip
+  });
+  if (!chRes.ok || !chRes.data?.ok) {
+    sendJson(res, 502, { ok: false, error: "Could not start two-factor verification." });
+    return null;
+  }
+  return rawChallenge;
+}
+
+async function verifyEmailOtpChallenge({
+  req,
+  res,
+  purpose,
+  code,
+  expectedCustomerId = null,
+  eventType,
+  clearPendingOnFail = false,
+  missingChallengeMsg,
+  fieldName = null
+}) {
+  const rawChallenge = readMfaChallengeCookie(req);
+  if (!rawChallenge || rawChallenge.length < 32) {
+    sendJson(res, 401, { ok: false, reason: "mfa-required", error: missingChallengeMsg });
+    return null;
+  }
+
+  if (!/^\d{6}$/.test(code)) {
+    const errPayload = {
+      ok: false,
+      reason: "validation-error",
+      error: "Enter the 6-digit verification code from your email."
+    };
+    if (fieldName) errPayload.field = fieldName;
+    sendJson(res, 400, errPayload);
+    return null;
+  }
+
+  const tokenHash = hashSessionToken(rawChallenge);
+  const chRes = await rpc("customer_mfa_challenge_get", {
+    p_server_secret: SESSION_SECRET,
+    p_token_hash: tokenHash,
+    p_purpose: purpose
+  });
+  if (!chRes.ok) {
+    sendJson(res, 502, { ok: false, error: "Verification service unavailable." });
+    return null;
+  }
+  if (!chRes.data?.ok || (expectedCustomerId && chRes.data.customerId !== expectedCustomerId)) {
+    const mapped = mapChallengeInvalidReason(chRes.data?.reason);
+    sendJson(
+      res,
+      401,
+      { ok: false, reason: mapped.reason, error: mapped.error },
+      { "Set-Cookie": clearMfaCookies(req, clearPendingOnFail) }
+    );
+    return null;
+  }
+
+  const ch = chRes.data;
+  const ip = getClientIp(req);
+  const verifyRes = await authVerifyEmailOtp({ email: ch.email, token: code });
+  if (!verifyRes.ok || !verifyRes.data?.access_token) {
+    if (verifyRes.status === 0 || verifyRes.status >= 500) {
+      sendJson(res, 503, { ok: false, error: "Verification service unavailable. Try again shortly." });
+      return null;
+    }
+    const failRes = await rpc("customer_mfa_challenge_record_failure", {
+      p_server_secret: SESSION_SECRET,
+      p_token_hash: tokenHash,
+      p_ip: ip
+    });
+    const failure = mapOtpFailureResponse(failRes, "Incorrect or expired code.");
+    const headers = failure.locked ? { "Set-Cookie": clearMfaCookies(req, clearPendingOnFail) } : {};
+    const payload = fieldName ? { ok: false, field: fieldName, ...failure } : { ok: false, ...failure };
+    sendJson(res, 401, payload, headers);
+    return null;
+  }
+
+  if (verifyRes.data.user?.id && verifyRes.data.user.id !== ch.customerId) {
+    sendJson(
+      res,
+      401,
+      { ok: false, reason: "invalid", error: "Verification failed. Sign in again." },
+      { "Set-Cookie": clearMfaCookies(req, clearPendingOnFail) }
+    );
+    return null;
+  }
+
+  const consumeRes = await rpc("customer_mfa_challenge_consume", {
+    p_server_secret: SESSION_SECRET,
+    p_token_hash: tokenHash,
+    p_ip: ip,
+    p_event_type: eventType
+  });
+  if (!consumeRes.ok || !consumeRes.data?.ok) {
+    sendJson(
+      res,
+      401,
+      { ok: false, reason: "invalid", error: "Verification session is no longer valid. Start again." },
+      { "Set-Cookie": clearMfaCookies(req, clearPendingOnFail) }
+    );
+    return null;
+  }
+
+  return { challenge: ch, authData: verifyRes.data, ip };
+}
+
+function buildEmailExistsConflict(preData) {
+  const isOAuthOnly =
+    Boolean(preData?.found) &&
+    preData?.hasPassword === false &&
+    Array.isArray(preData?.providers) &&
+    preData.providers.some((p) => p !== "email");
+  return {
+    ok: false,
+    reason: "email-exists",
+    canResetPassword: true,
+    error: isOAuthOnly
+      ? "An account with this email already exists. Sign in with your provider, or reset your password."
+      : "An account with this email already exists. Sign in, or reset your password if you forgot it."
   };
 }
 
@@ -118,7 +436,11 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     }
     return sendJson(res, 200, {
       authenticated: true,
-      customer: ctx.customer,
+      customer: {
+        ...ctx.customer,
+        fullName: formatCustomerName(ctx.customer.fullName || ""),
+        themePref: ctx.customer.themePref || "default"
+      },
       csrfToken: ctx.session.csrfToken
     });
   }
@@ -167,9 +489,6 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       });
     }
 
-    const genericSignupMessage =
-      "Check your email inbox to continue creating your account. If an account already exists for this email, sign in instead.";
-
     const pre = await rpc("customer_auth_precheck", {
       p_server_secret: SESSION_SECRET,
       p_email: emailRes.value
@@ -177,23 +496,30 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     if (!pre.ok) {
       return sendJson(res, 502, { ok: false, error: "Authentication service unavailable." });
     }
-    if (pre.data?.blocked === "staff" || pre.data?.found) {
+    if (pre.data?.found && pre.data?.emailConfirmed === false) {
       await enforceMinDelay(startedAt);
-      return sendJson(res, 200, {
-        ok: true,
-        authenticated: false,
-        needsVerification: true,
-        message: genericSignupMessage
+      return sendJson(res, 409, {
+        ok: false,
+        reason: "email-exists-unverified",
+        canResendVerification: true,
+        canResetPassword: true,
+        email: emailRes.value,
+        error: "An account with this email already exists, but the email isn't verified yet. Resend the verification email or reset your password."
       });
     }
+    if (pre.data?.blocked === "staff" || pre.data?.found) {
+      await enforceMinDelay(startedAt);
+      return sendJson(res, 409, buildEmailExistsConflict(pre.data));
+    }
 
+    const normalizedName = formatCustomerName(nameRes.value);
     const origin = getTrustedOrigin(req);
     const signUpRes = await authSignUp({
       email: emailRes.value,
       password,
       emailRedirectTo: `${origin}/login?verified=1`,
       data: {
-        full_name: nameRes.value,
+        full_name: normalizedName,
         contact_number: contactRes.value,
         account_type: "customer"
       }
@@ -202,20 +528,15 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     if (!signUpRes.ok) {
       await enforceMinDelay(startedAt);
       const code = String(signUpRes.data?.error_code || "").toLowerCase();
-      if (code === "user_already_exists" || code === "email_exists") {
-        return sendJson(res, 200, {
-          ok: true,
-          authenticated: false,
-          needsVerification: true,
-          message: genericSignupMessage
-        });
+      const msg = String(signUpRes.data?.msg || signUpRes.data?.error_description || signUpRes.data?.message || "");
+      if (code === "user_already_exists" || code === "email_exists" || /already\s*(registered|exists)/i.test(msg)) {
+        return sendJson(res, 409, buildEmailExistsConflict(pre.data));
       }
       if (signUpRes.status === 429 || code.includes("rate_limit")) {
-        return sendJson(res, 200, {
-          ok: true,
-          authenticated: false,
-          needsVerification: true,
-          message: genericSignupMessage
+        return sendJson(res, 429, {
+          ok: false,
+          reason: "rate-limited",
+          error: "Too many sign-up attempts. Wait a few minutes before retrying."
         });
       }
       return sendJson(res, 400, {
@@ -230,12 +551,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     const identities = Array.isArray(userObj?.identities) ? userObj.identities : null;
     if (!userId || (identities && identities.length === 0)) {
       await enforceMinDelay(startedAt);
-      return sendJson(res, 200, {
-        ok: true,
-        authenticated: false,
-        needsVerification: true,
-        message: genericSignupMessage
-      });
+      return sendJson(res, 409, buildEmailExistsConflict(pre.data));
     }
 
     const ip = getClientIp(req);
@@ -244,12 +560,24 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       p_server_secret: SESSION_SECRET,
       p_user_id: userId,
       p_email: emailRes.value,
-      p_full_name: nameRes.value,
+      p_full_name: normalizedName,
       p_contact_number: contactRes.value,
       p_ip: ip,
       p_user_agent: userAgent
     });
     if (!reg.ok || !reg.data?.ok) {
+      const regCode = String(reg.data?.code || "");
+      const regMsg = String(reg.data?.message || reg.data?.error || "");
+      const regReason = String(reg.data?.reason || "");
+      if (
+        reg.status === 409 ||
+        regCode === "23505" ||
+        regReason === "email-reserved" ||
+        /duplicate key|unique/i.test(regMsg)
+      ) {
+        await enforceMinDelay(startedAt);
+        return sendJson(res, 409, buildEmailExistsConflict(pre.data));
+      }
       return sendJson(res, 502, { ok: false, error: "Could not finalize customer profile." });
     }
 
@@ -271,7 +599,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         ? mapCustomerRow(profileRes.data[0], true)
         : {
             id: userId,
-            fullName: nameRes.value,
+            fullName: normalizedName,
             email: emailRes.value,
             contactNumber: contactRes.value,
             defaultDeliveryAddress: null,
@@ -279,6 +607,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
             preferredBranchId: null,
             preferredServiceMode: ORDER_TYPE_PICKUP,
             reducedMotionPref: "system",
+            themePref: "default",
             emailVerified: true
           };
       return sendJson(
@@ -300,7 +629,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       ok: true,
       authenticated: false,
       needsVerification: true,
-      message: genericSignupMessage
+      message: "Account created. Check your email inbox and open the verification link to activate your account."
     });
   }
 
@@ -404,6 +733,57 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       p_user_agent: userAgent
     });
 
+    if (pre.data.twoFactorEnabled === true) {
+      const mfaLimit = await consumeRateLimit(req, "mfaSend", { accountKey: pre.data.customerId });
+      if (!mfaLimit.allowed) {
+        return sendRateLimitRejection(
+          res,
+          mfaLimit,
+          "Verification service temporarily busy. Try again shortly.",
+          "Too many verification code requests. Wait a few minutes before retrying."
+        );
+      }
+
+      const rawChallenge = await startMfaEmailChallenge({
+        req,
+        res,
+        customerId: pre.data.customerId,
+        email: pre.data.email,
+        purpose: "login",
+        ip
+      });
+      if (!rawChallenge) return true;
+
+      const challengeHash = hashSessionToken(rawChallenge);
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          requiresTwoFactor: true,
+          maskedEmail: maskEmail(pre.data.email),
+          expiresInSec: MFA_CHALLENGE_TTL_SEC,
+          resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
+        },
+        {
+          "Set-Cookie": [
+            buildMfaChallengeCookie(req, rawChallenge, MFA_CHALLENGE_TTL_SEC),
+            buildMfaPendingTokensCookie(
+              req,
+              {
+                customerId: pre.data.customerId,
+                challengeHash,
+                accessToken: signIn.data.access_token,
+                refreshToken: signIn.data.refresh_token || "",
+                expiresIn: signIn.data.expires_in
+              },
+              MFA_CHALLENGE_TTL_SEC
+            )
+          ]
+        }
+      );
+    }
+
     const issued = await issueCustomerSession(req, {
       customerId: pre.data.customerId,
       accessToken: signIn.data.access_token,
@@ -416,21 +796,15 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       return sendJson(res, 502, { ok: false, error: issued.error });
     }
 
-    const profileRes = await select("customers", "select=*&limit=1", signIn.data.access_token);
-    const customer = profileRes.ok && Array.isArray(profileRes.data) && profileRes.data[0]
-      ? mapCustomerRow(profileRes.data[0], true)
-      : {
-          id: pre.data.customerId,
-          fullName: pre.data.fullName,
-          email: pre.data.email,
-          contactNumber: pre.data.contactNumber || "",
-          defaultDeliveryAddress: null,
-          defaultDeliveryLandmark: null,
-          preferredBranchId: null,
-          preferredServiceMode: ORDER_TYPE_PICKUP,
-          reducedMotionPref: "system",
-          emailVerified: true
-        };
+    const customer = await fetchHydratedCustomer({
+      customerId: pre.data.customerId,
+      accessToken: signIn.data.access_token,
+      fallbackEmail: pre.data.email,
+      fallbackFullName: pre.data.fullName,
+      fallbackContactNumber: pre.data.contactNumber,
+      emailVerified: true,
+      twoFactorEnabled: false
+    });
 
     return sendJson(
       res,
@@ -440,8 +814,312 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         csrfToken: issued.csrfToken,
         customer
       },
-      { "Set-Cookie": issued.cookieHeader }
+      { "Set-Cookie": [issued.cookieHeader, ...clearMfaCookies(req, true)] }
     );
+  }
+
+  if (method === "POST" && pathname === "/api/customer/auth/2fa/verify") {
+    const rawChallenge = readMfaChallengeCookie(req);
+    if (!rawChallenge || rawChallenge.length < 32) {
+      return sendJson(res, 401, {
+        ok: false,
+        reason: "mfa-required",
+        error: "Sign in with your email and password first."
+      });
+    }
+
+    const tokenHash = hashSessionToken(rawChallenge);
+    const limit = await consumeRateLimit(req, "mfaVerify", { accountKey: tokenHash });
+    if (!limit.allowed) {
+      return sendRateLimitRejection(
+        res,
+        limit,
+        "Verification service temporarily busy. Try again shortly.",
+        "Too many verification attempts. Wait a few minutes before retrying."
+      );
+    }
+
+    const body = await readJsonBody(req);
+    const userAgent = String(req.headers["user-agent"] || "").slice(0, 240);
+
+    if (body.useRecoveryCode === true) {
+      const chRes = await rpc("customer_mfa_challenge_get", {
+        p_server_secret: SESSION_SECRET,
+        p_token_hash: tokenHash,
+        p_purpose: "login"
+      });
+      if (!chRes.ok) {
+        return sendJson(res, 502, { ok: false, error: "Verification service unavailable." });
+      }
+      if (!chRes.data?.ok) {
+        const mapped = mapChallengeInvalidReason(chRes.data?.reason);
+        return sendJson(
+          res,
+          401,
+          { ok: false, reason: mapped.reason, error: mapped.error },
+          { "Set-Cookie": clearMfaCookies(req, true) }
+        );
+      }
+
+      const ch = chRes.data;
+      const acctLimit = await consumeRateLimit(req, "mfaVerify", { accountKey: ch.customerId });
+      if (!acctLimit.allowed) {
+        return sendRateLimitRejection(
+          res,
+          acctLimit,
+          "Verification service temporarily busy. Try again shortly.",
+          "Too many verification attempts. Wait a few minutes before retrying."
+        );
+      }
+
+      const ip = getClientIp(req);
+      const normalizedRec = normalizeRecoveryCode(body.recoveryCode);
+      if (normalizedRec.length !== 8) {
+        return sendJson(res, 400, {
+          ok: false,
+          reason: "validation-error",
+          error: "Enter an 8-character recovery code (XXXX-XXXX)."
+        });
+      }
+
+      const pending = readMfaPendingTokensCookie(req);
+      if (
+        !pending ||
+        !pending.accessToken ||
+        pending.customerId !== ch.customerId ||
+        pending.challengeHash !== tokenHash
+      ) {
+        return sendJson(
+          res,
+          401,
+          { ok: false, reason: "expired", error: "Verification session expired. Sign in again." },
+          { "Set-Cookie": clearMfaCookies(req, true) }
+        );
+      }
+
+      const pendingUser = await authGetUser(pending.accessToken);
+      if (!pendingUser.ok || pendingUser.data?.id !== ch.customerId) {
+        return sendJson(
+          res,
+          401,
+          { ok: false, reason: "expired", error: "Verification session expired. Sign in again." },
+          { "Set-Cookie": clearMfaCookies(req, true) }
+        );
+      }
+
+      const codeHash = hashRecoveryCode(ch.customerId, normalizedRec);
+      const recRes = await rpc("customer_mfa_consume_recovery_code", {
+        p_server_secret: SESSION_SECRET,
+        p_customer_id: ch.customerId,
+        p_code_hash: codeHash,
+        p_ip: ip
+      });
+      if (!recRes.ok) {
+        return sendJson(res, 502, { ok: false, error: "Could not verify recovery code." });
+      }
+      if (!recRes.data?.ok) {
+        const failRes = await rpc("customer_mfa_challenge_record_failure", {
+          p_server_secret: SESSION_SECRET,
+          p_token_hash: tokenHash,
+          p_ip: ip
+        });
+        const failure = mapOtpFailureResponse(failRes, "Invalid recovery code.");
+        const headers = failure.locked ? { "Set-Cookie": clearMfaCookies(req, true) } : {};
+        return sendJson(res, 401, { ok: false, ...failure }, headers);
+      }
+
+      const consumeRes = await rpc("customer_mfa_challenge_consume", {
+        p_server_secret: SESSION_SECRET,
+        p_token_hash: tokenHash,
+        p_ip: ip,
+        p_event_type: "mfa_recovery_verified"
+      });
+      if (!consumeRes.ok || !consumeRes.data?.ok) {
+        return sendJson(
+          res,
+          401,
+          { ok: false, reason: "invalid", error: "Verification session is no longer valid. Sign in again." },
+          { "Set-Cookie": clearMfaCookies(req, true) }
+        );
+      }
+
+      const issued = await issueCustomerSession(req, {
+        customerId: ch.customerId,
+        accessToken: pending.accessToken,
+        refreshToken: pending.refreshToken,
+        expiresIn: pending.expiresIn,
+        ip,
+        userAgent
+      });
+      if (!issued.ok) {
+        return sendJson(res, 502, { ok: false, error: issued.error });
+      }
+
+      const remaining = Number(recRes.data.remaining) || 0;
+      const customer = await fetchHydratedCustomer({
+        customerId: ch.customerId,
+        accessToken: pending.accessToken,
+        fallbackEmail: ch.email,
+        fallbackFullName: ch.fullName,
+        emailVerified: true,
+        twoFactorEnabled: true,
+        recoveryCodesRemaining: remaining
+      });
+
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          csrfToken: issued.csrfToken,
+          customer,
+          recoveryCodesRemaining: remaining
+        },
+        { "Set-Cookie": [issued.cookieHeader, ...clearMfaCookies(req, true)] }
+      );
+    }
+
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const verified = await verifyEmailOtpChallenge({
+      req,
+      res,
+      purpose: "login",
+      code,
+      eventType: "mfa_login_verified",
+      clearPendingOnFail: true,
+      missingChallengeMsg: "Sign in with your email and password first."
+    });
+    if (!verified) return true;
+
+    const { challenge: ch, authData, ip } = verified;
+    const issued = await issueCustomerSession(req, {
+      customerId: ch.customerId,
+      accessToken: authData.access_token,
+      refreshToken: authData.refresh_token || "",
+      expiresIn: authData.expires_in,
+      ip,
+      userAgent
+    });
+    if (!issued.ok) {
+      return sendJson(res, 502, { ok: false, error: issued.error });
+    }
+
+    const customer = await fetchHydratedCustomer({
+      customerId: ch.customerId,
+      accessToken: authData.access_token,
+      fallbackEmail: ch.email,
+      fallbackFullName: ch.fullName,
+      emailVerified: true,
+      twoFactorEnabled: true
+    });
+
+    return sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        csrfToken: issued.csrfToken,
+        customer
+      },
+      { "Set-Cookie": [issued.cookieHeader, ...clearMfaCookies(req, true)] }
+    );
+  }
+
+  if (method === "POST" && pathname === "/api/customer/auth/2fa/resend") {
+    const rawChallenge = readMfaChallengeCookie(req);
+    if (!rawChallenge || rawChallenge.length < 32) {
+      return sendJson(res, 401, {
+        ok: false,
+        reason: "mfa-required",
+        error: "Sign in with your email and password first."
+      });
+    }
+
+    const tokenHash = hashSessionToken(rawChallenge);
+    const limit = await consumeRateLimit(req, "mfaSend", { accountKey: tokenHash });
+    if (!limit.allowed) {
+      return sendRateLimitRejection(
+        res,
+        limit,
+        "Verification service temporarily busy. Try again shortly.",
+        "Too many code requests. Wait a few minutes before retrying."
+      );
+    }
+
+    const chRes = await rpc("customer_mfa_challenge_get", {
+      p_server_secret: SESSION_SECRET,
+      p_token_hash: tokenHash,
+      p_purpose: "login"
+    });
+    if (!chRes.ok) {
+      return sendJson(res, 502, { ok: false, error: "Verification service unavailable." });
+    }
+    if (!chRes.data?.ok) {
+      const mapped = mapChallengeInvalidReason(chRes.data?.reason);
+      return sendJson(
+        res,
+        401,
+        { ok: false, reason: mapped.reason, error: mapped.error },
+        { "Set-Cookie": clearMfaCookies(req, true) }
+      );
+    }
+
+    const touchRes = await rpc("customer_mfa_challenge_touch_resend", {
+      p_server_secret: SESSION_SECRET,
+      p_token_hash: tokenHash,
+      p_cooldown_seconds: MFA_RESEND_COOLDOWN_SEC
+    });
+    if (!touchRes.ok) {
+      return sendJson(res, 502, { ok: false, error: "Could not resend verification code." });
+    }
+    if (!touchRes.data?.ok) {
+      if (touchRes.data?.reason === "cooldown") {
+        const retryAfterSec = Number(touchRes.data.retryAfterSec) || MFA_RESEND_COOLDOWN_SEC;
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            reason: "cooldown",
+            retryAfterSec,
+            error: `Wait ${retryAfterSec}s before requesting another code.`
+          },
+          { "Retry-After": String(retryAfterSec) }
+        );
+      }
+      if (touchRes.data?.reason === "max-resends") {
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            reason: "max-resends",
+            error: "Maximum code resends reached. Sign in again for a fresh code."
+          },
+          { "Set-Cookie": clearMfaCookies(req, true) }
+        );
+      }
+      return sendJson(
+        res,
+        401,
+        { ok: false, reason: "invalid", error: "Verification session expired. Sign in again." },
+        { "Set-Cookie": clearMfaCookies(req, true) }
+      );
+    }
+
+    const otpSend = await sendOtpEmailOrError(chRes.data.email, req);
+    if (!otpSend.ok) {
+      return sendJson(res, otpSend.status, {
+        ok: false,
+        reason: otpSend.reason,
+        error: otpSend.error
+      });
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
+    });
   }
 
   if (method === "POST" && pathname === "/api/customer/auth/logout") {
@@ -457,7 +1135,18 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       }),
       authSignOut(auth.token)
     ]);
-    return sendJson(res, 200, { ok: true }, { "Set-Cookie": clearCustomerSessionCookie(req) });
+    return sendJson(
+      res,
+      200,
+      { ok: true },
+      {
+        "Set-Cookie": [
+          clearCustomerSessionCookie(req),
+          clearMfaChallengeCookie(req),
+          clearMfaPendingTokensCookie(req)
+        ]
+      }
+    );
   }
 
   if (method === "POST" && pathname === "/api/customer/auth/logout-all") {
@@ -473,7 +1162,18 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       }),
       authSignOut(auth.token)
     ]);
-    return sendJson(res, 200, { ok: true }, { "Set-Cookie": clearCustomerSessionCookie(req) });
+    return sendJson(
+      res,
+      200,
+      { ok: true },
+      {
+        "Set-Cookie": [
+          clearCustomerSessionCookie(req),
+          clearMfaChallengeCookie(req),
+          clearMfaPendingTokensCookie(req)
+        ]
+      }
+    );
   }
 
   if (method === "POST" && pathname === "/api/customer/auth/resend-verification") {
@@ -539,13 +1239,15 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         email: emailRes.value,
         redirectTo: `${getTrustedOrigin(req)}/login?mode=reset`
       });
-      await rpc("customer_record_audit", {
-        p_server_secret: SESSION_SECRET,
-        p_customer_id: pre.data.customerId,
-        p_event_type: "password_reset_requested",
-        p_details: {},
-        p_ip: getClientIp(req)
-      });
+      if (pre.data.customerId && !pre.data.authOnly) {
+        await rpc("customer_record_audit", {
+          p_server_secret: SESSION_SECRET,
+          p_customer_id: pre.data.customerId,
+          p_event_type: "password_reset_requested",
+          p_details: {},
+          p_ip: getClientIp(req)
+        });
+      }
     }
 
     await enforceMinDelay(startedAt);
@@ -604,17 +1306,19 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     const ip = getClientIp(req);
     const userAgent = String(req.headers["user-agent"] || "").slice(0, 240);
 
-    if (!pre.data?.found) {
+    if (!pre.data?.found || pre.data?.authOnly) {
       const metaName =
         user.user_metadata?.full_name ||
         user.user_metadata?.name ||
         String(user.email).split("@")[0].replace(/[^a-zA-Z0-9 .'-]/g, " ").trim() ||
         "MenuBurger Customer";
+      const formattedMeta = formatCustomerName(metaName);
+      const safeMetaName = (formattedMeta.length >= 2 ? formattedMeta : "MenuBurger Customer").slice(0, 40);
       const reg = await rpc("customer_register_profile", {
         p_server_secret: SESSION_SECRET,
         p_user_id: user.id,
         p_email: user.email,
-        p_full_name: metaName.slice(0, 40),
+        p_full_name: safeMetaName,
         p_contact_number: user.user_metadata?.contact_number || "",
         p_ip: ip,
         p_user_agent: userAgent
@@ -637,6 +1341,14 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       );
     }
 
+    if (pre.data?.twoFactorEnabled === true) {
+      return sendJson(res, 403, {
+        ok: false,
+        reason: "mfa-required",
+        error: "Two-factor verification must be completed through the sign-in form."
+      });
+    }
+
     await rpc("customer_record_audit", {
       p_server_secret: SESSION_SECRET,
       p_customer_id: user.id,
@@ -657,21 +1369,14 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       return sendJson(res, 502, { ok: false, error: issued.error });
     }
 
-    const profileRes = await select("customers", "select=*&limit=1", accessToken);
-    const customer = profileRes.ok && Array.isArray(profileRes.data) && profileRes.data[0]
-      ? mapCustomerRow(profileRes.data[0], true)
-      : {
-          id: user.id,
-          fullName: user.user_metadata?.full_name || "Customer",
-          email: user.email,
-          contactNumber: "",
-          defaultDeliveryAddress: null,
-          defaultDeliveryLandmark: null,
-          preferredBranchId: null,
-          preferredServiceMode: ORDER_TYPE_PICKUP,
-          reducedMotionPref: "system",
-          emailVerified: true
-        };
+    const customer = await fetchHydratedCustomer({
+      customerId: user.id,
+      accessToken,
+      fallbackEmail: user.email,
+      fallbackFullName: user.user_metadata?.full_name || "Customer",
+      emailVerified: true,
+      twoFactorEnabled: Boolean(pre.data?.twoFactorEnabled)
+    });
 
     return sendJson(
       res,
@@ -683,6 +1388,331 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         customer
       },
       { "Set-Cookie": issued.cookieHeader }
+    );
+  }
+
+  if (method === "GET" && pathname === "/api/customer/2fa/status") {
+    const auth = await requireCustomer(req);
+    if (!auth.ok) {
+      return sendJson(res, auth.status, { ok: false, reason: auth.reason, error: auth.error });
+    }
+    const [statusRes, preRes] = await Promise.all([
+      rpc("customer_mfa_get_status", {
+        p_server_secret: SESSION_SECRET,
+        p_customer_id: auth.customer.id
+      }),
+      rpc("customer_auth_precheck", {
+        p_server_secret: SESSION_SECRET,
+        p_email: auth.customer.email
+      }).catch(() => ({ ok: false }))
+    ]);
+    if (!statusRes.ok || !statusRes.data?.ok) {
+      return sendJson(res, 502, { ok: false, error: "Unable to load two-factor settings." });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      enabled: Boolean(statusRes.data.enabled),
+      enabledAt: statusRes.data.enabledAt || null,
+      recoveryCodesRemaining: Number(statusRes.data.recoveryCodesRemaining) || 0,
+      hasPassword: preRes.ok ? preRes.data?.hasPassword !== false : true
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/customer/2fa/enable/start") {
+    const auth = await requireCustomer(req, { requireCsrf: true });
+    if (!auth.ok) {
+      return sendJson(res, auth.status, { ok: false, reason: auth.reason, error: auth.error });
+    }
+    const limit = await consumeRateLimit(req, "mfaSend", { accountKey: auth.customer.id });
+    if (!limit.allowed) {
+      return sendRateLimitRejection(
+        res,
+        limit,
+        "Verification service temporarily busy. Try again shortly.",
+        "Too many verification email requests. Wait a few minutes before retrying."
+      );
+    }
+
+    const statusRes = await rpc("customer_mfa_get_status", {
+      p_server_secret: SESSION_SECRET,
+      p_customer_id: auth.customer.id
+    });
+    if (!statusRes.ok || !statusRes.data?.ok) {
+      return sendJson(res, 502, { ok: false, error: "Unable to check two-factor status." });
+    }
+    if (statusRes.data.enabled === true) {
+      return sendJson(res, 400, {
+        ok: false,
+        reason: "already-enabled",
+        error: "Email two-factor authentication is already turned on."
+      });
+    }
+
+    const rawChallenge = await startMfaEmailChallenge({
+      req,
+      res,
+      customerId: auth.customer.id,
+      email: auth.customer.email,
+      purpose: "enable",
+      ip: getClientIp(req)
+    });
+    if (!rawChallenge) return true;
+
+    return sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        maskedEmail: maskEmail(auth.customer.email),
+        expiresInSec: MFA_CHALLENGE_TTL_SEC,
+        resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
+      },
+      { "Set-Cookie": buildMfaChallengeCookie(req, rawChallenge, MFA_CHALLENGE_TTL_SEC) }
+    );
+  }
+
+  if (method === "POST" && pathname === "/api/customer/2fa/enable/confirm") {
+    const auth = await requireCustomer(req, { requireCsrf: true });
+    if (!auth.ok) {
+      return sendJson(res, auth.status, { ok: false, reason: auth.reason, error: auth.error });
+    }
+    const limit = await consumeRateLimit(req, "mfaVerify", { accountKey: auth.customer.id });
+    if (!limit.allowed) {
+      return sendRateLimitRejection(
+        res,
+        limit,
+        "Verification service temporarily busy. Try again shortly.",
+        "Too many verification attempts. Wait a few minutes before retrying."
+      );
+    }
+
+    const body = await readJsonBody(req);
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const verified = await verifyEmailOtpChallenge({
+      req,
+      res,
+      purpose: "enable",
+      code,
+      expectedCustomerId: auth.customer.id,
+      eventType: "mfa_enabled",
+      clearPendingOnFail: false,
+      missingChallengeMsg: "Start two-factor setup first to receive a verification code."
+    });
+    if (!verified) return true;
+
+    const recoveryCodes = generateRecoveryCodes(8);
+    const recoveryHashes = recoveryCodes.map((c) => hashRecoveryCode(auth.customer.id, c));
+    const setRes = await rpc("customer_mfa_set_enabled", {
+      p_server_secret: SESSION_SECRET,
+      p_customer_id: auth.customer.id,
+      p_enabled: true,
+      p_recovery_hashes: recoveryHashes,
+      p_ip: verified.ip
+    });
+    if (!setRes.ok || !setRes.data?.ok) {
+      return sendJson(res, 502, { ok: false, error: "Could not save two-factor settings." });
+    }
+
+    return sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        enabled: true,
+        recoveryCodes,
+        recoveryCodesRemaining: recoveryCodes.length
+      },
+      { "Set-Cookie": clearMfaChallengeCookie(req) }
+    );
+  }
+
+  if (method === "POST" && pathname === "/api/customer/2fa/disable/start") {
+    const auth = await requireCustomer(req, { requireCsrf: true });
+    if (!auth.ok) {
+      return sendJson(res, auth.status, { ok: false, reason: auth.reason, error: auth.error });
+    }
+    const limit = await consumeRateLimit(req, "mfaSend", { accountKey: auth.customer.id });
+    if (!limit.allowed) {
+      return sendRateLimitRejection(
+        res,
+        limit,
+        "Verification service temporarily busy. Try again shortly.",
+        "Too many verification email requests. Wait a few minutes before retrying."
+      );
+    }
+
+    const statusRes = await rpc("customer_mfa_get_status", {
+      p_server_secret: SESSION_SECRET,
+      p_customer_id: auth.customer.id
+    });
+    if (!statusRes.ok || !statusRes.data?.ok) {
+      return sendJson(res, 502, { ok: false, error: "Unable to check two-factor status." });
+    }
+    if (statusRes.data.enabled !== true) {
+      return sendJson(res, 400, {
+        ok: false,
+        reason: "not-enabled",
+        error: "Email two-factor authentication is already off."
+      });
+    }
+
+    const rawChallenge = await startMfaEmailChallenge({
+      req,
+      res,
+      customerId: auth.customer.id,
+      email: auth.customer.email,
+      purpose: "disable",
+      ip: getClientIp(req)
+    });
+    if (!rawChallenge) return true;
+
+    return sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        maskedEmail: maskEmail(auth.customer.email),
+        expiresInSec: MFA_CHALLENGE_TTL_SEC,
+        resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
+      },
+      { "Set-Cookie": buildMfaChallengeCookie(req, rawChallenge, MFA_CHALLENGE_TTL_SEC) }
+    );
+  }
+
+  if (method === "POST" && pathname === "/api/customer/2fa/disable/confirm") {
+    const auth = await requireCustomer(req, { requireCsrf: true });
+    if (!auth.ok) {
+      return sendJson(res, auth.status, { ok: false, reason: auth.reason, error: auth.error });
+    }
+    const limit = await consumeRateLimit(req, "mfaVerify", { accountKey: auth.customer.id });
+    if (!limit.allowed) {
+      return sendRateLimitRejection(
+        res,
+        limit,
+        "Verification service temporarily busy. Try again shortly.",
+        "Too many verification attempts. Wait a few minutes before retrying."
+      );
+    }
+
+    const [statusRes, preRes] = await Promise.all([
+      rpc("customer_mfa_get_status", {
+        p_server_secret: SESSION_SECRET,
+        p_customer_id: auth.customer.id
+      }),
+      rpc("customer_auth_precheck", {
+        p_server_secret: SESSION_SECRET,
+        p_email: auth.customer.email
+      }).catch(() => ({ ok: false }))
+    ]);
+    if (!statusRes.ok || !statusRes.data?.ok) {
+      return sendJson(res, 502, { ok: false, error: "Unable to verify two-factor settings." });
+    }
+    if (statusRes.data.enabled !== true) {
+      return sendJson(res, 400, {
+        ok: false,
+        reason: "not-enabled",
+        error: "Email two-factor authentication is already off."
+      });
+    }
+
+    const body = await readJsonBody(req);
+    const ip = getClientIp(req);
+    const hasPassword = preRes.ok ? preRes.data?.hasPassword !== false : true;
+
+    if (hasPassword) {
+      const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+      if (!currentPassword) {
+        return sendJson(res, 400, {
+          ok: false,
+          reason: "validation-error",
+          field: "currentPassword",
+          error: "Enter your current password."
+        });
+      }
+      const pwCheck = await authSignIn(auth.customer.email, currentPassword);
+      if (!pwCheck.ok || !pwCheck.data?.access_token) {
+        return sendJson(res, 401, {
+          ok: false,
+          reason: "wrong-current-password",
+          field: "currentPassword",
+          error: "Current password is incorrect."
+        });
+      }
+    }
+
+    const useRecovery =
+      body.useRecoveryCode === true ||
+      (typeof body.recoveryCode === "string" && body.recoveryCode.trim().length > 0 && !body.code);
+
+    if (useRecovery) {
+      const normalizedRec = normalizeRecoveryCode(body.recoveryCode);
+      if (normalizedRec.length !== 8) {
+        return sendJson(res, 400, {
+          ok: false,
+          reason: "validation-error",
+          field: "recoveryCode",
+          error: "Enter an 8-character recovery code (XXXX-XXXX)."
+        });
+      }
+      const codeHash = hashRecoveryCode(auth.customer.id, normalizedRec);
+      const recRes = await rpc("customer_mfa_consume_recovery_code", {
+        p_server_secret: SESSION_SECRET,
+        p_customer_id: auth.customer.id,
+        p_code_hash: codeHash,
+        p_ip: ip
+      });
+      if (!recRes.ok) {
+        return sendJson(res, 502, { ok: false, error: "Could not verify recovery code." });
+      }
+      if (!recRes.data?.ok) {
+        return sendJson(res, 401, {
+          ok: false,
+          reason: "invalid-code",
+          field: "recoveryCode",
+          error: "Invalid recovery code. Check the code and try again."
+        });
+      }
+      const rawChallenge = readMfaChallengeCookie(req);
+      if (rawChallenge && rawChallenge.length >= 32) {
+        await rpc("customer_mfa_challenge_consume", {
+          p_server_secret: SESSION_SECRET,
+          p_token_hash: hashSessionToken(rawChallenge),
+          p_ip: ip,
+          p_event_type: "mfa_disabled_with_recovery"
+        }).catch(() => {});
+      }
+    } else {
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      const verified = await verifyEmailOtpChallenge({
+        req,
+        res,
+        purpose: "disable",
+        code,
+        expectedCustomerId: auth.customer.id,
+        eventType: "mfa_disabled",
+        clearPendingOnFail: false,
+        missingChallengeMsg: "Request a verification code first, or use a recovery code.",
+        fieldName: "code"
+      });
+      if (!verified) return true;
+    }
+
+    const setRes = await rpc("customer_mfa_set_enabled", {
+      p_server_secret: SESSION_SECRET,
+      p_customer_id: auth.customer.id,
+      p_enabled: false,
+      p_recovery_hashes: null,
+      p_ip: ip
+    });
+    if (!setRes.ok || !setRes.data?.ok) {
+      return sendJson(res, 502, { ok: false, error: "Could not turn off two-factor authentication." });
+    }
+
+    return sendJson(
+      res,
+      200,
+      { ok: true, enabled: false },
+      { "Set-Cookie": clearMfaCookies(req, true) }
     );
   }
 
@@ -746,13 +1776,21 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         { "Retry-After": String(limit.retryAfterSec) }
       );
     }
-    const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
-    if (!currentPassword) {
-      return sendJson(res, 400, { ok: false, error: "Enter your current password." });
-    }
-    const verifyCurrent = await authSignIn(auth.customer.email, currentPassword);
-    if (!verifyCurrent.ok || !verifyCurrent.data?.access_token) {
-      return sendJson(res, 400, { ok: false, reason: "wrong-current-password", error: "Current password is incorrect." });
+    const pre = await rpc("customer_auth_precheck", {
+      p_server_secret: SESSION_SECRET,
+      p_email: auth.customer.email
+    });
+    const hasPassword = pre.ok ? pre.data?.hasPassword !== false : true;
+
+    if (hasPassword) {
+      const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+      if (!currentPassword) {
+        return sendJson(res, 400, { ok: false, error: "Enter your current password." });
+      }
+      const verifyCurrent = await authSignIn(auth.customer.email, currentPassword);
+      if (!verifyCurrent.ok || !verifyCurrent.data?.access_token) {
+        return sendJson(res, 400, { ok: false, reason: "wrong-current-password", error: "Current password is incorrect." });
+      }
     }
 
     const resRpc = await rpc("customer_change_password", { p_new_password: newPassword }, auth.token);
@@ -781,7 +1819,13 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         return sendJson(
           res,
           200,
-          { ok: true, csrfToken: issued.csrfToken, message: "Password updated. Other sessions have been signed out." },
+          {
+            ok: true,
+            csrfToken: issued.csrfToken,
+            message: hasPassword
+              ? "Password updated. Other sessions have been signed out."
+              : "Password set. Other sessions have been signed out."
+          },
           { "Set-Cookie": issued.cookieHeader }
         );
       }
@@ -789,7 +1833,13 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     return sendJson(
       res,
       200,
-      { ok: true, reauthRequired: true, message: "Password updated. Sign in again with your new password." },
+      {
+        ok: true,
+        reauthRequired: true,
+        message: hasPassword
+          ? "Password updated. Sign in again with your new password."
+          : "Password set. Sign in again with your email and new password."
+      },
       { "Set-Cookie": clearCustomerSessionCookie(req) }
     );
   }
@@ -818,13 +1868,26 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     if (!auth.ok) {
       return sendJson(res, auth.status, { ok: false, reason: auth.reason, error: auth.error });
     }
-    const profileRes = await select("customers", "select=*&limit=1", auth.token);
+    const [profileRes, preRes] = await Promise.all([
+      select("customers", "select=*&limit=1", auth.token),
+      rpc("customer_auth_precheck", {
+        p_server_secret: SESSION_SECRET,
+        p_email: auth.customer.email
+      }).catch(() => ({ ok: false }))
+    ]);
     if (!profileRes.ok || !Array.isArray(profileRes.data) || !profileRes.data[0]) {
       return sendJson(res, 502, { ok: false, error: "Unable to load customer profile." });
     }
+    const customer = mapCustomerRow(profileRes.data[0], auth.customer.emailVerified, {
+      twoFactorEnabled: auth.customer.twoFactorEnabled,
+      recoveryCodesRemaining: auth.customer.recoveryCodesRemaining
+    });
+    if (preRes.ok && typeof preRes.data?.hasPassword === "boolean") {
+      customer.hasPassword = preRes.data.hasPassword;
+    }
     return sendJson(res, 200, {
       ok: true,
-      customer: mapCustomerRow(profileRes.data[0], auth.customer.emailVerified)
+      customer
     });
   }
 
@@ -847,16 +1910,24 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
 
     const dbPatch = {};
     const n = validation.normalized;
-    if (n.fullName !== undefined) dbPatch.full_name = n.fullName;
+    if (n.fullName !== undefined) dbPatch.full_name = formatCustomerName(n.fullName);
     if (n.contactNumber !== undefined) dbPatch.contact_number = n.contactNumber;
     if (n.defaultDeliveryAddress !== undefined) dbPatch.default_delivery_address = n.defaultDeliveryAddress;
     if (n.defaultDeliveryLandmark !== undefined) dbPatch.default_delivery_landmark = n.defaultDeliveryLandmark;
     if (n.preferredBranchId !== undefined) dbPatch.preferred_branch_id = n.preferredBranchId;
     if (n.preferredServiceMode !== undefined) dbPatch.preferred_service_mode = n.preferredServiceMode;
     if (n.reducedMotionPref !== undefined) dbPatch.reduced_motion_pref = n.reducedMotionPref;
+    if (n.themePref !== undefined) dbPatch.theme_pref = n.themePref;
 
     if (Object.keys(dbPatch).length === 0) {
-      return sendJson(res, 200, { ok: true, customer: auth.customer });
+      return sendJson(res, 200, {
+        ok: true,
+        customer: {
+          ...auth.customer,
+          fullName: formatCustomerName(auth.customer.fullName || ""),
+          themePref: auth.customer.themePref || "default"
+        }
+      });
     }
 
     const updated = await patch(
@@ -879,7 +1950,10 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
 
     return sendJson(res, 200, {
       ok: true,
-      customer: mapCustomerRow(updated.data[0], auth.customer.emailVerified)
+      customer: mapCustomerRow(updated.data[0], auth.customer.emailVerified, {
+        twoFactorEnabled: auth.customer.twoFactorEnabled,
+        recoveryCodesRemaining: auth.customer.recoveryCodesRemaining
+      })
     });
   }
 

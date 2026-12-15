@@ -78,7 +78,10 @@ export function canStaffTransition(roleCode, orderType, currentStatus, nextStatu
   if (!roleCode || !currentStatus || !nextStatus) return false;
   if (currentStatus === ORDER_STATUS_COMPLETED || currentStatus === ORDER_STATUS_CANCELLED) return false;
   if (nextStatus === ORDER_STATUS_CANCELLED) {
-    return roleCode === "cashier" || roleCode === "branch_manager" || roleCode === "administrator";
+    return (
+      currentStatus === ORDER_STATUS_PLACED &&
+      (roleCode === "cashier" || roleCode === "branch_manager" || roleCode === "administrator")
+    );
   }
   const expectedNext = getNextStatusForOrder(orderType, currentStatus);
   if (expectedNext !== nextStatus) return false;

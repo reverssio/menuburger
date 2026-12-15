@@ -4,10 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#e8971c">
+  <meta name="color-scheme" content="light">
+  <meta name="text-scale" content="scale">
+  <script src="/scripts/core/theme-init.js"></script>
   <title>MenuBurger — Freshly Seared Burgers</title>
   <meta name="description" content="MenuBurger freshly seared burgers, combos, and chilled drinks across our Tunasan and Biñan branches.">
   <meta property="og:title" content="MenuBurger — Freshly Seared Burgers">
-  <meta property="og:description" content="Freshly seared burgers crafted layer by layer across Tunasan and Biñan.">
+  <meta property="og:description" content="Burgers seared fresh and stacked to order at our Tunasan and Biñan branches.">
   <meta property="og:image" content="/assets/opengraph-image.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
@@ -16,6 +19,7 @@
   <link rel="preload" href="/media/bricolage-grotesque-var-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/media/manrope-var-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles/tokens.css">
+  <link rel="stylesheet" href="/styles/themes.css">
   <link rel="stylesheet" href="/styles/customer.css">
   <link rel="stylesheet" href="/styles/landing.css">
   <script type="importmap">{"imports":{"three":"/vendor/three.module.js","three/addons/loaders/GLTFLoader.js":"/vendor/GLTFLoader.js","three/addons/loaders/DRACOLoader.js":"/vendor/DRACOLoader.js"}}</script>
@@ -94,13 +98,13 @@
 
     <main class="site">
       <section id="hero" class="hero">
-        <p class="hero__script" data-reveal>Crafted fresh, every order</p>
+        <p class="hero__script" data-reveal>Seared fresh, every order</p>
         <h1 class="hero__word"><span>MENU</span><span>BURGER</span></h1>
         <svg class="hero__outline" viewBox="0 0 700 420" aria-hidden="true" focusable="false">
           <text x="12" y="340">MB</text>
         </svg>
         <div class="hero__foot">
-          <p class="hero__intro" data-reveal>Six flame-seared layers stacked to order across our Tunasan and Biñan branches.</p>
+          <p class="hero__intro" data-reveal>Six layers stacked fresh to order at our Tunasan and Biñan branches.</p>
           <div class="hero__cta" data-reveal>
             <a class="pill pill--mustard magnetic" href="#anatomy">Inspect the 6 layers</a>
           </div>
@@ -163,7 +167,7 @@
         </div>
         <div class="spin__copy">
           <p class="eyebrow spin__eyebrow"><span>03</span><span>Standard</span></p>
-          <h2 class="spin__statement">Seared hot on cast iron, stacked crisp, and packed fresh from your chosen branch.</h2>
+          <h2 class="spin__statement">Seared hot on cast iron and packed fresh at your local branch.</h2>
         </div>
       </section>
 
@@ -182,6 +186,55 @@
           </div>
           <div class="order-featured__stage">
             <div id="featured-stage-slot"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="film" class="film">
+        <div class="film__shell">
+          <div class="film__head">
+            <div class="film__heading-group">
+              <p class="eyebrow film__eyebrow" data-fade><span>04 · Reel</span><span>Inside MenuBurger</span></p>
+              <h2 class="film__title">Twenty seconds from grill to bag.</h2>
+            </div>
+            <p class="film__lead" data-fade>Watch how an order moves from flat-top sear to pick-up or cash delivery across our Tunasan and Biñan branches.</p>
+          </div>
+          <div class="film__frame" data-fade>
+            <div class="film__screen">
+              <video id="mb-launch-video" class="film__video" controls playsinline preload="none" poster="/assets/video/menuburger-launch-poster.jpg" width="1280" height="720">
+                <source src="/assets/video/menuburger-launch.mp4" type="video/mp4">
+                Your browser cannot play this MP4 clip inline. Use Download MP4 below to save it.
+              </video>
+              <button type="button" id="mb-film-play" class="film__play" aria-label="Play 20-second MenuBurger clip">
+                <span class="film__play-badge" aria-hidden="true">
+                  <svg class="film__play-icon" width="24" height="24" viewBox="0 0 24 24" focusable="false">
+                    <polygon points="7,4 20,12 7,20" fill="currentColor"/>
+                  </svg>
+                </span>
+                <span class="film__play-caption">Play clip · 0:20</span>
+              </button>
+            </div>
+            <div class="film__bar">
+              <p id="mb-film-note" class="film__note">20-second clip, under 1 MB</p>
+              <div class="film__actions">
+                <button type="button" id="mb-film-share" class="film__action film__action--share">
+                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <circle cx="18" cy="5" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
+                    <circle cx="6" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
+                    <circle cx="18" cy="19" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
+                    <line x1="8.6" y1="13.5" x2="15.4" y2="17.5" stroke="currentColor" stroke-width="2"/>
+                    <line x1="15.4" y1="6.5" x2="8.6" y2="10.5" stroke="currentColor" stroke-width="2"/>
+                  </svg>
+                  <span>Share clip</span>
+                </button>
+                <a id="mb-film-download" class="film__action film__action--download" href="/assets/video/menuburger-launch.mp4" download="menuburger-launch.mp4">
+                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span>Download MP4</span>
+                </a>
+              </div>
+            </div>
           </div>
         </div>
       </section>

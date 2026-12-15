@@ -118,12 +118,12 @@ export async function handleAuthRoutes(req, res, urlObj) {
       if (!pre.data?.found) {
         await rpc("server_record_staff_audit", {
           p_server_secret: SESSION_SECRET,
-          p_actor_user_id: null,
+          p_actor_id: null,
           p_actor_role: "anonymous",
           p_branch_id: null,
           p_event_type: "staff_login_unknown_identifier",
-          p_target_table: "staff_users",
-          p_target_id: hashRateKey(identifier),
+          p_entity_type: "staff_users",
+          p_entity_id: hashRateKey(identifier),
           p_details: { identifierHash: hashRateKey(identifier) },
           p_ip: ip
         });

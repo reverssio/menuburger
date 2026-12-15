@@ -313,8 +313,17 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
   };
 
   closeBtn.addEventListener("click", () => close());
-  backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop) close();
+  let pointerDownOnBackdrop = false;
+  backdrop.addEventListener("pointerdown", (e) => {
+    pointerDownOnBackdrop = e.target === backdrop;
+  });
+  backdrop.addEventListener("pointerup", (e) => {
+    const shouldClose = pointerDownOnBackdrop && e.target === backdrop;
+    pointerDownOnBackdrop = false;
+    if (shouldClose) close();
+  });
+  backdrop.addEventListener("pointercancel", () => {
+    pointerDownOnBackdrop = false;
   });
   window.addEventListener("keydown", onKeyDown);
   detachDrag = animateSheetDrag(sheet, handle, () => close());
@@ -352,6 +361,9 @@ export function openConfirmSheet({ title, message, confirmLabel = "Confirm", can
   foot.appendChild(okBtn);
 
   const sheetApi = openSheet({ title, contentNode: wrap, footerNode: foot, maxWidth: 440 });
+  if (danger) {
+    cancelBtn.focus();
+  }
   cancelBtn.addEventListener("click", () => sheetApi.close());
   okBtn.addEventListener("click", async () => {
     okBtn.disabled = true;
@@ -622,35 +634,51 @@ export function mountFloatingBottomNav(cartStore) {
   document.body.appendChild(nav);
 
   let lastCount = null;
+  let lastSignedIn = Boolean(getCustomerAuthState().authenticated);
   const syncCount = (state) => {
     if (!cartBadgeEl) return;
-    const count = state.totals.itemCount;
-    const displayTotal = state.totals.discountAmount > 0 ? state.totals.total : (state.totals.subtotal || 0);
-    cartBadgeEl.hidden = count <= 0;
+    const auth = getCustomerAuthState();
+    const isSignedIn = Boolean(auth.authenticated);
+    const count = isSignedIn ? state.totals.itemCount : 0;
+    const displayTotal = isSignedIn
+      ? (state.totals.discountAmount > 0 ? state.totals.total : (state.totals.subtotal || 0))
+      : 0;
+    cartBadgeEl.hidden = !isSignedIn || count <= 0;
     animateNumberTick(cartBadgeEl, count, lastCount);
     if (cartLabelEl) {
-      cartLabelEl.textContent = count > 0 && displayTotal >= 0 && state.totals.subtotal > 0 ? formatPeso(displayTotal) : "Cart";
-      cartLabelEl.classList.toggle("is-subtotal", count > 0 && state.totals.subtotal > 0);
+      const showTotal = isSignedIn && count > 0 && displayTotal >= 0 && state.totals.subtotal > 0;
+      cartLabelEl.textContent = showTotal ? formatPeso(displayTotal) : "Cart";
+      cartLabelEl.classList.toggle("is-subtotal", showTotal);
     }
     const cartLink = linkMap.get("cart")?.el;
     if (cartLink) {
-      if (lastCount !== null && count > lastCount && !isReducedMotion()) {
+      if (isSignedIn && lastSignedIn && lastCount !== null && count > lastCount && !isReducedMotion()) {
         cartLink.classList.remove("is-pulsing");
         void cartLink.offsetWidth;
         cartLink.classList.add("is-pulsing");
       }
       cartLink.setAttribute(
         "aria-label",
-        count === 0 ? "Cart, empty" : count === 1 ? `Cart, 1 item, ${formatPeso(displayTotal)}` : `Cart, ${count} items, ${formatPeso(displayTotal)}`
+        !isSignedIn
+          ? "Cart"
+          : count === 0
+            ? "Cart, empty"
+            : count === 1
+              ? `Cart, 1 item, ${formatPeso(displayTotal)}`
+              : `Cart, ${count} items, ${formatPeso(displayTotal)}`
       );
     }
     lastCount = count;
+    lastSignedIn = isSignedIn;
   };
 
   if (cartStore) {
     cartStore.subscribe(syncCount);
     syncCount(cartStore.getState());
   }
+  subscribeCustomerAuth(() => {
+    if (cartStore) syncCount(cartStore.getState());
+  });
 
   let baseHeight = window.innerHeight || 0;
   const syncKeyboard = () => {
@@ -844,17 +872,26 @@ export function mountCustomerHeader(hostEl, {
       accountLink.href = "/login";
     }
   };
-  syncAuthLabel(getCustomerAuthState());
-  const unsubAuth = subscribeCustomerAuth(syncAuthLabel);
-
   let lastCount = null;
   const syncCount = (state) => {
     if (!cartCountEl || !cartLinkEl) return;
-    const count = state.totals.itemCount;
+    const isSignedIn = Boolean(getCustomerAuthState().authenticated);
+    const count = isSignedIn ? state.totals.itemCount : 0;
+    cartCountEl.hidden = !isSignedIn;
+    cartCountEl.style.display = isSignedIn ? "" : "none";
     animateNumberTick(cartCountEl, count, lastCount);
     lastCount = count;
-    cartLinkEl.setAttribute("aria-label", count === 1 ? "View cart, 1 item" : `View cart, ${count} items`);
+    cartLinkEl.setAttribute(
+      "aria-label",
+      !isSignedIn ? "View cart" : count === 1 ? "View cart, 1 item" : `View cart, ${count} items`
+    );
   };
+
+  syncAuthLabel(getCustomerAuthState());
+  const unsubAuth = subscribeCustomerAuth((auth) => {
+    syncAuthLabel(auth);
+    if (cartStore) syncCount(cartStore.getState());
+  });
 
   let unsubCart = () => {};
   if (cartStore) {

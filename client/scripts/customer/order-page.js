@@ -6,6 +6,7 @@ import {
 } from "/shared/config.js";
 import { fetchBranches, fetchBranchMenu } from "../core/api.js";
 import { getCartStore, getSelectedBranchId, setSelectedBranchId } from "../core/cart-store.js";
+import { getCustomerAuthState, initCustomerAuth, subscribeCustomerAuth } from "../core/customer-auth.js";
 import { createIcon, createSpotIllustration, ensureIconSprite } from "../core/icons.js";
 import {
   animateNumberTick,
@@ -142,17 +143,143 @@ function createOrderSession(container) {
   let unmountHeader = () => {};
   let unmountOffline = () => {};
   let unsubscribeCart = () => {};
+  let unsubAuth = () => {};
   let detachParallax = () => {};
   let revertSplit = () => {};
   let cleanupStagger = () => {};
   let sectionObserver = null;
   let railResizeObserver = null;
 
+  let authState = getCustomerAuthState();
+  let isAuthenticated = Boolean(authState.authenticated);
+  let wasAuthenticated = Boolean(authState.initialized && authState.authenticated);
+  let sessionExpired = false;
+
   let catButtonsMap = new Map();
   let catIndicatorEl = null;
   let searchInputEl = null;
   let searchClearEl = null;
   let actionSlots = new Map();
+  let heroAuthPromptEl = null;
+  let heroFeaturedSoldOut = false;
+  let syncActiveSheetAuth = null;
+
+  const authGateHost = document.createElement("div");
+  authGateHost.className = "order-auth-gate-host";
+  authGateHost.hidden = true;
+  if (toolbarHost && toolbarHost.parentNode) {
+    toolbarHost.parentNode.insertBefore(authGateHost, toolbarHost);
+  }
+
+  function promptSignInForMenu(product = null) {
+    const nextTarget = product?.id ? `/order?item=${encodeURIComponent(product.id)}` : "/order";
+    const loginUrl = `/login?next=${nextTarget}`;
+    showToast("Sign in to add items to your tray.", {
+      actionLabel: "Sign in",
+      duration: 5000,
+      onAction: () => navigateTo(loginUrl)
+    });
+  }
+
+  function syncHeroAuthState() {
+    if (!heroAuthPromptEl) return;
+    heroAuthPromptEl.hidden = isAuthenticated || heroFeaturedSoldOut;
+  }
+
+  function renderAuthGate() {
+    if (!authGateHost) return;
+    if (isAuthenticated || !currentBranch) {
+      authGateHost.hidden = true;
+      authGateHost.textContent = "";
+      return;
+    }
+    authGateHost.hidden = false;
+    authGateHost.textContent = "";
+
+    const gate = document.createElement("section");
+    gate.className = `order-auth-gate${sessionExpired ? " is-expired" : ""}`;
+    gate.setAttribute("aria-label", sessionExpired ? "Session ended" : "Sign in to order");
+
+    const lead = document.createElement("div");
+    lead.className = "order-auth-gate__lead";
+
+    const badge = document.createElement("span");
+    badge.className = "order-auth-gate__icon";
+    badge.setAttribute("aria-hidden", "true");
+    badge.appendChild(createIcon("ico-lock", { size: 20 }));
+
+    const copy = document.createElement("div");
+    copy.className = "order-auth-gate__copy";
+
+    const kicker = document.createElement("span");
+    kicker.className = "order-auth-gate__kicker";
+    kicker.textContent = sessionExpired ? "SESSION ENDED" : "READ-ONLY MENU";
+
+    const heading = document.createElement("h2");
+    heading.className = "order-auth-gate__title";
+    heading.textContent = sessionExpired ? "Your session ended" : "Browse freely, sign in to order";
+
+    const desc = document.createElement("p");
+    desc.className = "order-auth-gate__desc";
+    desc.textContent = sessionExpired
+      ? "Your session ended. Sign back in to keep ordering. Anything already in your local tray stays saved."
+      : "You can search the menu, switch branches, and open any item for prices and ingredients. Sign in or create an account to add items to your tray.";
+
+    copy.appendChild(kicker);
+    copy.appendChild(heading);
+    copy.appendChild(desc);
+
+    lead.appendChild(badge);
+    lead.appendChild(copy);
+
+    const actions = document.createElement("div");
+    actions.className = "order-auth-gate__actions";
+
+    const signInLink = document.createElement("a");
+    signInLink.className = "mb-btn mb-btn--primary";
+    signInLink.href = "/login?next=/order";
+    signInLink.textContent = "Sign in";
+
+    const signUpLink = document.createElement("a");
+    signUpLink.className = "mb-btn mb-btn--secondary";
+    signUpLink.href = "/signup?next=/order";
+    signUpLink.textContent = "Create account";
+
+    actions.appendChild(signInLink);
+    actions.appendChild(signUpLink);
+
+    gate.appendChild(lead);
+    gate.appendChild(actions);
+    authGateHost.appendChild(gate);
+  }
+
+  function handleAuthUpdate(nextAuth, { announceExpiry = true } = {}) {
+    if (destroyed) return;
+    const nextAuthed = Boolean(nextAuth?.authenticated);
+    const prevAuthed = isAuthenticated;
+    if (wasAuthenticated && !nextAuthed && announceExpiry) {
+      sessionExpired = true;
+      showToast("Your session ended. Sign back in to keep ordering.", {
+        actionLabel: "Sign in",
+        duration: 6000,
+        onAction: () => navigateTo("/login?next=/order")
+      });
+    }
+    if (nextAuthed) {
+      sessionExpired = false;
+      wasAuthenticated = true;
+    }
+    authState = nextAuth || getCustomerAuthState();
+    isAuthenticated = nextAuthed;
+    if (prevAuthed !== nextAuthed || authState.initialized) {
+      renderAuthGate();
+      syncHeroAuthState();
+      syncAllActionSlots(cartStore.getState());
+      if (typeof syncActiveSheetAuth === "function") {
+        syncActiveSheetAuth();
+      }
+    }
+  }
 
   function announce(message) {
     if (!liveRegion) return;
@@ -241,6 +368,12 @@ function createOrderSession(container) {
     const list = actionSlots.get(product.id) || [];
     list.push({ product, slotEl, stageImgEl, isFeatured, mode: "", lineKey: "", lastQty: null });
     actionSlots.set(product.id, list);
+    slotEl.addEventListener("click", (ev) => {
+      if (isAuthenticated || product.soldOut) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      promptSignInForMenu(product);
+    });
   }
 
   function renderSingleActionSlot(entry, cartState) {
@@ -249,6 +382,7 @@ function createOrderSession(container) {
     const incartNoteEl = cardEl?.querySelector(".order-card__incart-note") || null;
 
     if (product.soldOut) {
+      slotEl.classList.remove("is-auth-locked");
       if (entry.mode !== "soldout") {
         slotEl.textContent = "";
         const btn = document.createElement("button");
@@ -264,6 +398,33 @@ function createOrderSession(container) {
       if (incartNoteEl) incartNoteEl.textContent = "";
       return;
     }
+
+    if (!isAuthenticated) {
+      if (incartNoteEl) incartNoteEl.textContent = "";
+      slotEl.classList.add("is-auth-locked");
+      if (entry.mode !== "auth-locked") {
+        slotEl.textContent = "";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.disabled = true;
+        btn.setAttribute("aria-disabled", "true");
+        btn.className = isFeatured
+          ? "order-add-btn order-add-btn--accent is-auth-locked"
+          : "order-add-btn is-auth-locked";
+        btn.appendChild(createIcon("ico-lock", { size: 15 }));
+        const lbl = document.createElement("span");
+        lbl.textContent = isFeatured ? "Sign in to order" : "Add";
+        btn.appendChild(lbl);
+        btn.setAttribute("aria-label", `${product.name}: sign in to order`);
+        slotEl.appendChild(btn);
+        entry.mode = "auth-locked";
+        entry.lineKey = "";
+        entry.lastQty = null;
+      }
+      return;
+    }
+
+    slotEl.classList.remove("is-auth-locked");
 
     const matchingLines = (cartState?.items || []).filter((l) => l.productId === product.id);
     const totalProductQty = matchingLines.reduce((sum, l) => sum + l.qty, 0);
@@ -337,6 +498,7 @@ function createOrderSession(container) {
         defaultLine.qty === 1 ? `Remove ${product.name} from cart` : `Decrease quantity of ${product.name}`
       );
       decBtn.addEventListener("click", () => {
+        if (!isAuthenticated) return;
         const snap = cartStore.getState();
         const cur = snap.items.find((l) => l.lineKey === defaultLine.lineKey);
         if (!cur) return;
@@ -360,6 +522,7 @@ function createOrderSession(container) {
       incBtn.appendChild(createIcon("ico-plus", { size: 16 }));
       incBtn.setAttribute("aria-label", `Add one more ${product.name}`);
       incBtn.addEventListener("click", () => {
+        if (!isAuthenticated) return;
         const snap = cartStore.getState();
         const cur = snap.items.find((l) => l.lineKey === defaultLine.lineKey);
         if (!cur) return;
@@ -397,6 +560,7 @@ function createOrderSession(container) {
       btn.appendChild(lbl);
       btn.setAttribute("aria-label", `Add ${product.name} to cart`);
       btn.addEventListener("click", () => {
+        if (!isAuthenticated) return;
         const res = cartStore.addItem({
           productId: product.id,
           qty: 1,
@@ -700,7 +864,7 @@ function createOrderSession(container) {
     incBtnEl.appendChild(createIcon("ico-plus", { size: 17 }));
 
     decBtnEl.addEventListener("click", () => {
-      if (qty <= 1) return;
+      if (!isAuthenticated || qty <= 1) return;
       lastQty = qty;
       qty -= 1;
       decBtnEl.disabled = qty <= 1;
@@ -709,6 +873,7 @@ function createOrderSession(container) {
     });
 
     incBtnEl.addEventListener("click", () => {
+      if (!isAuthenticated) return;
       if (qty >= MAX_QTY) {
         showToast(`Maximum ${MAX_QTY} per item reached.`);
         return;
@@ -727,37 +892,80 @@ function createOrderSession(container) {
     const ctaBtn = document.createElement("button");
     ctaBtn.type = "button";
     ctaBtn.className = "mb-btn mb-btn--primary order-detail__cta";
-    if (product.soldOut) {
-      ctaBtn.disabled = true;
-      ctaBtn.textContent = "Sold out";
-    } else {
+    ctaBtn.addEventListener("click", () => {
+      if (!isAuthenticated || product.soldOut) return;
+      const res = cartStore.addItem({
+        productId: product.id,
+        variantId: selectedVariant ? selectedVariant.id : "",
+        excludedOptions: Array.from(excludedSet),
+        specialRequest: specialRequest.trim(),
+        qty,
+        branchId: currentBranch?.id || currentBranchId
+      });
+      const flightOrigin = triggerImgEl || detailImgEl;
+      flyElementToTarget(flightOrigin, getActiveCartTarget());
+      activeSheet?.close();
+      if (res.capped) {
+        showToast(`Quantity capped at ${MAX_QTY} for ${product.name}.`);
+      }
+    });
+
+    const authCtaEl = document.createElement("a");
+    authCtaEl.className = "mb-btn mb-btn--accent order-detail__auth-cta";
+    authCtaEl.href = `/login?next=/order?item=${encodeURIComponent(product.id)}`;
+    authCtaEl.appendChild(createIcon("ico-lock", { size: 17 }));
+    const authCtaLbl = document.createElement("span");
+    authCtaLbl.textContent = "Sign in to add this item";
+    authCtaEl.appendChild(authCtaLbl);
+
+    const syncSheetAuth = () => {
+      const locked = !isAuthenticated;
+      stepper.classList.toggle("is-auth-locked", locked);
+      stepper.setAttribute("aria-disabled", String(locked));
+      decBtnEl.disabled = locked || qty <= 1;
+      decBtnEl.setAttribute("aria-disabled", String(locked || qty <= 1));
+      incBtnEl.disabled = locked;
+      incBtnEl.setAttribute("aria-disabled", String(locked));
+      textarea.disabled = locked;
+      textarea.placeholder = locked
+        ? "Sign in to add a kitchen note"
+        : "Optional kitchen note (e.g. cut in half, sauce on the side)";
+
+      if (product.soldOut) {
+        ctaBtn.disabled = true;
+        ctaBtn.setAttribute("aria-disabled", "true");
+        ctaBtn.classList.remove("is-auth-locked");
+        ctaBtn.textContent = "Sold out";
+        ctaTotalEl = null;
+        authCtaEl.hidden = true;
+        foot.classList.remove("is-auth-locked");
+        return;
+      }
+
+      ctaBtn.disabled = locked;
+      ctaBtn.setAttribute("aria-disabled", String(locked));
+      ctaBtn.classList.toggle("is-auth-locked", locked);
+      ctaBtn.textContent = "";
+      if (locked) {
+        ctaBtn.appendChild(createIcon("ico-lock", { size: 16 }));
+      }
       const ctaPrefix = document.createElement("span");
-      ctaPrefix.textContent = "Add to Cart · ";
+      ctaPrefix.textContent = "Add to tray · ";
       ctaTotalEl = document.createElement("span");
       ctaTotalEl.className = "order-detail__cta-total";
       ctaTotalEl.textContent = formatPeso(getUnitPrice() * qty);
       ctaBtn.appendChild(ctaPrefix);
       ctaBtn.appendChild(ctaTotalEl);
-      ctaBtn.addEventListener("click", () => {
-        const res = cartStore.addItem({
-          productId: product.id,
-          variantId: selectedVariant ? selectedVariant.id : "",
-          excludedOptions: Array.from(excludedSet),
-          specialRequest: specialRequest.trim(),
-          qty,
-          branchId: currentBranch?.id || currentBranchId
-        });
-        const flightOrigin = triggerImgEl || detailImgEl;
-        flyElementToTarget(flightOrigin, getActiveCartTarget());
-        activeSheet?.close();
-        if (res.capped) {
-          showToast(`Quantity capped at ${MAX_QTY} for ${product.name}.`);
-        }
-      });
-    }
+      authCtaEl.hidden = !locked;
+      foot.classList.toggle("is-auth-locked", locked);
+    };
+
+    syncSheetAuth();
+    syncActiveSheetAuth = syncSheetAuth;
 
     foot.appendChild(stepper);
     foot.appendChild(ctaBtn);
+    foot.appendChild(authCtaEl);
 
     activeSheet = openSheet({
       title: product.name,
@@ -766,6 +974,7 @@ function createOrderSession(container) {
       maxWidth: 780,
       onClose: () => {
         activeSheet = null;
+        syncActiveSheetAuth = null;
       }
     });
 
@@ -884,6 +1093,7 @@ function createOrderSession(container) {
       null;
 
     if (featured) {
+      heroFeaturedSoldOut = Boolean(featured.soldOut);
       const spot = document.createElement("article");
       spot.className = "order-featured";
 
@@ -944,8 +1154,24 @@ function createOrderSession(container) {
       controls.appendChild(quickSlot);
       body.appendChild(controls);
 
+      heroAuthPromptEl = document.createElement("div");
+      heroAuthPromptEl.className = "order-featured__auth-prompt";
+      heroAuthPromptEl.appendChild(createIcon("ico-lock", { size: 14 }));
+      const promptCopy = document.createElement("span");
+      promptCopy.textContent = "Menu preview only. ";
+      const promptLink = document.createElement("a");
+      promptLink.href = "/login?next=/order";
+      promptLink.textContent = "Sign in to order";
+      heroAuthPromptEl.appendChild(promptCopy);
+      heroAuthPromptEl.appendChild(promptLink);
+      syncHeroAuthState();
+      body.appendChild(heroAuthPromptEl);
+
       spot.appendChild(body);
       grid.appendChild(spot);
+    } else {
+      heroAuthPromptEl = null;
+      heroFeaturedSoldOut = false;
     }
 
     band.appendChild(grid);
@@ -1340,6 +1566,10 @@ function createOrderSession(container) {
   function renderErrorState(err) {
     if (!catalogHost) return;
     if (heroHost) heroHost.textContent = "";
+    if (authGateHost) {
+      authGateHost.hidden = true;
+      authGateHost.textContent = "";
+    }
     if (toolbarHost) toolbarHost.textContent = "";
     catalogHost.textContent = "";
 
@@ -1394,11 +1624,14 @@ function createOrderSession(container) {
     }
 
     try {
-      const [branches, menuData] = await Promise.all([
+      const [authSnap, branches, menuData] = await Promise.all([
+        initCustomerAuth(),
         fetchBranches({ force }),
         fetchBranchMenu(branchId, { force })
       ]);
       if (destroyed || seq !== loadSeq) return;
+
+      handleAuthUpdate(authSnap, { announceExpiry: false });
 
       branchesList = Array.isArray(branches) ? branches : [];
       currentBranch = menuData.branch || null;
@@ -1439,6 +1672,7 @@ function createOrderSession(container) {
       actionSlots = new Map();
       activeCategoryId = categoriesList[0]?.id || "";
       renderHero();
+      renderAuthGate();
       renderToolbar();
       renderCatalog();
       syncToolbarSticky();
@@ -1494,6 +1728,10 @@ function createOrderSession(container) {
     hideCartLink: false
   });
 
+  unsubAuth = subscribeCustomerAuth((nextAuth) => {
+    handleAuthUpdate(nextAuth, { announceExpiry: true });
+  });
+
   unsubscribeCart = cartStore.subscribe((state) => {
     if (destroyed) return;
     syncAllActionSlots(state);
@@ -1526,7 +1764,9 @@ function createOrderSession(container) {
     disposeStageCleanups(container);
     revertSplit();
     cleanupStagger();
+    unsubAuth();
     unsubscribeCart();
+    authGateHost.remove();
     unmountHeader();
     unmountOffline();
     lenisHandle.destroy();

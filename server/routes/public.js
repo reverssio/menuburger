@@ -7,7 +7,7 @@ import { requireCustomer } from "../middleware/customerAuth.js";
 import { consumeRateLimit } from "../middleware/rateLimit.js";
 import { isValidSlugId, readJsonBody, sendJson } from "../utils/http.js";
 import { ORDER_TYPE_PICKUP } from "../../shared/config.js";
-import { validateCheckoutDetails } from "../../shared/validation.js";
+import { formatCustomerName, validateCheckoutDetails } from "../../shared/validation.js";
 
 const PRODUCT_ASSET_VERSIONS = new Map();
 try {
@@ -55,13 +55,17 @@ export function normalizeCustomerOrder(raw) {
         lineTotalPhp: item.lineTotalPhp !== undefined ? item.lineTotalPhp : (item.lineTotal || 0)
       }))
     : [];
+  const normalizedName = formatCustomerName(raw.customerName || customer.name || "");
   return {
     ...raw,
     branchId: raw.branchId || branch.id || "",
     branchName: raw.branchName || branch.name || "",
     branchAddress: raw.branchAddress || branch.address || "",
     branchPhone: raw.branchPhone !== undefined ? raw.branchPhone : (branch.phone || null),
-    customerName: raw.customerName || customer.name || "",
+    customer: raw.customer && typeof raw.customer === "object"
+      ? { ...customer, name: normalizedName }
+      : raw.customer,
+    customerName: normalizedName,
     customerMobile: raw.customerMobile || customer.mobile || "",
     deliveryAddress: raw.deliveryAddress !== undefined ? raw.deliveryAddress : (customer.deliveryAddress || null),
     deliveryLandmark: raw.deliveryLandmark !== undefined ? raw.deliveryLandmark : (customer.deliveryLandmark || null),
@@ -178,11 +182,15 @@ export async function handlePlaceCustomerOrder(req, res) {
   if (rawType === ORDER_TYPE_PICKUP) {
     const hasAddr = typeof body.deliveryAddress === "string" && body.deliveryAddress.trim() !== "";
     const hasLandmark = typeof body.deliveryLandmark === "string" && body.deliveryLandmark.trim() !== "";
-    if (hasAddr || hasLandmark) {
+    const hasCashChange =
+      body.cashChangeFor !== undefined &&
+      body.cashChangeFor !== null &&
+      String(body.cashChangeFor).trim() !== "";
+    if (hasAddr || hasLandmark || hasCashChange) {
       return sendJson(res, 400, {
         ok: false,
         reason: "invalid-pickup-fields",
-        message: "Delivery address fields are not accepted for Pick-up orders."
+        message: "Delivery address and cash change fields are not accepted for Pick-up orders."
       });
     }
   }

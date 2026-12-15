@@ -158,6 +158,24 @@ export async function authVerifyOtp({ tokenHash, type }) {
   return parseResponse(res);
 }
 
+export async function authSendEmailOtp(email) {
+  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/otp`, {
+    method: "POST",
+    headers: buildHeaders(null, { "content-type": "application/json" }),
+    body: JSON.stringify({ email, create_user: false })
+  });
+  return parseResponse(res);
+}
+
+export async function authVerifyEmailOtp({ email, token }) {
+  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/verify`, {
+    method: "POST",
+    headers: buildHeaders(null, { "content-type": "application/json" }),
+    body: JSON.stringify({ email, token, type: "email" })
+  });
+  return parseResponse(res);
+}
+
 export async function authGetUser(accessToken) {
   const res = await timedFetch(`${SUPABASE_URL}/auth/v1/user`, {
     method: "GET",

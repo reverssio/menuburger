@@ -2,7 +2,7 @@ export const BRAND = {
   name: "MenuBurger",
   uppercase: "MENUBURGER",
   monogram: "MB",
-  tagline: "Crafted fresh, every order",
+  tagline: "Seared fresh, every order",
   heroSplit: ["MENU", "BURGER"],
   finaleWord: "MENUBURGER"
 };

@@ -1,5 +1,6 @@
 import { ORDER_TYPE_DELIVERY, ORDER_TYPE_LABELS } from "/shared/config.js";
 import { ORDER_STATUS_LABELS, canStaffTransition } from "/shared/statusFlow.js";
+import { formatCustomerName } from "/shared/validation.js";
 import { createIcon } from "/scripts/core/icons.js";
 import { staffApi } from "/scripts/staff/staff-api.js";
 import { formatTimestamp, initStaffWorkspace } from "/scripts/staff/staff-shell.js";
@@ -260,7 +261,7 @@ function buildKdsTicket(order) {
   cust.style.fontSize = "0.86rem";
   cust.style.fontWeight = "800";
   cust.style.color = "var(--cart-ink-brand)";
-  cust.textContent = order.customer_name;
+  cust.textContent = formatCustomerName(order.customer_name || "");
 
   left.appendChild(num);
   left.appendChild(meta);
@@ -547,7 +548,7 @@ function buildRecentlyReadyStrip(readyOrders) {
     tdItems.textContent = summaryText || "—";
 
     const tdCustomer = document.createElement("td");
-    tdCustomer.textContent = order.customer_name;
+    tdCustomer.textContent = formatCustomerName(order.customer_name || "");
 
     const tdTime = document.createElement("td");
     tdTime.className = "staff-mono staff-muted";

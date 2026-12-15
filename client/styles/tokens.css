@@ -32,6 +32,12 @@
 .font-mono-var { --font-mono: "IBM Plex Mono", "IBM Plex Mono Fallback", ui-monospace, monospace; }
 
 :root {
+  color-scheme: light;
+  accent-color: var(--cart-ink-brand);
+  --scrollbar-thumb: #6d3400;
+  --scrollbar-track: #ecd9b8;
+  scrollbar-color: #6d3400 #ecd9b8;
+
   --font-display: "Bricolage Grotesque", "Bricolage Grotesque Fallback", system-ui, sans-serif;
   --font-script: "Instrument Serif", "Instrument Serif Fallback", Georgia, serif;
   --font-body: "Manrope", "Manrope Fallback", system-ui, sans-serif;

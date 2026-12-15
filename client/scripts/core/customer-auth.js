@@ -52,27 +52,143 @@ const state = {
 };
 
 const listeners = new Set();
+const uiPrefsListeners = new Set();
 let initPromise = null;
 let bc = null;
+let glassEngineMod = null;
+let glassLoadPromise = null;
+let glassGen = 0;
+
+const VALID_THEME_PREFS = ["default", "liquid-glass", "dark"];
+const VALID_MOTION_PREFS = ["system", "reduce", "no-preference"];
+
+function normalizeThemePref(pref) {
+  return VALID_THEME_PREFS.includes(pref) ? pref : "default";
+}
+
+function normalizeMotionPref(pref) {
+  return VALID_MOTION_PREFS.includes(pref) ? pref : "system";
+}
+
+function upsertHeadMeta(name, content) {
+  if (typeof document === "undefined" || !document.head) return;
+  let el = document.querySelector(`meta[name="${name}"]`);
+  if (!el) {
+    el = document.createElement("meta");
+    el.setAttribute("name", name);
+    document.head.appendChild(el);
+  }
+  el.setAttribute("content", content);
+}
+
+function applyThemeMeta(theme) {
+  if (typeof document === "undefined") return;
+  const isDark = theme === "dark";
+  let path = "";
+  try {
+    path = window.location.pathname || "";
+  } catch {}
+  const isLanding = path === "/" || path === "/index.html";
+  upsertHeadMeta("color-scheme", isDark ? "dark" : "light");
+  upsertHeadMeta("theme-color", isDark ? "#1c0c04" : (isLanding ? "#e8971c" : "#f6e6c8"));
+}
+
+function ensureLiquidGlassState(theme, container = null) {
+  if (typeof document === "undefined") return;
+  let path = "";
+  try {
+    path = window.location.pathname || "";
+  } catch {}
+  const isLanding = path === "/" || path === "/index.html" || document.documentElement?.dataset?.mbNamespace === "landing";
+  if (theme !== "liquid-glass" || isLanding) {
+    glassGen += 1;
+    if (glassEngineMod) {
+      try {
+        glassEngineMod.destroyLiquidGlassEngine();
+      } catch {}
+    }
+    return;
+  }
+
+  const gen = ++glassGen;
+  const target = container || document;
+  if (glassEngineMod) {
+    try {
+      glassEngineMod.initLiquidGlassEngine(target);
+    } catch {}
+    return;
+  }
+
+  if (!glassLoadPromise) {
+    glassLoadPromise = import("/scripts/core/liquid-glass-engine.js")
+      .then((mod) => {
+        glassEngineMod = mod;
+        return mod;
+      })
+      .catch(() => null)
+      .finally(() => {
+        glassLoadPromise = null;
+      });
+  }
+
+  glassLoadPromise.then((mod) => {
+    if (!mod || gen !== glassGen) return;
+    if (document.documentElement?.dataset?.theme !== "liquid-glass") return;
+    try {
+      mod.initLiquidGlassEngine(target);
+    } catch {}
+  });
+}
 
 function applyMotionPrefToDom(pref) {
   if (typeof document === "undefined") return;
-  const valid = ["system", "reduce", "no-preference"].includes(pref) ? pref : "system";
-  document.documentElement.dataset.motionPref = valid;
+  document.documentElement.dataset.motionPref = normalizeMotionPref(pref);
+}
+
+function applyThemePrefToDom(pref, container = null) {
+  if (typeof document === "undefined") return;
+  const valid = normalizeThemePref(pref);
+  document.documentElement.dataset.theme = valid;
+  applyThemeMeta(valid);
+  ensureLiquidGlassState(valid, container);
+}
+
+function notifyUiPrefs(prefs) {
+  for (const fn of uiPrefsListeners) {
+    try {
+      fn({ ...prefs });
+    } catch {}
+  }
+}
+
+export function subscribeUiPrefs(fn) {
+  uiPrefsListeners.add(fn);
+  return () => uiPrefsListeners.delete(fn);
+}
+
+export function syncLiquidGlassForContainer(container = null) {
+  if (typeof document === "undefined") return;
+  const theme = normalizeThemePref(document.documentElement?.dataset?.theme || getUiPrefs().themePref);
+  applyThemeMeta(theme);
+  ensureLiquidGlassState(theme, container || document);
 }
 
 export function getUiPrefs() {
   const saved = readJsonStorage(CUSTOMER_UI_PREFS_KEY, {});
   return {
-    motionPref: ["system", "reduce", "no-preference"].includes(saved?.motionPref) ? saved.motionPref : "system",
+    themePref: normalizeThemePref(saved?.themePref),
+    motionPref: normalizeMotionPref(saved?.motionPref),
     defaultServiceMode: saved?.defaultServiceMode === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP
   };
 }
 
-export function saveUiPrefs(patchObj) {
+export function saveUiPrefs(patchObj, { broadcast = true } = {}) {
   const current = getUiPrefs();
   const next = {
-    motionPref: ["system", "reduce", "no-preference"].includes(patchObj?.motionPref)
+    themePref: VALID_THEME_PREFS.includes(patchObj?.themePref)
+      ? patchObj.themePref
+      : current.themePref,
+    motionPref: VALID_MOTION_PREFS.includes(patchObj?.motionPref)
       ? patchObj.motionPref
       : current.motionPref,
     defaultServiceMode:
@@ -84,11 +200,20 @@ export function saveUiPrefs(patchObj) {
   };
   safeSet(CUSTOMER_UI_PREFS_KEY, JSON.stringify(next));
   applyMotionPrefToDom(next.motionPref);
+  applyThemePrefToDom(next.themePref);
+  notifyUiPrefs(next);
+  if (broadcast && bc) {
+    try {
+      bc.postMessage({ type: "ui-prefs-changed", prefs: next });
+    } catch {}
+  }
   return next;
 }
 
 if (typeof document !== "undefined") {
-  applyMotionPrefToDom(getUiPrefs().motionPref);
+  const initialPrefs = getUiPrefs();
+  applyMotionPrefToDom(initialPrefs.motionPref);
+  applyThemePrefToDom(initialPrefs.themePref);
 }
 
 function notify() {
@@ -114,11 +239,33 @@ if (typeof BroadcastChannel !== "undefined") {
     bc.onmessage = (ev) => {
       if (ev?.data?.type === "customer-auth-changed") {
         refreshCustomerAuth();
+      } else if (ev?.data?.type === "ui-prefs-changed") {
+        const incoming = ev?.data?.prefs || getUiPrefs();
+        const normalized = {
+          themePref: normalizeThemePref(incoming.themePref),
+          motionPref: normalizeMotionPref(incoming.motionPref),
+          defaultServiceMode:
+            incoming.defaultServiceMode === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP
+        };
+        applyMotionPrefToDom(normalized.motionPref);
+        applyThemePrefToDom(normalized.themePref);
+        notifyUiPrefs(normalized);
       }
     };
   } catch {
     bc = null;
   }
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === CUSTOMER_UI_PREFS_KEY || ev.key === null) {
+      const next = getUiPrefs();
+      applyMotionPrefToDom(next.motionPref);
+      applyThemePrefToDom(next.themePref);
+      notifyUiPrefs(next);
+    }
+  });
 }
 
 function setSessionState({ authenticated, customer, csrfToken }) {
@@ -130,10 +277,11 @@ function setSessionState({ authenticated, customer, csrfToken }) {
 
   if (state.authenticated && customer) {
     safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(customer));
-    if (customer.reducedMotionPref) {
+    if (customer.reducedMotionPref || customer.preferredServiceMode || customer.themePref) {
       saveUiPrefs({
         motionPref: customer.reducedMotionPref,
-        defaultServiceMode: customer.preferredServiceMode || ORDER_TYPE_PICKUP
+        defaultServiceMode: customer.preferredServiceMode,
+        themePref: customer.themePref
       });
     }
   } else {
@@ -223,12 +371,120 @@ export async function customerSignIn({ email, password }) {
     method: "POST",
     body: JSON.stringify({ email, password })
   });
+  if (res?.ok && !res?.requiresTwoFactor && res?.customer) {
+    setSessionState({
+      authenticated: true,
+      customer: res.customer,
+      csrfToken: res.csrfToken
+    });
+    broadcastAuthChange();
+  }
+  return res;
+}
+
+export async function customerVerifyTwoFactor({ code = "", useRecoveryCode = false, recoveryCode = "" } = {}) {
+  const payload = useRecoveryCode ? { useRecoveryCode: true, recoveryCode } : { code };
+  const res = await requestJson("/api/customer/auth/2fa/verify", {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
   if (res?.ok && res?.customer) {
     setSessionState({
       authenticated: true,
       customer: res.customer,
       csrfToken: res.csrfToken
     });
+    broadcastAuthChange();
+  }
+  return res;
+}
+
+export async function customerResendTwoFactor() {
+  return requestJson("/api/customer/auth/2fa/resend", {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+}
+
+export async function getCustomerTwoFactorStatus() {
+  const res = await requestJson("/api/customer/2fa/status");
+  if (res?.ok && state.customer) {
+    const nextEnabled = Boolean(res.enabled);
+    const nextRemaining = Number(res.recoveryCodesRemaining) || 0;
+    if (
+      state.customer.twoFactorEnabled !== nextEnabled ||
+      state.customer.recoveryCodesRemaining !== nextRemaining
+    ) {
+      state.customer = {
+        ...state.customer,
+        twoFactorEnabled: nextEnabled,
+        recoveryCodesRemaining: nextRemaining
+      };
+      safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(state.customer));
+      notify();
+    }
+  }
+  return res;
+}
+
+export async function startEnableTwoFactor() {
+  const csrf = await ensureCsrfToken();
+  return requestJson("/api/customer/2fa/enable/start", {
+    method: "POST",
+    headers: authHeaders(csrf),
+    body: JSON.stringify({})
+  });
+}
+
+export async function confirmEnableTwoFactor({ code }) {
+  const csrf = await ensureCsrfToken();
+  const res = await requestJson("/api/customer/2fa/enable/confirm", {
+    method: "POST",
+    headers: authHeaders(csrf),
+    body: JSON.stringify({ code })
+  });
+  if (res?.ok && state.customer) {
+    state.customer = {
+      ...state.customer,
+      twoFactorEnabled: true,
+      recoveryCodesRemaining: Number(res.recoveryCodesRemaining) || 8
+    };
+    safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(state.customer));
+    notify();
+    broadcastAuthChange();
+  }
+  return res;
+}
+
+export async function startDisableTwoFactor() {
+  const csrf = await ensureCsrfToken();
+  return requestJson("/api/customer/2fa/disable/start", {
+    method: "POST",
+    headers: authHeaders(csrf),
+    body: JSON.stringify({})
+  });
+}
+
+export async function confirmDisableTwoFactor({
+  currentPassword = "",
+  code = "",
+  useRecoveryCode = false,
+  recoveryCode = ""
+} = {}) {
+  const csrf = await ensureCsrfToken();
+  const res = await requestJson("/api/customer/2fa/disable/confirm", {
+    method: "POST",
+    headers: authHeaders(csrf),
+    body: JSON.stringify({ currentPassword, code, useRecoveryCode, recoveryCode })
+  });
+  if (res?.ok && state.customer) {
+    state.customer = {
+      ...state.customer,
+      twoFactorEnabled: false,
+      recoveryCodesRemaining: 0
+    };
+    safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(state.customer));
+    notify();
     broadcastAuthChange();
   }
   return res;
@@ -335,10 +591,11 @@ export async function updateCustomerProfile(patchObj) {
   if (res?.ok && res?.customer) {
     state.customer = res.customer;
     safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(res.customer));
-    if (res.customer.reducedMotionPref || res.customer.preferredServiceMode) {
+    if (res.customer.reducedMotionPref || res.customer.preferredServiceMode || res.customer.themePref) {
       saveUiPrefs({
         motionPref: res.customer.reducedMotionPref,
-        defaultServiceMode: res.customer.preferredServiceMode
+        defaultServiceMode: res.customer.preferredServiceMode,
+        themePref: res.customer.themePref
       });
     }
     notify();
@@ -434,4 +691,12 @@ export function clearAllLocalCustomerData() {
   safeRemove(CUSTOMER_UI_PREFS_KEY);
   safeRemove(CUSTOMER_PROFILE_CACHE_KEY);
   applyMotionPrefToDom("system");
+  applyThemePrefToDom("default");
+  const resetPrefs = getUiPrefs();
+  notifyUiPrefs(resetPrefs);
+  if (bc) {
+    try {
+      bc.postMessage({ type: "ui-prefs-changed", prefs: resetPrefs });
+    } catch {}
+  }
 }

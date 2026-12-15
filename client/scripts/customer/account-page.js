@@ -1,6 +1,11 @@
 import { formatPeso, PASSWORD_MIN_LENGTH } from "/shared/config.js";
 import { ORDER_STATUS_LABELS } from "/shared/statusFlow.js";
-import { validateCustomerProfile, validatePasswordPolicy } from "/shared/validation.js";
+import {
+  attachAutoCapitalizeNameInput,
+  formatCustomerName,
+  validateCustomerProfile,
+  validatePasswordPolicy
+} from "/shared/validation.js";
 import { fetchBranches } from "/scripts/core/api.js";
 import { getCartStore, getSelectedBranchId } from "/scripts/core/cart-store.js";
 import {
@@ -14,6 +19,15 @@ import {
   updateCustomerProfile
 } from "/scripts/core/customer-auth.js";
 import { createIcon, createSpotIllustration, ensureIconSprite } from "/scripts/core/icons.js";
+import {
+  announceFormMessage,
+  bindAccessibleFieldValidation,
+  clearFieldError,
+  clearFormErrorSummary,
+  ensureLiveAnnouncer,
+  setFieldError,
+  showFormErrorSummary
+} from "/scripts/core/form-feedback.js";
 import { createSubpageLenis, revealTextWithSplitType } from "/scripts/core/motion.js";
 import { initCustomerRouter, registerPageController } from "/scripts/core/router-barba.js";
 import {
@@ -44,6 +58,7 @@ function formatDate(iso) {
 registerPageController("account", {
   async mount(container) {
     ensureIconSprite();
+    ensureLiveAnnouncer();
     const headerHost = container.querySelector("#account-header-host");
     const root = container.querySelector("#account-root");
     const cartStore = getCartStore();
@@ -53,9 +68,20 @@ registerPageController("account", {
     let disposed = false;
     let detachHeader = () => {};
     let revertSplit = () => {};
+    let detachNameAutoCap = () => {};
+    let detachFieldBindings = [];
     let customer = null;
     let orders = getCachedCustomerOrders();
     let branches = [];
+
+    const clearFieldBindings = () => {
+      for (const fn of detachFieldBindings) {
+        try {
+          fn();
+        } catch {}
+      }
+      detachFieldBindings = [];
+    };
 
     const renderHeader = () => {
       detachHeader();
@@ -85,6 +111,9 @@ registerPageController("account", {
     const renderGuestView = () => {
       if (disposed || !root) return;
       revertSplit();
+      detachNameAutoCap();
+      detachNameAutoCap = () => {};
+      clearFieldBindings();
       root.textContent = "";
 
       const card = document.createElement("section");
@@ -97,7 +126,7 @@ registerPageController("account", {
 
       const copy = document.createElement("p");
       copy.className = "mb-empty-card__copy";
-      copy.textContent = "Sign in or create a free customer account to save your profile, keep your cart synced, and view every order across refreshes and devices.";
+      copy.textContent = "Sign in or create a free account to save your delivery details, keep your tray synced, and check past orders from any device.";
 
       const actions = document.createElement("div");
       actions.className = "acct-guest-actions";
@@ -135,7 +164,12 @@ registerPageController("account", {
     const renderAccountView = () => {
       if (disposed || !root || !customer) return;
       revertSplit();
+      detachNameAutoCap();
+      detachNameAutoCap = () => {};
+      clearFieldBindings();
       root.textContent = "";
+
+      const displayName = formatCustomerName(customer.fullName || "");
 
       const hero = document.createElement("section");
       hero.className = "acct-hero";
@@ -150,7 +184,7 @@ registerPageController("account", {
       avatar.appendChild(createIcon("icon-mb-symbol-amber", { size: 32 }));
       const initBadge = document.createElement("span");
       initBadge.className = "acct-avatar__initials";
-      initBadge.textContent = getInitials(customer.fullName);
+      initBadge.textContent = getInitials(displayName);
       avatar.appendChild(initBadge);
 
       const meta = document.createElement("div");
@@ -164,7 +198,7 @@ registerPageController("account", {
 
       const nameEl = document.createElement("h1");
       nameEl.className = "acct-hero__name";
-      nameEl.textContent = customer.fullName;
+      nameEl.textContent = displayName;
 
       const emailEl = document.createElement("div");
       emailEl.className = "acct-hero__email";
@@ -264,8 +298,23 @@ registerPageController("account", {
       const profForm = document.createElement("form");
       profForm.className = "acct-form";
       profForm.noValidate = true;
+      profForm.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.target?.tagName !== "TEXTAREA" && (e.isComposing || e.keyCode === 229)) {
+          e.preventDefault();
+        }
+      });
 
-      const makeField = ({ id, label, type = "text", value = "", placeholder = "", multiline = false, maxLength = 120 }) => {
+      const makeField = ({
+        id,
+        name = "",
+        label,
+        type = "text",
+        value = "",
+        placeholder = "",
+        autocomplete = "",
+        multiline = false,
+        maxLength = 120
+      }) => {
         const wrap = document.createElement("div");
         wrap.className = "acct-field";
         const lbl = document.createElement("label");
@@ -274,13 +323,17 @@ registerPageController("account", {
         lbl.textContent = label;
         const input = document.createElement(multiline ? "textarea" : "input");
         input.id = id;
+        if (name) input.name = name;
         if (!multiline) input.type = type;
+        if (autocomplete) input.autocomplete = autocomplete;
         input.className = multiline ? "acct-textarea" : "acct-input";
         input.value = value || "";
         input.placeholder = placeholder;
         input.maxLength = maxLength;
         const err = document.createElement("div");
+        err.id = `${id}-err`;
         err.className = "mb-field-error";
+        if (name) err.dataset.error = name;
         err.hidden = true;
         wrap.appendChild(lbl);
         wrap.appendChild(input);
@@ -288,30 +341,48 @@ registerPageController("account", {
         return { wrap, input, err };
       };
 
-      const fName = makeField({ id: "acct-full-name", label: "Full name", value: customer.fullName, maxLength: 40 });
+      const fName = makeField({
+        id: "acct-full-name",
+        name: "fullName",
+        label: "Full name",
+        value: displayName,
+        placeholder: "JAMES BOND",
+        autocomplete: "name",
+        maxLength: 40
+      });
+      detachNameAutoCap = attachAutoCapitalizeNameInput(fName.input);
       const fPhone = makeField({
         id: "acct-contact",
+        name: "contactNumber",
         label: "Philippine mobile number",
         type: "tel",
         value: customer.contactNumber,
         placeholder: "09171234567",
+        autocomplete: "tel",
         maxLength: 20
       });
       const fAddr = makeField({
         id: "acct-address",
+        name: "defaultDeliveryAddress",
         label: "Default delivery address (optional)",
         value: customer.defaultDeliveryAddress || "",
         placeholder: "House/unit number, street, barangay, city",
+        autocomplete: "street-address",
         multiline: true,
         maxLength: 240
       });
       const fLandmark = makeField({
         id: "acct-landmark",
+        name: "defaultDeliveryLandmark",
         label: "Default delivery landmark (optional)",
         value: customer.defaultDeliveryLandmark || "",
         placeholder: "Gate color, nearby corner, or instructions",
         maxLength: 120
       });
+
+      const profSummaryHost = document.createElement("div");
+      profSummaryHost.hidden = true;
+      profForm.appendChild(profSummaryHost);
 
       const saveBtn = document.createElement("button");
       saveBtn.type = "submit";
@@ -324,18 +395,33 @@ registerPageController("account", {
       profForm.appendChild(fLandmark.wrap);
       profForm.appendChild(saveBtn);
 
+      const profileFieldLabels = {
+        fullName: "Full name",
+        contactNumber: "Mobile number",
+        defaultDeliveryAddress: "Default delivery address",
+        defaultDeliveryLandmark: "Default delivery landmark"
+      };
+      const fieldsMap = {
+        fullName: fName,
+        contactNumber: fPhone,
+        defaultDeliveryAddress: fAddr,
+        defaultDeliveryLandmark: fLandmark
+      };
+
+      for (const [key, fieldObj] of Object.entries(fieldsMap)) {
+        detachFieldBindings.push(
+          bindAccessibleFieldValidation(fieldObj.input, fieldObj.err, (val) => {
+            const res = validateCustomerProfile({ [key]: val });
+            return res.valid ? { valid: true } : res.errors[key] || "Check this field.";
+          })
+        );
+      }
+
       profForm.addEventListener("submit", async (e) => {
         e.preventDefault();
-        const fieldsMap = {
-          fullName: fName,
-          contactNumber: fPhone,
-          defaultDeliveryAddress: fAddr,
-          defaultDeliveryLandmark: fLandmark
-        };
+        clearFormErrorSummary(profSummaryHost);
         for (const f of Object.values(fieldsMap)) {
-          f.err.hidden = true;
-          f.err.textContent = "";
-          f.input.classList.remove("mb-input-error");
+          clearFieldError(f.input, f.err);
         }
 
         const payload = {
@@ -346,14 +432,22 @@ registerPageController("account", {
         };
         const check = validateCustomerProfile(payload);
         if (!check.valid) {
+          const summaryEntries = [];
           for (const [k, msg] of Object.entries(check.errors)) {
             if (fieldsMap[k]) {
-              fieldsMap[k].err.textContent = msg;
-              fieldsMap[k].err.hidden = false;
-              fieldsMap[k].input.classList.add("mb-input-error");
+              setFieldError(fieldsMap[k].input, fieldsMap[k].err, msg, { shake: true });
+              summaryEntries.push({
+                inputEl: fieldsMap[k].input,
+                label: profileFieldLabels[k] || "",
+                message: msg
+              });
             }
           }
-          fieldsMap[check.firstErrorField]?.input.focus();
+          showFormErrorSummary(profSummaryHost, summaryEntries, {
+            firstInputEl: fieldsMap[check.firstErrorField]?.input || null,
+            title: "Check your profile details"
+          });
+          announceFormMessage(summaryEntries.map((item) => (item.label ? `${item.label}: ${item.message}` : item.message)).join(" "));
           return;
         }
 
@@ -367,7 +461,32 @@ registerPageController("account", {
           renderAccountView();
         } catch (err) {
           if (disposed) return;
-          showToast(err?.message || "Could not save profile.");
+          const serverErrs = err?.payload?.errors;
+          if (serverErrs && typeof serverErrs === "object") {
+            const summaryEntries = [];
+            for (const [k, msg] of Object.entries(serverErrs)) {
+              if (fieldsMap[k]) {
+                setFieldError(fieldsMap[k].input, fieldsMap[k].err, msg, { shake: true });
+                summaryEntries.push({
+                  inputEl: fieldsMap[k].input,
+                  label: profileFieldLabels[k] || "",
+                  message: msg
+                });
+              }
+            }
+            if (summaryEntries.length > 0) {
+              showFormErrorSummary(profSummaryHost, summaryEntries, {
+                firstInputEl: fieldsMap[err.payload.firstErrorField]?.input || summaryEntries[0].inputEl,
+                title: "Check your profile details"
+              });
+              announceFormMessage(summaryEntries.map((item) => (item.label ? `${item.label}: ${item.message}` : item.message)).join(" "));
+              return;
+            }
+          }
+          const msg = err?.message || "Could not save profile.";
+          showFormErrorSummary(profSummaryHost, [{ message: msg }], { title: "Could not save profile" });
+          announceFormMessage(msg);
+          showToast(msg);
         } finally {
           if (!disposed) {
             saveBtn.disabled = false;
@@ -379,6 +498,7 @@ registerPageController("account", {
       profilePanel.appendChild(profForm);
       leftCol.appendChild(profilePanel);
 
+      const hasPassword = customer.hasPassword !== false;
       const secPanel = document.createElement("section");
       secPanel.className = "acct-panel";
       const secHead = document.createElement("div");
@@ -387,7 +507,7 @@ registerPageController("account", {
       secTitle.className = "acct-panel__title";
       secTitle.appendChild(createIcon("ico-lock", { size: 19 }));
       const secSpan = document.createElement("span");
-      secSpan.textContent = "Change Password";
+      secSpan.textContent = hasPassword ? "Change Password" : "Set Password";
       secTitle.appendChild(secSpan);
       secHead.appendChild(secTitle);
       secPanel.appendChild(secHead);
@@ -395,75 +515,138 @@ registerPageController("account", {
       const pwForm = document.createElement("form");
       pwForm.className = "acct-form";
       pwForm.noValidate = true;
+      pwForm.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.target?.tagName !== "TEXTAREA" && (e.isComposing || e.keyCode === 229)) {
+          e.preventDefault();
+        }
+      });
 
-      const fCurPw = makeField({ id: "acct-cur-pw", label: "Current password", type: "password", maxLength: 128 });
+      const pwSummaryHost = document.createElement("div");
+      pwSummaryHost.hidden = true;
+      pwForm.appendChild(pwSummaryHost);
+
+      const fCurPw = hasPassword
+        ? makeField({
+            id: "acct-cur-pw",
+            name: "currentPassword",
+            label: "Current password",
+            type: "password",
+            autocomplete: "current-password",
+            maxLength: 128
+          })
+        : null;
       const fNewPw = makeField({
         id: "acct-new-pw",
+        name: "newPassword",
         label: `New password (${PASSWORD_MIN_LENGTH}+ chars, upper, lower, number, symbol)`,
         type: "password",
+        autocomplete: "new-password",
         maxLength: 128
       });
-      const fConfPw = makeField({ id: "acct-conf-pw", label: "Confirm new password", type: "password", maxLength: 128 });
+      const fConfPw = makeField({
+        id: "acct-conf-pw",
+        name: "confirmPassword",
+        label: "Confirm new password",
+        type: "password",
+        autocomplete: "new-password",
+        maxLength: 128
+      });
       const pwBtn = document.createElement("button");
       pwBtn.type = "submit";
       pwBtn.className = "mb-btn mb-btn--secondary";
-      pwBtn.textContent = "Update password";
+      pwBtn.textContent = hasPassword ? "Update password" : "Set password";
 
-      pwForm.appendChild(fCurPw.wrap);
+      if (fCurPw) {
+        pwForm.appendChild(fCurPw.wrap);
+        detachFieldBindings.push(
+          bindAccessibleFieldValidation(fCurPw.input, fCurPw.err, (val) =>
+            val ? { valid: true } : "Enter your current password."
+          )
+        );
+      }
       pwForm.appendChild(fNewPw.wrap);
       pwForm.appendChild(fConfPw.wrap);
       pwForm.appendChild(pwBtn);
 
+      detachFieldBindings.push(
+        bindAccessibleFieldValidation(fNewPw.input, fNewPw.err, (val) => validatePasswordPolicy(val)),
+        bindAccessibleFieldValidation(fConfPw.input, fConfPw.err, (val) =>
+          !val
+            ? "Confirm your new password."
+            : val !== fNewPw.input.value
+              ? "New passwords do not match."
+              : { valid: true }
+        )
+      );
+
       pwForm.addEventListener("submit", async (e) => {
         e.preventDefault();
-        for (const f of [fCurPw, fNewPw, fConfPw]) {
-          f.err.hidden = true;
-          f.err.textContent = "";
-          f.input.classList.remove("mb-input-error");
+        clearFormErrorSummary(pwSummaryHost);
+        const pwFields = fCurPw ? [fCurPw, fNewPw, fConfPw] : [fNewPw, fConfPw];
+        for (const f of pwFields) {
+          clearFieldError(f.input, f.err);
         }
-        if (!fCurPw.input.value) {
-          fCurPw.err.textContent = "Enter your current password.";
-          fCurPw.err.hidden = false;
-          fCurPw.input.classList.add("mb-input-error");
-          fCurPw.input.focus();
-          return;
+
+        const errs = [];
+        if (fCurPw && !fCurPw.input.value) {
+          errs.push({ inputEl: fCurPw.input, errEl: fCurPw.err, label: "Current password", message: "Enter your current password." });
         }
         const check = validatePasswordPolicy(fNewPw.input.value);
         if (!check.valid) {
-          fNewPw.err.textContent = check.error;
-          fNewPw.err.hidden = false;
-          fNewPw.input.classList.add("mb-input-error");
-          fNewPw.input.focus();
-          return;
+          errs.push({ inputEl: fNewPw.input, errEl: fNewPw.err, label: "New password", message: check.error });
         }
         if (fNewPw.input.value !== fConfPw.input.value) {
-          fConfPw.err.textContent = "New passwords do not match.";
-          fConfPw.err.hidden = false;
-          fConfPw.input.classList.add("mb-input-error");
-          fConfPw.input.focus();
+          errs.push({ inputEl: fConfPw.input, errEl: fConfPw.err, label: "Confirm password", message: "New passwords do not match." });
+        }
+        if (errs.length > 0) {
+          for (const item of errs) {
+            setFieldError(item.inputEl, item.errEl, item.message, { shake: true });
+          }
+          showFormErrorSummary(pwSummaryHost, errs, {
+            firstInputEl: errs[0].inputEl,
+            title: "Check your password fields"
+          });
+          announceFormMessage(errs.map((item) => `${item.label}: ${item.message}`).join(" "));
           return;
         }
+
         pwBtn.disabled = true;
         pwBtn.textContent = "Updating...";
         try {
-          await customerResetPassword({
-            currentPassword: fCurPw.input.value,
-            newPassword: fNewPw.input.value
-          });
+          const pwPayload = { newPassword: fNewPw.input.value };
+          if (fCurPw) pwPayload.currentPassword = fCurPw.input.value;
+          const res = await customerResetPassword(pwPayload);
           if (disposed) return;
-          fCurPw.input.value = "";
+          if (fCurPw) fCurPw.input.value = "";
           fNewPw.input.value = "";
           fConfPw.input.value = "";
-          showToast("Password updated.");
+          showToast(res?.message || "Password updated.");
+          if (res?.reauthRequired) {
+            customer = null;
+            orders = [];
+            renderGuestView();
+            return;
+          }
+          if (!hasPassword && customer) {
+            customer = { ...customer, hasPassword: true };
+            renderAccountView();
+          }
         } catch (err) {
           if (disposed) return;
-          fNewPw.err.textContent = err?.message || "Could not update password.";
-          fNewPw.err.hidden = false;
-          fNewPw.input.classList.add("mb-input-error");
+          const msg = err?.message || "Could not update password.";
+          const isCurPw = err?.payload?.reason === "wrong-current-password" && fCurPw;
+          const target = isCurPw ? fCurPw : fNewPw;
+          const targetLabel = isCurPw ? "Current password" : "New password";
+          setFieldError(target.input, target.err, msg, { shake: true });
+          showFormErrorSummary(pwSummaryHost, [{ inputEl: target.input, label: targetLabel, message: msg }], {
+            firstInputEl: target.input,
+            title: "Could not update password"
+          });
+          announceFormMessage(msg);
         } finally {
           if (!disposed) {
             pwBtn.disabled = false;
-            pwBtn.textContent = "Update password";
+            pwBtn.textContent = hasPassword ? "Update password" : "Set password";
           }
         }
       });
@@ -525,7 +708,7 @@ registerPageController("account", {
       if (orders.length === 0) {
         const emptyCopy = document.createElement("p");
         emptyCopy.className = "mb-confirm-copy";
-        emptyCopy.textContent = "No orders placed on your account yet. Explore the menu to start your first stack.";
+        emptyCopy.textContent = "No orders on this account yet. Head to the menu to place your first order.";
         const menuLink = document.createElement("a");
         menuLink.className = "mb-btn mb-btn--accent";
         menuLink.href = "/order";
@@ -598,6 +781,8 @@ registerPageController("account", {
     return () => {
       disposed = true;
       revertSplit();
+      detachNameAutoCap();
+      clearFieldBindings();
       detachHeader();
       detachOffline();
       lenisApi.destroy();

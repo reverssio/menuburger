@@ -1,5 +1,6 @@
 import { createIcon, ensureIconSprite } from "../core/icons.js";
 import { fetchAuthMe, loginStaff } from "./staff-api.js";
+import "./staff-shell.js";
 
 ensureIconSprite();
 

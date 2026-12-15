@@ -7,12 +7,12 @@ import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../ut
 async function auditStaffAction(req, auth, eventType, targetTable, targetId, details = {}) {
   await rpc("server_record_staff_audit", {
     p_server_secret: SESSION_SECRET,
-    p_actor_user_id: auth.user.id,
+    p_actor_id: auth.user.id,
     p_actor_role: auth.user.roleCode,
     p_branch_id: auth.user.branchId || null,
     p_event_type: eventType,
-    p_target_table: targetTable,
-    p_target_id: String(targetId || ""),
+    p_entity_type: targetTable,
+    p_entity_id: String(targetId || ""),
     p_details: details,
     p_ip: getClientIp(req)
   });
@@ -131,7 +131,6 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
         p_branch_id: branchId,
         p_supplier_id: supplierId,
         p_notes: notes,
-        p_approve_immediately: approveImmediately,
         p_items: normalizedItems
       },
       auth.token
@@ -143,7 +142,16 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
       const code = resRpc.data?.reason === "forbidden" ? 403 : 400;
       return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Failed to create purchase order." });
     }
-    return sendJson(res, 201, { ok: true, purchaseOrder: resRpc.data.purchaseOrder });
+    return sendJson(res, 201, {
+      ok: true,
+      purchaseOrder: {
+        id: resRpc.data.id,
+        poNumber: resRpc.data.poNumber,
+        po_number: resRpc.data.poNumber,
+        totalCostPhp: resRpc.data.totalCostPhp,
+        status: "approved"
+      }
+    });
   }
 
   const poStatusMatch = pathname.match(/^\/api\/staff\/purchase-orders\/(\d+)\/status$/);
@@ -161,7 +169,7 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     }
     const resRpc = await rpc(
       "staff_update_purchase_order_status",
-      { p_po_id: poId, p_next_status: nextStatus },
+      { p_po_id: poId, p_status: nextStatus },
       auth.token
     );
     if (!resRpc.ok) return sendJson(res, 502, { ok: false, error: "Could not update PO status." });
@@ -169,7 +177,15 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
       const code = resRpc.data?.reason === "forbidden" ? 403 : 400;
       return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Could not update PO status." });
     }
-    return sendJson(res, 200, { ok: true, purchaseOrder: resRpc.data.purchaseOrder });
+    return sendJson(res, 200, {
+      ok: true,
+      purchaseOrder: {
+        id: resRpc.data.id,
+        poNumber: resRpc.data.poNumber,
+        po_number: resRpc.data.poNumber,
+        status: resRpc.data.status
+      }
+    });
   }
 
   const poReceiveMatch = pathname.match(/^\/api\/staff\/purchase-orders\/(\d+)\/receive$/);

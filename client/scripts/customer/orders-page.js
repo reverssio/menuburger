@@ -20,7 +20,9 @@ import {
   claimGuestOrders,
   fetchCustomerOrders,
   getCachedCustomerOrders,
-  initCustomerAuth
+  getCustomerAuthState,
+  initCustomerAuth,
+  subscribeCustomerAuth
 } from "/scripts/core/customer-auth.js";
 import {
   createIcon,
@@ -379,6 +381,14 @@ registerPageController("orders", {
     };
 
     const handleReorder = async (order, triggerBtn) => {
+      if (!isAuthenticated) {
+        showToast("Sign in to reorder items into your tray.", {
+          actionLabel: "Sign in",
+          duration: 5000,
+          onAction: () => navigateTo("/login?next=/order")
+        });
+        return;
+      }
       if (!order.branchId || !order.items.length) {
         showToast("This order has no items available to reorder.");
         return;
@@ -557,8 +567,18 @@ registerPageController("orders", {
 
       const reorderBtn = document.createElement("button");
       reorderBtn.type = "button";
-      reorderBtn.className = "mb-btn mb-btn--secondary";
-      reorderBtn.appendChild(createIcon("ico-tray", { size: 17 }));
+      reorderBtn.className = isAuthenticated
+        ? "mb-btn mb-btn--secondary"
+        : "mb-btn mb-btn--secondary is-auth-locked";
+      if (!isAuthenticated) {
+        reorderBtn.setAttribute("aria-disabled", "true");
+        reorderBtn.style.opacity = "0.72";
+        reorderBtn.style.borderStyle = "dashed";
+        reorderBtn.setAttribute("aria-label", "Reorder (sign in required)");
+      } else {
+        reorderBtn.setAttribute("aria-label", "Reorder");
+      }
+      reorderBtn.appendChild(createIcon(isAuthenticated ? "ico-tray" : "ico-lock", { size: 17 }));
       const reorderSpan = document.createElement("span");
       reorderSpan.textContent = "Reorder";
       reorderBtn.appendChild(reorderSpan);
@@ -647,7 +667,7 @@ registerPageController("orders", {
         bTitle.textContent = "Sign in to see your account orders";
         const bDesc = document.createElement("p");
         bDesc.className = "po-auth-banner__desc";
-        bDesc.textContent = "Your active orders, receipts, and saved details follow your MenuBurger account across refreshes and devices.";
+        bDesc.textContent = "Your active orders, receipts, and saved details stay linked to your MenuBurger account on any device.";
         copyBox.appendChild(bTitle);
         copyBox.appendChild(bDesc);
 
@@ -807,7 +827,20 @@ registerPageController("orders", {
       }
     };
 
-    const cachedOrders = getCachedCustomerOrders().map(normalizeOrder).filter(Boolean);
+    const unsubAuth = subscribeCustomerAuth((nextAuth) => {
+      if (destroyed) return;
+      const nextAuthed = Boolean(nextAuth?.authenticated);
+      if (nextAuthed !== isAuthenticated) {
+        isAuthenticated = nextAuthed;
+        currentOrders = [];
+        hydrateOrders({ showSuccessToast: false, silent: true });
+      }
+    });
+
+    const initialAuth = getCustomerAuthState();
+    const cachedOrders = (!initialAuth.initialized || initialAuth.authenticated)
+      ? getCachedCustomerOrders().map(normalizeOrder).filter(Boolean)
+      : [];
     if (cachedOrders.length > 0) {
       isAuthenticated = true;
       renderPage({ orders: cachedOrders, syncing: true });
@@ -821,6 +854,7 @@ registerPageController("orders", {
 
     return () => {
       destroyed = true;
+      unsubAuth();
       stopPolling();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       revertSplit();

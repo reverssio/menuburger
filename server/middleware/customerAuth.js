@@ -15,6 +15,10 @@ export const RECOVERY_COOKIE_NAME = "mb_recovery_sid";
 export const HOST_RECOVERY_COOKIE_NAME = "__Host-mb_recovery_sid";
 export const OAUTH_STATE_COOKIE_NAME = "mb_oauth_state";
 export const HOST_OAUTH_STATE_COOKIE_NAME = "__Host-mb_oauth_state";
+export const MFA_CHALLENGE_COOKIE_NAME = "mb_mfa_challenge";
+export const HOST_MFA_CHALLENGE_COOKIE_NAME = "__Host-mb_mfa_challenge";
+export const MFA_PENDING_COOKIE_NAME = "mb_mfa_pending";
+export const HOST_MFA_PENDING_COOKIE_NAME = "__Host-mb_mfa_pending";
 export const CUSTOMER_SESSION_MAX_AGE_SECONDS = 14 * 24 * 60 * 60;
 
 export function getCustomerCookieName(req) {
@@ -56,7 +60,7 @@ export function buildRecoveryCookie(req, accessToken, maxAgeSec = 600) {
 export function readRecoveryCookie(req) {
   const cookies = parseCookies(req);
   const raw = cookies[HOST_RECOVERY_COOKIE_NAME] || cookies[RECOVERY_COOKIE_NAME];
-  if (!raw) return "";
+  if (!raw || !raw.startsWith("enc1:")) return "";
   return decryptTokenValue(raw);
 }
 
@@ -81,6 +85,91 @@ export function buildOAuthStateCookie(req, stateValue, maxAgeSec = 600) {
 export function readOAuthStateCookie(req) {
   const cookies = parseCookies(req);
   return cookies[HOST_OAUTH_STATE_COOKIE_NAME] || cookies[OAUTH_STATE_COOKIE_NAME] || "";
+}
+
+export function buildMfaChallengeCookie(req, rawToken, maxAgeSec = 600) {
+  const isHttps = isRequestHttps(req);
+  const name = isHttps ? HOST_MFA_CHALLENGE_COOKIE_NAME : MFA_CHALLENGE_COOKIE_NAME;
+  const parts = [
+    `${name}=${encodeURIComponent(rawToken || "")}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Strict",
+    `Max-Age=${maxAgeSec}`
+  ];
+  if (isHttps) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function readMfaChallengeCookie(req) {
+  const cookies = parseCookies(req);
+  return cookies[HOST_MFA_CHALLENGE_COOKIE_NAME] || cookies[MFA_CHALLENGE_COOKIE_NAME] || "";
+}
+
+export function clearMfaChallengeCookie(req) {
+  return buildMfaChallengeCookie(req, "", 0);
+}
+
+export function buildMfaPendingTokensCookie(req, tokens, maxAgeSec = 600) {
+  const isHttps = isRequestHttps(req);
+  const name = isHttps ? HOST_MFA_PENDING_COOKIE_NAME : MFA_PENDING_COOKIE_NAME;
+  const encoded =
+    tokens && tokens.accessToken && tokens.customerId && tokens.challengeHash
+      ? encryptTokenValue(
+          JSON.stringify({
+            customerId: String(tokens.customerId),
+            challengeHash: String(tokens.challengeHash),
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken || "",
+            expiresIn: Number(tokens.expiresIn) || 3600
+          })
+        )
+      : "";
+  const parts = [
+    `${name}=${encodeURIComponent(encoded)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Strict",
+    `Max-Age=${maxAgeSec}`
+  ];
+  if (isHttps) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function readMfaPendingTokensCookie(req) {
+  const cookies = parseCookies(req);
+  const raw = cookies[HOST_MFA_PENDING_COOKIE_NAME] || cookies[MFA_PENDING_COOKIE_NAME];
+  if (!raw || !raw.startsWith("enc1:")) return null;
+  const decrypted = decryptTokenValue(raw);
+  if (!decrypted) return null;
+  try {
+    const parsed = JSON.parse(decrypted);
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      typeof parsed.accessToken !== "string" ||
+      !parsed.accessToken ||
+      typeof parsed.customerId !== "string" ||
+      !parsed.customerId ||
+      typeof parsed.challengeHash !== "string" ||
+      !parsed.challengeHash
+    ) {
+      return null;
+    }
+    return {
+      customerId: parsed.customerId,
+      challengeHash: parsed.challengeHash,
+      accessToken: parsed.accessToken,
+      refreshToken: typeof parsed.refreshToken === "string" ? parsed.refreshToken : "",
+      expiresIn: Number(parsed.expiresIn) || 3600
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearMfaPendingTokensCookie(req) {
+  return buildMfaPendingTokensCookie(req, null, 0);
 }
 
 export async function getActiveCustomerSession(req) {
@@ -139,10 +228,22 @@ export async function getActiveCustomerSession(req) {
     }
   }
 
+  const mfaRes = await rpc("customer_mfa_get_status", {
+    p_server_secret: SESSION_SECRET,
+    p_customer_id: customer.id
+  }).catch(() => ({ ok: false }));
+  const twoFactorEnabled = Boolean(mfaRes?.ok && mfaRes.data?.ok && mfaRes.data.enabled);
+  const recoveryCodesRemaining =
+    mfaRes?.ok && mfaRes.data?.ok ? Number(mfaRes.data.recoveryCodesRemaining) || 0 : 0;
+
   return {
     tokenHash,
     session: { ...session, accessToken, refreshToken },
-    customer,
+    customer: {
+      ...customer,
+      twoFactorEnabled,
+      recoveryCodesRemaining
+    },
     token: accessToken
   };
 }

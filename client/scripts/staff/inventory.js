@@ -461,7 +461,7 @@ function renderAdjustTab() {
       calloutHost.appendChild(
         el("div", {
           className: "staff-alert staff-alert--ok",
-          textContent: `Within standard threshold (±${formatQty(threshold)} ${unit}) — stock will update immediately from ${formatQty(currentQty)} to ${formatQty(projected)} ${unit}.`
+          textContent: `Within standard threshold (±${formatQty(threshold)} ${unit}) — stock updates immediately from ${formatQty(currentQty)} to ${formatQty(projected)} ${unit} unless your rolling 24-hour adjustments for this item reach the Branch Manager approval limit.`
         })
       );
     }

@@ -41,7 +41,7 @@ import {
   openSheet,
   showToast
 } from "/scripts/core/ui-shell.js";
-import { getCustomerAuthState } from "/scripts/core/customer-auth.js";
+import { getCustomerAuthState, initCustomerAuth, subscribeCustomerAuth } from "/scripts/core/customer-auth.js";
 
 function mapServerPromoRule(res, fallbackCode) {
   const code = res?.code || fallbackCode || "";
@@ -64,7 +64,7 @@ function mapServerPromoRule(res, fallbackCode) {
   };
 }
 
-function buildJourneyRail(hasItems) {
+function buildJourneyRail(hasItems, isAuthenticated = false) {
   const nav = document.createElement("nav");
   nav.className = "cart-journey";
   nav.setAttribute("aria-label", "Order steps");
@@ -72,7 +72,7 @@ function buildJourneyRail(hasItems) {
   const steps = [
     { num: "1", label: "Menu", href: "/order", state: "done" },
     { num: "2", label: "Review Cart", href: null, state: "active" },
-    { num: "3", label: "Checkout", href: hasItems ? "/checkout" : null, state: "upcoming" },
+    { num: "3", label: "Checkout", href: hasItems && isAuthenticated ? "/checkout" : null, state: "upcoming" },
     { num: "4", label: "Track", href: null, state: "upcoming" }
   ];
 
@@ -384,6 +384,7 @@ function openEditItemSheet(line, cartStore) {
   });
 
   saveBtn.addEventListener("click", () => {
+    if (!getCustomerAuthState().authenticated) return;
     cartStore.replaceItem(line.lineKey, {
       productId: line.productId,
       variantId: selectedVariantId,
@@ -394,6 +395,8 @@ function openEditItemSheet(line, cartStore) {
     sheetApi.close();
     showToast(`Updated ${product.name}`);
   });
+
+  return sheetApi;
 }
 
 async function mountCartPage(container) {
@@ -409,6 +412,14 @@ async function mountCartPage(container) {
   let detachHeader = () => {};
   let detachSplit = () => {};
   let unsubStore = () => {};
+  let unsubAuth = () => {};
+
+  let authState = getCustomerAuthState();
+  let isAuthenticated = Boolean(authState.authenticated);
+  let wasAuthenticated = Boolean(authState.initialized && authState.authenticated);
+  let sessionExpired = false;
+  let hasLoadedOnce = false;
+  let activeEditSheet = null;
 
   let branches = [];
   let activeBranch = null;
@@ -528,6 +539,7 @@ async function mountCartPage(container) {
   };
 
   const applyPromoCode = async () => {
+    if (!isAuthenticated) return;
     const code = promoDraft.trim().toUpperCase();
     if (!code) {
       promoStatus = { ok: false, message: "Enter a promo code first." };
@@ -635,14 +647,16 @@ async function mountCartPage(container) {
     controls.className = "cart-line__controls";
 
     let currentLine = line;
+    let editBtn = null;
 
     if (line.product) {
-      const editBtn = document.createElement("button");
+      editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "cart-line__edit";
       editBtn.textContent = "Edit options";
       editBtn.addEventListener("click", () => {
-        openEditItemSheet(currentLine, cartStore);
+        if (!isAuthenticated) return;
+        activeEditSheet = openEditItemSheet(currentLine, cartStore);
       });
       controls.appendChild(editBtn);
     } else {
@@ -659,6 +673,7 @@ async function mountCartPage(container) {
     minusBtn.type = "button";
     minusBtn.className = "cart-stepper__btn";
     minusBtn.addEventListener("click", () => {
+      if (!isAuthenticated) return;
       if (currentLine.qty <= MIN_QTY) {
         const rec = cartStore.removeItem(currentLine.lineKey);
         if (rec) {
@@ -666,6 +681,7 @@ async function mountCartPage(container) {
             actionLabel: "Undo",
             duration: 5000,
             onAction: () => {
+              if (!isAuthenticated) return;
               cartStore.undoRemove();
             }
           });
@@ -683,7 +699,7 @@ async function mountCartPage(container) {
     plusBtn.className = "cart-stepper__btn";
     plusBtn.appendChild(createIcon("ico-plus", { size: 17 }));
     plusBtn.addEventListener("click", () => {
-      if (currentLine.qty >= MAX_QTY) return;
+      if (!isAuthenticated || currentLine.qty >= MAX_QTY) return;
       cartStore.updateQuantity(currentLine.lineKey, currentLine.qty + 1);
     });
 
@@ -706,6 +722,23 @@ async function mountCartPage(container) {
 
     const update = (nextLine) => {
       currentLine = nextLine;
+      const locked = !isAuthenticated;
+      card.classList.toggle("is-auth-locked", locked);
+      stepper.classList.toggle("is-auth-locked", locked);
+
+      if (editBtn) {
+        editBtn.disabled = locked;
+        editBtn.setAttribute("aria-disabled", String(locked));
+        editBtn.classList.toggle("is-auth-locked", locked);
+        editBtn.textContent = "";
+        if (locked) {
+          editBtn.appendChild(createIcon("ico-lock", { size: 14 }));
+        }
+        const editLbl = document.createElement("span");
+        editLbl.textContent = "Edit options";
+        editBtn.appendChild(editLbl);
+      }
+
       animateNumberTick(linePrice, nextLine.lineTotal, prevLineTotal, formatPeso);
       prevLineTotal = nextLine.lineTotal;
 
@@ -714,18 +747,27 @@ async function mountCartPage(container) {
       prevQty = nextLine.qty;
 
       const atMin = nextLine.qty <= MIN_QTY;
-      minusBtn.classList.toggle("cart-stepper__btn--danger", atMin);
+      minusBtn.disabled = locked;
+      minusBtn.setAttribute("aria-disabled", String(locked));
+      minusBtn.classList.toggle("is-auth-locked", locked);
+      minusBtn.classList.toggle("cart-stepper__btn--danger", !locked && atMin);
       minusBtn.setAttribute(
         "aria-label",
-        atMin ? `Remove ${nextLine.name} from cart` : `Decrease quantity of ${nextLine.name}`
+        locked
+          ? `Sign in to change ${nextLine.name}`
+          : atMin
+            ? `Remove ${nextLine.name} from cart`
+            : `Decrease quantity of ${nextLine.name}`
       );
       minusBtn.textContent = "";
       minusBtn.appendChild(createIcon(atMin ? "ico-bin" : "ico-minus", { size: 17 }));
 
       const atMax = nextLine.qty >= MAX_QTY;
-      plusBtn.disabled = atMax;
-      plusBtn.setAttribute("aria-label", `Increase quantity of ${nextLine.name}`);
-      capEl.hidden = !atMax;
+      plusBtn.disabled = locked || atMax;
+      plusBtn.setAttribute("aria-disabled", String(locked || atMax));
+      plusBtn.classList.toggle("is-auth-locked", locked);
+      plusBtn.setAttribute("aria-label", locked ? `Sign in to change ${nextLine.name}` : `Increase quantity of ${nextLine.name}`);
+      capEl.hidden = locked || !atMax;
     };
 
     update(line);
@@ -811,8 +853,9 @@ async function mountCartPage(container) {
     rail.className = "cart-upsell__rail";
 
     for (const drink of drinks) {
+      const locked = !isAuthenticated;
       const card = document.createElement("article");
-      card.className = "cart-upsell-card";
+      card.className = `cart-upsell-card${locked ? " is-auth-locked" : ""}`;
 
       const stage = createProductStage(drink, { host: "sheet", size: "upsell" });
       card.appendChild(stage);
@@ -847,14 +890,17 @@ async function mountCartPage(container) {
 
       const addBtn = document.createElement("button");
       addBtn.type = "button";
-      addBtn.className = "cart-upsell-card__add";
-      addBtn.setAttribute("aria-label", `Add ${drink.name} to cart`);
-      addBtn.appendChild(createIcon("ico-plus", { size: 15 }));
+      addBtn.className = `cart-upsell-card__add${locked ? " is-auth-locked" : ""}`;
+      addBtn.disabled = locked;
+      addBtn.setAttribute("aria-disabled", String(locked));
+      addBtn.setAttribute("aria-label", locked ? `Sign in to add ${drink.name} to cart` : `Add ${drink.name} to cart`);
+      addBtn.appendChild(createIcon(locked ? "ico-lock" : "ico-plus", { size: 15 }));
       const addLbl = document.createElement("span");
       addLbl.textContent = "Add";
       addBtn.appendChild(addLbl);
 
       addBtn.addEventListener("click", () => {
+        if (!isAuthenticated) return;
         const sourceImg = stage.querySelector(".flame-stage__img");
         const targetEl =
           document.getElementById("mb-header-cart-link") ||
@@ -882,8 +928,9 @@ async function mountCartPage(container) {
 
   const buildSummaryCard = (state) => {
     const totals = state.totals;
+    const locked = !isAuthenticated;
     const card = document.createElement("div");
-    card.className = "cart-summary";
+    card.className = `cart-summary${locked ? " is-auth-locked" : ""}`;
 
     const head = document.createElement("div");
     head.className = "mb-rivet-head cart-summary__head";
@@ -923,15 +970,20 @@ async function mountCartPage(container) {
     const promoInput = document.createElement("input");
     promoInput.id = "cart-promo-input";
     promoInput.type = "text";
-    promoInput.className = "cart-promo-input";
-    promoInput.placeholder = "Enter promo code";
+    promoInput.className = `cart-promo-input${locked ? " is-auth-locked" : ""}`;
+    promoInput.placeholder = locked ? "Sign in to enter promo code" : "Enter promo code";
     promoInput.autocomplete = "off";
     promoInput.spellcheck = false;
+    promoInput.disabled = locked;
+    promoInput.setAttribute("aria-disabled", String(locked));
     promoInput.value = state.promoCode || promoDraft;
     promoInput.addEventListener("input", () => {
+      if (!isAuthenticated) return;
       promoDraft = promoInput.value;
     });
     promoInput.addEventListener("keydown", (e) => {
+      if (!isAuthenticated) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter") {
         e.preventDefault();
         applyPromoCode();
@@ -943,9 +995,12 @@ async function mountCartPage(container) {
     if (state.promoCode && totals.discountType === "promo") {
       const removeBtn = document.createElement("button");
       removeBtn.type = "button";
-      removeBtn.className = "cart-promo-btn cart-promo-btn--remove";
+      removeBtn.className = `cart-promo-btn cart-promo-btn--remove${locked ? " is-auth-locked" : ""}`;
+      removeBtn.disabled = locked;
+      removeBtn.setAttribute("aria-disabled", String(locked));
       removeBtn.textContent = "Remove";
       removeBtn.addEventListener("click", () => {
+        if (!isAuthenticated) return;
         promoDraft = "";
         promoStatus = null;
         cartStore.clearPromo();
@@ -954,9 +1009,17 @@ async function mountCartPage(container) {
     } else {
       const applyBtn = document.createElement("button");
       applyBtn.type = "button";
-      applyBtn.className = "cart-promo-btn";
-      applyBtn.disabled = promoBusy;
-      applyBtn.textContent = promoBusy ? "Checking..." : "Apply";
+      applyBtn.className = `cart-promo-btn${locked ? " is-auth-locked" : ""}`;
+      applyBtn.disabled = locked || promoBusy;
+      applyBtn.setAttribute("aria-disabled", String(locked || promoBusy));
+      if (locked) {
+        applyBtn.appendChild(createIcon("ico-lock", { size: 14 }));
+        const applyTxt = document.createElement("span");
+        applyTxt.textContent = "Apply";
+        applyBtn.appendChild(applyTxt);
+      } else {
+        applyBtn.textContent = promoBusy ? "Checking..." : "Apply";
+      }
       applyBtn.addEventListener("click", applyPromoCode);
       promoRow.appendChild(applyBtn);
     }
@@ -1088,23 +1151,47 @@ async function mountCartPage(container) {
     const desktopCta = document.createElement("div");
     desktopCta.className = "cart-desktop-cta";
 
-    const proceedBtn = document.createElement("a");
-    proceedBtn.href = "/checkout";
-    proceedBtn.className = "mb-btn mb-btn--accent cart-checkout-btn";
-    const btnText = document.createElement("span");
-    btnText.textContent = `Proceed to Checkout · ${formatPeso(totals.total)}`;
-    proceedBtn.appendChild(btnText);
-    proceedBtn.appendChild(createIcon("ico-arrow-right", { size: 19 }));
+    if (locked) {
+      const lockedBtn = document.createElement("button");
+      lockedBtn.type = "button";
+      lockedBtn.disabled = true;
+      lockedBtn.setAttribute("aria-disabled", "true");
+      lockedBtn.className = "mb-btn mb-btn--accent cart-checkout-btn is-auth-locked";
+      lockedBtn.appendChild(createIcon("ico-lock", { size: 18 }));
+      const btnText = document.createElement("span");
+      btnText.textContent = `Proceed to Checkout · ${formatPeso(totals.total)}`;
+      lockedBtn.appendChild(btnText);
 
-    const auth = getCustomerAuthState();
-    const reassure = document.createElement("div");
-    reassure.className = "cart-cta-reassure";
-    reassure.textContent = auth.authenticated
-      ? "Choose Delivery (Cash) or Pick-up (Pay at the Counter) next"
-      : "Sign in on the next step to place and track your order";
+      const signInBtn = document.createElement("a");
+      signInBtn.href = "/login?next=/cart";
+      signInBtn.className = "mb-btn mb-btn--primary cart-checkout-signin";
+      signInBtn.textContent = "Sign in to check out";
 
-    desktopCta.appendChild(proceedBtn);
-    desktopCta.appendChild(reassure);
+      const reassure = document.createElement("div");
+      reassure.className = "cart-cta-reassure";
+      reassure.textContent = sessionExpired
+        ? "Your session ended. Sign back in to check out."
+        : "Sign in to edit items or check out.";
+
+      desktopCta.appendChild(lockedBtn);
+      desktopCta.appendChild(signInBtn);
+      desktopCta.appendChild(reassure);
+    } else {
+      const proceedBtn = document.createElement("a");
+      proceedBtn.href = "/checkout";
+      proceedBtn.className = "mb-btn mb-btn--accent cart-checkout-btn";
+      const btnText = document.createElement("span");
+      btnText.textContent = `Proceed to Checkout · ${formatPeso(totals.total)}`;
+      proceedBtn.appendChild(btnText);
+      proceedBtn.appendChild(createIcon("ico-arrow-right", { size: 19 }));
+
+      const reassure = document.createElement("div");
+      reassure.className = "cart-cta-reassure";
+      reassure.textContent = "Choose Delivery (Cash) or Pick-up (Pay at the Counter) next";
+
+      desktopCta.appendChild(proceedBtn);
+      desktopCta.appendChild(reassure);
+    }
     card.appendChild(desktopCta);
 
     return card;
@@ -1138,12 +1225,78 @@ async function mountCartPage(container) {
     });
   };
 
+  const buildCartAuthGate = (hasItems) => {
+    const gate = document.createElement("section");
+    gate.className = `cart-auth-gate${sessionExpired ? " is-expired" : ""}`;
+    gate.setAttribute("aria-label", sessionExpired ? "Session ended" : "Sign in to edit cart");
+
+    const lead = document.createElement("div");
+    lead.className = "cart-auth-gate__lead";
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "cart-auth-gate__icon";
+    iconWrap.setAttribute("aria-hidden", "true");
+    iconWrap.appendChild(createIcon("ico-lock", { size: 20 }));
+
+    const copy = document.createElement("div");
+    copy.className = "cart-auth-gate__copy";
+
+    const kicker = document.createElement("span");
+    kicker.className = "cart-auth-gate__kicker";
+    kicker.textContent = sessionExpired ? "SESSION ENDED" : hasItems ? "READ-ONLY TRAY" : "READ-ONLY VIEW";
+
+    const title = document.createElement("h2");
+    title.className = "cart-auth-gate__title";
+    title.textContent = sessionExpired
+      ? "Your session ended"
+      : hasItems
+        ? "Your saved tray is waiting"
+        : "Sign in to build your tray";
+
+    const desc = document.createElement("p");
+    desc.className = "cart-auth-gate__desc";
+    desc.textContent = sessionExpired
+      ? hasItems
+        ? "Your session ended. Sign back in to keep ordering. Your saved tray stays intact until you return."
+        : "Your session ended. Sign back in to start ordering."
+      : hasItems
+        ? "Your saved tray is waiting. Sign in to edit items or check out."
+        : "Browsing is open. Sign in or create an account to add items, use promo codes, and check out.";
+
+    copy.appendChild(kicker);
+    copy.appendChild(title);
+    copy.appendChild(desc);
+
+    lead.appendChild(iconWrap);
+    lead.appendChild(copy);
+
+    const actions = document.createElement("div");
+    actions.className = "cart-auth-gate__actions";
+
+    const signInLink = document.createElement("a");
+    signInLink.className = "mb-btn mb-btn--primary";
+    signInLink.href = "/login?next=/cart";
+    signInLink.textContent = "Sign in";
+
+    const signUpLink = document.createElement("a");
+    signUpLink.className = "mb-btn mb-btn--secondary";
+    signUpLink.href = "/signup?next=/cart";
+    signUpLink.textContent = "Create account";
+
+    actions.appendChild(signInLink);
+    actions.appendChild(signUpLink);
+
+    gate.appendChild(lead);
+    gate.appendChild(actions);
+    return gate;
+  };
+
   const mountActiveShell = (state) => {
     resetShell();
     shellMode = "items";
     mainEl.textContent = "";
 
-    mainEl.appendChild(buildJourneyRail(true));
+    mainEl.appendChild(buildJourneyRail(true, isAuthenticated));
 
     noticeHost = document.createElement("div");
     noticeHost.className = "cart-notice-stack";
@@ -1165,7 +1318,9 @@ async function mountCartPage(container) {
 
     const sub = document.createElement("p");
     sub.className = "cart-hero__sub";
-    sub.textContent = "Fine-tune your stack, pair a cold drink, or apply a promo code before checkout.";
+    sub.textContent = isAuthenticated
+      ? "Fine-tune your stack, pair a cold drink, or apply a promo code before checkout."
+      : "Read-only tray preview. Sign in when you are ready to update items or check out.";
 
     heroCopy.appendChild(ribbon);
     heroCopy.appendChild(title);
@@ -1210,6 +1365,10 @@ async function mountCartPage(container) {
       );
     }
 
+    if (!isAuthenticated) {
+      mainEl.appendChild(buildCartAuthGate(true));
+    }
+
     const layout = document.createElement("div");
     layout.className = "cart-layout";
 
@@ -1235,9 +1394,9 @@ async function mountCartPage(container) {
     const addMoreLink = document.createElement("a");
     addMoreLink.className = "cart-add-more";
     addMoreLink.href = "/order";
-    addMoreLink.appendChild(createIcon("ico-plus", { size: 16 }));
+    addMoreLink.appendChild(createIcon(isAuthenticated ? "ico-plus" : "ico-menu-grid", { size: 16 }));
     const addMoreLbl = document.createElement("span");
-    addMoreLbl.textContent = "Add more";
+    addMoreLbl.textContent = isAuthenticated ? "Add more" : "Browse menu";
     addMoreLink.appendChild(addMoreLbl);
 
     secHead.appendChild(secLeft);
@@ -1269,7 +1428,7 @@ async function mountCartPage(container) {
       shellMode = "empty";
       mainEl.textContent = "";
 
-      mainEl.appendChild(buildJourneyRail(false));
+      mainEl.appendChild(buildJourneyRail(false, isAuthenticated));
 
       const notices = document.createElement("div");
       notices.className = "cart-notice-stack";
@@ -1332,6 +1491,10 @@ async function mountCartPage(container) {
         );
       }
 
+      if (!isAuthenticated) {
+        mainEl.appendChild(buildCartAuthGate(false));
+      }
+
       const empty = document.createElement("section");
       empty.className = "mb-empty-card";
       empty.appendChild(createSpotIllustration("empty-tray"));
@@ -1342,7 +1505,7 @@ async function mountCartPage(container) {
 
       const emptyCopy = document.createElement("p");
       emptyCopy.className = "mb-empty-card__copy";
-      emptyCopy.textContent = "Pick your favorite flame-seared burgers, buddy combos, and chilled drinks from the MenuBurger menu.";
+      emptyCopy.textContent = "Add burgers, buddy combos, or drinks from the MenuBurger menu.";
 
       const browseBtn = document.createElement("a");
       browseBtn.className = "mb-btn mb-btn--primary";
@@ -1394,16 +1557,51 @@ async function mountCartPage(container) {
     }
   };
 
+  const handleAuthUpdate = (nextAuth, { announceExpiry = true } = {}) => {
+    if (disposed) return;
+    const nextAuthed = Boolean(nextAuth?.authenticated);
+    const prevAuthed = isAuthenticated;
+    if (wasAuthenticated && !nextAuthed && announceExpiry) {
+      sessionExpired = true;
+      if (activeEditSheet) {
+        activeEditSheet.close();
+        activeEditSheet = null;
+      }
+      showToast("Your session ended. Sign back in to keep ordering.", {
+        actionLabel: "Sign in",
+        duration: 6000,
+        onAction: () => navigateTo("/login?next=/cart")
+      });
+    }
+    if (nextAuthed) {
+      sessionExpired = false;
+      wasAuthenticated = true;
+    }
+    authState = nextAuth || getCustomerAuthState();
+    isAuthenticated = nextAuthed;
+    if (hasLoadedOnce && prevAuthed !== nextAuthed) {
+      resetShell();
+      buildHeader();
+      render(cartStore.getState());
+    }
+  };
+
   const loadBranchData = async (targetBranchId) => {
     renderLoading();
     try {
-      branches = await fetchBranches();
+      const [authSnap, branchList] = await Promise.all([
+        initCustomerAuth(),
+        fetchBranches()
+      ]);
       if (disposed) return;
+      branches = branchList;
+      handleAuthUpdate(authSnap, { announceExpiry: false });
 
       const resolvedBranchId = targetBranchId || getSelectedBranchId() || cartStore.getState().branchId;
       if (!resolvedBranchId) {
         activeBranch = null;
         catalogItems = [];
+        hasLoadedOnce = true;
         buildHeader();
         render(cartStore.getState());
         return;
@@ -1414,17 +1612,24 @@ async function mountCartPage(container) {
 
       activeBranch = menuData.branch;
       catalogItems = menuData.items || [];
+      hasLoadedOnce = true;
       buildHeader();
       cartStore.setCatalog(activeBranch, catalogItems);
       await hydratePersistedPromo();
     } catch (err) {
       if (disposed) return;
+      hasLoadedOnce = true;
       buildHeader();
       renderLoadError(err?.message);
     }
   };
 
+  unsubAuth = subscribeCustomerAuth((snap) => {
+    handleAuthUpdate(snap, { announceExpiry: true });
+  });
+
   unsubStore = cartStore.subscribe((snap) => {
+    if (!hasLoadedOnce) return;
     render(snap);
   });
 
@@ -1432,6 +1637,11 @@ async function mountCartPage(container) {
 
   return () => {
     disposed = true;
+    if (activeEditSheet) {
+      activeEditSheet.close();
+      activeEditSheet = null;
+    }
+    unsubAuth();
     unsubStore();
     disposeStageCleanups(mainEl);
     detachHeader();

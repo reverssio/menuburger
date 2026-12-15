@@ -402,7 +402,7 @@ export function init3DExperience(container) {
     const C = smoothstep(0.1, 1, g.order);
     const T = smoothstep(0, 1, g.finaleIn);
     const y = smoothstep(0, 1, g.finale);
-    const orderVacate = smoothstep(0.05, 0.42, g.order) * (1 - smoothstep(0.42, 0.88, g.finaleIn));
+    const orderVacate = smoothstep(0.05, 0.42, g.order) * (1 - smoothstep(0.58, 0.94, g.finaleIn));
     const orderVisibility = 1 - orderVacate;
 
     const R = Math.max(S, appState.click) * (1 - T) + 0.75 * Math.sin(Math.PI * T);

@@ -8,3 +8,5 @@ database/backups/
 public_empty/
 .DS_Store
 Thumbs.db
+accounts.txt
+docs/MenuBurger-System-Workflow-Guide.pdf
