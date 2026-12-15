@@ -1,5 +1,6 @@
 let transitionGen = 0;
 let activeWaveRaf = 0;
+let activeWaveCleanupTimer = 0;
 let activeWaveCanvas = null;
 let activeFallbackTimer = 0;
 let activeReducedTimer = 0;
@@ -36,6 +37,10 @@ function cleanupWaveArtifacts() {
     cancelAnimationFrame(activeWaveRaf);
     activeWaveRaf = 0;
   }
+  if (activeWaveCleanupTimer) {
+    clearTimeout(activeWaveCleanupTimer);
+    activeWaveCleanupTimer = 0;
+  }
   if (activeFallbackTimer) {
     clearTimeout(activeFallbackTimer);
     activeFallbackTimer = 0;
@@ -58,6 +63,10 @@ function cleanupWaveArtifacts() {
       "mb-theme-reduced-fade"
     );
   }
+}
+
+export function isThemeTransitionActive() {
+  return Boolean(activeViewTransition || activeWaveCanvas || activeReducedTimer || activeFallbackTimer);
 }
 
 export function cancelThemeTransition() {
@@ -130,6 +139,10 @@ function launchGlassWaveRing({ ox, oy, maxRadius, durationMs, enteringGlass, myG
       activeWaveRaf = requestAnimationFrame(drawFrame);
     } else {
       activeWaveRaf = 0;
+      if (activeWaveCleanupTimer) {
+        clearTimeout(activeWaveCleanupTimer);
+        activeWaveCleanupTimer = 0;
+      }
       if (activeWaveCanvas === canvas) {
         canvas.remove();
         activeWaveCanvas = null;
@@ -138,6 +151,21 @@ function launchGlassWaveRing({ ox, oy, maxRadius, durationMs, enteringGlass, myG
   };
 
   activeWaveRaf = requestAnimationFrame(drawFrame);
+  if (activeWaveCleanupTimer) clearTimeout(activeWaveCleanupTimer);
+  activeWaveCleanupTimer = setTimeout(() => {
+    activeWaveCleanupTimer = 0;
+    if (myGen !== transitionGen) return;
+    if (activeWaveRaf) {
+      cancelAnimationFrame(activeWaveRaf);
+      activeWaveRaf = 0;
+    }
+    if (activeWaveCanvas === canvas) {
+      try {
+        canvas.remove();
+      } catch {}
+      activeWaveCanvas = null;
+    }
+  }, durationMs + 80);
 }
 
 export function triggerCrossTabThemeFade() {
@@ -230,10 +258,24 @@ export function runThemeTransition({ fromTheme, toTheme, applyDom, onSettled = n
 
     activeViewTransition = vt;
 
+    const scheduleFallback = (delayMs) => {
+      if (activeFallbackTimer) clearTimeout(activeFallbackTimer);
+      activeFallbackTimer = setTimeout(() => {
+        if (myGen !== transitionGen) return;
+        transitionGen += 1;
+        applyOnce();
+        cleanupWaveArtifacts();
+        settleOnce();
+      }, delayMs);
+    };
+
+    scheduleFallback(Math.max(950, durationMs + 500));
+
     if (vt && vt.ready && typeof vt.ready.then === "function") {
       vt.ready
         .then(() => {
           if (myGen !== transitionGen) return;
+          scheduleFallback(durationMs + 450);
           try {
             root.animate(
               {
@@ -260,16 +302,14 @@ export function runThemeTransition({ fromTheme, toTheme, applyDom, onSettled = n
             });
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (myGen !== transitionGen) return;
+          transitionGen += 1;
+          applyOnce();
+          cleanupWaveArtifacts();
+          settleOnce();
+        });
     }
-
-    activeFallbackTimer = setTimeout(() => {
-      if (myGen !== transitionGen) return;
-      transitionGen += 1;
-      applyOnce();
-      cleanupWaveArtifacts();
-      settleOnce();
-    }, durationMs + 320);
 
     if (vt && vt.finished && typeof vt.finished.finally === "function") {
       vt.finished.finally(() => {

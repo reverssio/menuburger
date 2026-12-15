@@ -11,7 +11,7 @@ import {
   PREFS_STORAGE_KEY
 } from "/shared/config.js";
 import { requestJson } from "./api.js";
-import { runThemeTransition, triggerCrossTabThemeFade } from "./theme-transition.js";
+import { isThemeTransitionActive, runThemeTransition, triggerCrossTabThemeFade } from "./theme-transition.js";
 
 function safeGet(key) {
   try {
@@ -229,6 +229,9 @@ export function syncLiquidGlassForContainer(container = null) {
   if (typeof document === "undefined") return;
   const theme = normalizeThemePref(document.documentElement?.dataset?.theme || getUiPrefs().themePref);
   applyThemeMeta(theme);
+  if (theme === "liquid-glass" && !isGlassSuppressedByMedia() && isThemeTransitionActive()) {
+    return;
+  }
   ensureLiquidGlassState(theme, container || document);
 }
 
@@ -265,14 +268,14 @@ export function saveUiPrefs(patchObj, { broadcast = true, animate = false, origi
     notifyUiPrefs(next);
   };
   if (animate && prevTheme !== next.themePref) {
+    if (prevTheme === "liquid-glass" && next.themePref !== "liquid-glass") {
+      ensureLiquidGlassState(next.themePref, document);
+    }
     runThemeTransition({
       fromTheme: prevTheme,
       toTheme: next.themePref,
       originEl,
       applyDom: () => {
-        if (prevTheme === "liquid-glass" && next.themePref !== "liquid-glass") {
-          ensureLiquidGlassState(next.themePref, document);
-        }
         applyVisualsNow(next.themePref === "liquid-glass");
       },
       onSettled: () => {
