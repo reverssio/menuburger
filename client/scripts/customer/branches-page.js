@@ -303,7 +303,7 @@ function updateCartNotice(noticeEl, cartState, branches) {
   noticeEl.hidden = false;
 }
 
-async function mountBranchesPage(container) {
+function mountBranchesPage(container) {
   ensureIconSprite();
 
   let disposed = false;
@@ -430,7 +430,7 @@ async function mountBranchesPage(container) {
   };
 }
 
-async function mountNotFoundPage(container) {
+function mountNotFoundPage(container) {
   ensureIconSprite();
 
   let disposed = false;

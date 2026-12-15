@@ -42,7 +42,7 @@ import {
 } from "/scripts/core/ui-shell.js";
 
 registerPageController("settings", {
-  async mount(container) {
+  mount(container) {
     ensureIconSprite();
     ensureLiveAnnouncer();
     const headerHost = container.querySelector("#settings-header-host");
@@ -959,11 +959,11 @@ registerPageController("settings", {
         btn.appendChild(hintSpan);
         btn.addEventListener("click", () => {
           if (active) return;
-          saveUiPrefs({ defaultServiceMode: m.value });
+          saveUiPrefs({ defaultServiceMode: m.value }, { explicit: true });
           cartStore.setOrderType(m.value);
           persistProfilePref({ preferredServiceMode: m.value });
           render();
-          showToast(`Default mode set to ${m.label}.`);
+          announceFormMessage(`Default order mode set to ${m.label}.`);
         });
         modeSeg.appendChild(btn);
       });
@@ -1012,9 +1012,9 @@ registerPageController("settings", {
 
       const selectTheme = (opt, originEl = null) => {
         if (uiPrefs.themePref === opt.value) return;
-        saveUiPrefs({ themePref: opt.value }, { animate: true, originEl });
+        saveUiPrefs({ themePref: opt.value }, { animate: true, originEl, explicit: true });
         persistProfilePref({ themePref: opt.value });
-        showToast(`Theme set to ${opt.label}.`);
+        announceFormMessage(`Theme set to ${opt.label}.`);
       };
 
       themeOptions.forEach((opt, idx) => {
@@ -1107,10 +1107,10 @@ registerPageController("settings", {
         btn.textContent = opt.label;
         btn.addEventListener("click", () => {
           if (active) return;
-          saveUiPrefs({ motionPref: opt.value });
+          saveUiPrefs({ motionPref: opt.value }, { explicit: true });
           persistProfilePref({ reducedMotionPref: opt.value });
           render();
-          showToast(`Motion set to ${opt.label}.`);
+          announceFormMessage(`Motion set to ${opt.label}.`);
         });
         motSeg.appendChild(btn);
       });
@@ -1458,31 +1458,32 @@ registerPageController("settings", {
       if (!disposed) render();
     });
 
-    const [authRes, branchList] = await Promise.all([
+    Promise.all([
       initCustomerAuth().catch(() => getCustomerAuthState()),
       fetchBranches().catch(() => [])
-    ]);
-    if (disposed) return () => {};
-    authState = authRes;
-    branches = Array.isArray(branchList) ? branchList : [];
-    mfaState.enabled = Boolean(authState.customer?.twoFactorEnabled);
-    mfaState.recoveryCodesRemaining = Number(authState.customer?.recoveryCodesRemaining) || 0;
-    renderHeader();
-    render();
+    ]).then(([authRes, branchList]) => {
+      if (disposed) return;
+      authState = authRes;
+      branches = Array.isArray(branchList) ? branchList : [];
+      mfaState.enabled = Boolean(authState.customer?.twoFactorEnabled);
+      mfaState.recoveryCodesRemaining = Number(authState.customer?.recoveryCodesRemaining) || 0;
+      renderHeader();
+      render();
 
-    if (authState.authenticated) {
-      getCustomerTwoFactorStatus()
-        .then((res) => {
-          if (disposed || !res?.ok) return;
-          mfaState.enabled = Boolean(res.enabled);
-          mfaState.recoveryCodesRemaining = Number(res.recoveryCodesRemaining) || 0;
-          if (typeof res.hasPassword === "boolean") {
-            mfaState.hasPassword = res.hasPassword;
-          }
-          render();
-        })
-        .catch(() => {});
-    }
+      if (authState.authenticated) {
+        getCustomerTwoFactorStatus()
+          .then((res) => {
+            if (disposed || !res?.ok) return;
+            mfaState.enabled = Boolean(res.enabled);
+            mfaState.recoveryCodesRemaining = Number(res.recoveryCodesRemaining) || 0;
+            if (typeof res.hasPassword === "boolean") {
+              mfaState.hasPassword = res.hasPassword;
+            }
+            render();
+          })
+          .catch(() => {});
+      }
+    });
 
     return () => {
       disposed = true;

@@ -620,6 +620,48 @@ function renderPanel() {
 
   container.appendChild(board);
   container.appendChild(buildRecentlyReadyStrip(readyOrders));
+
+  const sentCard = document.createElement("section");
+  sentCard.className = "staff-card";
+  const sHead = document.createElement("div");
+  sHead.className = "staff-card__head";
+  const sTitleWrap = document.createElement("div");
+  const sH2 = document.createElement("h2");
+  sH2.className = "staff-card__title";
+  sH2.textContent = "Anonymous Kitchen Item Sentiment";
+  const sSub = document.createElement("p");
+  sSub.className = "staff-muted";
+  sSub.textContent = `${state.kitchenFeedback?.totalRatedOrders || 0} rated branch orders — aggregated likes and needs-work counts only.`;
+  sTitleWrap.appendChild(sH2);
+  sTitleWrap.appendChild(sSub);
+  sHead.appendChild(sTitleWrap);
+  sentCard.appendChild(sHead);
+
+  const sentRows = Array.isArray(state.kitchenFeedback?.itemSentiment) ? state.kitchenFeedback.itemSentiment : [];
+  if (sentRows.length === 0) {
+    const emptyP = document.createElement("p");
+    emptyP.className = "staff-muted";
+    emptyP.textContent = "No item sentiment recorded for this branch yet.";
+    sentCard.appendChild(emptyP);
+  } else {
+    const list = document.createElement("div");
+    list.className = "staff-fb-sent-list";
+    for (const row of sentRows.slice(0, 12)) {
+      const r = document.createElement("div");
+      r.className = "staff-fb-sent-row";
+      const nm = document.createElement("span");
+      nm.textContent = row.productName;
+      const stats = document.createElement("span");
+      stats.className = "staff-mono";
+      stats.textContent = `${row.likes} liked · ${row.dislikes} needs work`;
+      r.appendChild(nm);
+      r.appendChild(stats);
+      list.appendChild(r);
+    }
+    sentCard.appendChild(list);
+  }
+  container.appendChild(sentCard);
+
   panelHost.appendChild(container);
 }
 
@@ -628,8 +670,12 @@ async function loadOrders(showErrors = true) {
   state.isFetching = true;
   renderBanner();
   try {
-    const data = await staffApi.getOrders();
+    const [data, fbData] = await Promise.all([
+      staffApi.getOrders(),
+      staffApi.getFeedback().catch(() => null)
+    ]);
     state.orders = Array.isArray(data.orders) ? data.orders : [];
+    if (fbData?.ok) state.kitchenFeedback = fbData;
     state.lastUpdated = new Date();
   } catch (err) {
     if (showErrors) {

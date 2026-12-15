@@ -465,3 +465,136 @@ export function validatePasswordPolicy(password) {
   }
   return { valid: true, error: "" };
 }
+
+export const MAX_FEEDBACK_TEXT_LENGTH = 500;
+export const FEEDBACK_TRIAGE_STATUSES = ["new", "acknowledged", "resolved"];
+
+export function stripFeedbackMarkup(raw) {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/<[^>]*>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseOptionalRating(raw, label) {
+  if (raw === null || raw === undefined || raw === "") {
+    return { valid: true, value: null, error: "" };
+  }
+  const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(num) || num < 1 || num > 5) {
+    return { valid: false, value: null, error: `${label} must be a whole number from 1 to 5.` };
+  }
+  return { valid: true, value: num, error: "" };
+}
+
+export function validateCustomerFeedback(input = {}) {
+  const body = input && typeof input === "object" ? input : {};
+  const errors = {};
+
+  const rawOverall = body.overallRating;
+  const overallNum = typeof rawOverall === "number" ? rawOverall : Number(String(rawOverall ?? "").trim());
+  if (!Number.isInteger(overallNum) || overallNum < 1 || overallNum > 5) {
+    errors.overallRating = "Choose an overall rating from 1 to 5.";
+  }
+
+  const foodRes = parseOptionalRating(body.foodQualityRating, "Food quality rating");
+  if (!foodRes.valid) errors.foodQualityRating = foodRes.error;
+
+  const speedRes = parseOptionalRating(body.speedRating, "Speed rating");
+  if (!speedRes.valid) errors.speedRating = speedRes.error;
+
+  const serviceRes = parseOptionalRating(body.serviceRating, "Service rating");
+  if (!serviceRes.valid) errors.serviceRating = serviceRes.error;
+
+  let wouldOrderAgain = null;
+  if (body.wouldOrderAgain !== null && body.wouldOrderAgain !== undefined && body.wouldOrderAgain !== "") {
+    if (typeof body.wouldOrderAgain === "boolean") {
+      wouldOrderAgain = body.wouldOrderAgain;
+    } else if (body.wouldOrderAgain === "yes" || body.wouldOrderAgain === "true") {
+      wouldOrderAgain = true;
+    } else if (body.wouldOrderAgain === "no" || body.wouldOrderAgain === "false") {
+      wouldOrderAgain = false;
+    } else {
+      errors.wouldOrderAgain = "Choose yes or no for ordering again.";
+    }
+  }
+
+  const comment = stripFeedbackMarkup(typeof body.comment === "string" ? body.comment : "");
+  if (comment.length > MAX_FEEDBACK_TEXT_LENGTH) {
+    errors.comment = `Comment must be ${MAX_FEEDBACK_TEXT_LENGTH} characters or fewer.`;
+  }
+
+  const followUpNote = stripFeedbackMarkup(typeof body.followUpNote === "string" ? body.followUpNote : "");
+  if (followUpNote.length > MAX_FEEDBACK_TEXT_LENGTH) {
+    errors.followUpNote = `Follow-up note must be ${MAX_FEEDBACK_TEXT_LENGTH} characters or fewer.`;
+  }
+
+  const allowPublicDisplay = Boolean(body.allowPublicDisplay);
+
+  const normalizedItems = [];
+  if (body.items !== undefined && body.items !== null) {
+    if (!Array.isArray(body.items)) {
+      errors.items = "Item ratings must be a list.";
+    } else if (body.items.length > 50) {
+      errors.items = "Too many item ratings were sent.";
+    } else {
+      const seen = new Set();
+      for (const entry of body.items) {
+        if (!entry || typeof entry !== "object") {
+          errors.items = "Each item rating must include an item ID and sentiment.";
+          break;
+        }
+        const rawId = entry.orderItemId ?? entry.order_item_id;
+        const idNum = typeof rawId === "number" ? rawId : Number.parseInt(String(rawId ?? "").trim(), 10);
+        const sentiment = typeof entry.sentiment === "string" ? entry.sentiment.trim().toLowerCase() : "";
+        if (!Number.isSafeInteger(idNum) || idNum <= 0 || !["like", "dislike"].includes(sentiment)) {
+          errors.items = "Each item rating needs a valid item and like or dislike.";
+          break;
+        }
+        if (seen.has(idNum)) continue;
+        seen.add(idNum);
+        normalizedItems.push({ orderItemId: idNum, sentiment });
+      }
+    }
+  }
+
+  const firstErrorField = Object.keys(errors)[0] || null;
+  return {
+    valid: !firstErrorField,
+    firstErrorField,
+    errors,
+    normalized: {
+      overallRating: Number.isInteger(overallNum) ? overallNum : null,
+      foodQualityRating: foodRes.value,
+      speedRating: speedRes.value,
+      serviceRating: serviceRes.value,
+      wouldOrderAgain,
+      comment: comment || null,
+      followUpNote: followUpNote || null,
+      allowPublicDisplay,
+      items: normalizedItems
+    }
+  };
+}
+
+export function validateStaffFeedbackTriage(input = {}) {
+  const body = input && typeof input === "object" ? input : {};
+  const nextStatus = typeof body.nextStatus === "string" ? body.nextStatus.trim().toLowerCase() : "";
+  if (!FEEDBACK_TRIAGE_STATUSES.includes(nextStatus)) {
+    return { valid: false, value: "", error: "Choose new, acknowledged, or resolved." };
+  }
+  return { valid: true, value: nextStatus, error: "" };
+}
+
+export function validateStaffFeedbackReply(input = {}) {
+  const body = input && typeof input === "object" ? input : {};
+  const text = stripFeedbackMarkup(typeof body.replyText === "string" ? body.replyText : "");
+  if (!text) {
+    return { valid: false, value: "", error: "Write a reply before sending." };
+  }
+  if (text.length > MAX_FEEDBACK_TEXT_LENGTH) {
+    return { valid: false, value: text, error: `Reply must be ${MAX_FEEDBACK_TEXT_LENGTH} characters or fewer.` };
+  }
+  return { valid: true, value: text, error: "" };
+}

@@ -18,12 +18,18 @@ import {
 } from "/scripts/core/cart-store.js";
 import {
   claimGuestOrders,
+  fetchCustomerFeedbackStatus,
   fetchCustomerOrders,
   getCachedCustomerOrders,
   getCustomerAuthState,
   initCustomerAuth,
   subscribeCustomerAuth
 } from "/scripts/core/customer-auth.js";
+import {
+  hasUnseenBranchReply,
+  markBranchReplySeen,
+  openFeedbackSheet
+} from "/scripts/core/feedback-ui.js";
 import {
   createIcon,
   createSpotIllustration,
@@ -39,6 +45,7 @@ import {
   mountCustomerHeader,
   mountOfflineBanner,
   openConfirmSheet,
+  setOrdersNavDot,
   showToast
 } from "/scripts/core/ui-shell.js";
 import {
@@ -265,7 +272,7 @@ function createLookupSection(onSubmit) {
 }
 
 registerPageController("orders", {
-  async mount(container) {
+  mount(container) {
     ensureIconSprite();
     const detachOffline = mountOfflineBanner();
     const lenisApi = createSubpageLenis();
@@ -281,6 +288,7 @@ registerPageController("orders", {
     let pollTimer = null;
     let isAuthenticated = false;
     let currentOrders = [];
+    let feedbackByOrder = new Map();
 
     const stopPolling = () => {
       if (pollTimer) {
@@ -637,6 +645,95 @@ registerPageController("orders", {
       actions.appendChild(viewLink);
       actions.appendChild(reorderBtn);
       inner.appendChild(actions);
+
+      if (isAuthenticated && order.status === "completed") {
+        const fbInfo = feedbackByOrder.get(order.orderNumber) || null;
+        const fbRow = document.createElement("div");
+        fbRow.className = "fb-card-row";
+
+        if (fbInfo?.hasFeedback) {
+          const scoreEl = document.createElement("span");
+          scoreEl.className = "fb-card-row__score";
+          scoreEl.textContent = `Your rating: ${fbInfo.overallRating} / 5`;
+          fbRow.appendChild(scoreEl);
+
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "fb-card-row__btn fb-card-row__btn--ghost";
+          editBtn.textContent = fbInfo.canEdit ? "Edit rating" : "View rating";
+          editBtn.addEventListener("click", () => {
+            openFeedbackSheet({
+              orderNumber: order.orderNumber,
+              orderType: order.orderType,
+              items: [],
+              existingFeedback: null,
+              readOnly: !fbInfo.canEdit,
+              onSaved: (savedFb) => {
+                if (destroyed) return;
+                feedbackByOrder.set(order.orderNumber, {
+                  ...fbInfo,
+                  hasFeedback: true,
+                  overallRating: savedFb.overallRating,
+                  canEdit: Boolean(savedFb.canEdit),
+                  editLockedAt: savedFb.editLockedAt
+                });
+                renderPage({ orders: currentOrders, syncing: false });
+              }
+            });
+          });
+          fbRow.appendChild(editBtn);
+          inner.appendChild(fbRow);
+
+          if (fbInfo.hasPublicReply && fbInfo.publicReplyText) {
+            markBranchReplySeen(order.orderNumber, fbInfo.publicReplyAt);
+            const replyBox = document.createElement("div");
+            replyBox.className = "fb-reply-box";
+            const rHead = document.createElement("div");
+            rHead.className = "fb-reply-box__head";
+            rHead.textContent = `Branch reply · ${order.branchName || "MenuBurger"}`;
+            const rText = document.createElement("p");
+            rText.className = "fb-reply-box__text";
+            rText.textContent = fbInfo.publicReplyText;
+            replyBox.appendChild(rHead);
+            replyBox.appendChild(rText);
+            inner.appendChild(replyBox);
+          }
+        } else {
+          const promptEl = document.createElement("span");
+          promptEl.className = "fb-card-row__score";
+          promptEl.textContent = "Order complete";
+          fbRow.appendChild(promptEl);
+
+          const rateBtn = document.createElement("button");
+          rateBtn.type = "button";
+          rateBtn.className = "fb-card-row__btn";
+          rateBtn.textContent = "Rate this order";
+          rateBtn.addEventListener("click", () => {
+            openFeedbackSheet({
+              orderNumber: order.orderNumber,
+              orderType: order.orderType,
+              items: [],
+              existingFeedback: null,
+              readOnly: false,
+              onSaved: (savedFb) => {
+                if (destroyed) return;
+                feedbackByOrder.set(order.orderNumber, {
+                  orderNumber: order.orderNumber,
+                  hasFeedback: true,
+                  overallRating: savedFb.overallRating,
+                  canEdit: Boolean(savedFb.canEdit),
+                  editLockedAt: savedFb.editLockedAt,
+                  hasPublicReply: false
+                });
+                renderPage({ orders: currentOrders, syncing: false });
+              }
+            });
+          });
+          fbRow.appendChild(rateBtn);
+          inner.appendChild(fbRow);
+        }
+      }
+
       card.appendChild(inner);
 
       return card;
@@ -844,6 +941,19 @@ registerPageController("orders", {
     };
 
     const hydrateOrders = async ({ showSuccessToast = false, silent = false } = {}) => {
+      let timedOut = false;
+      const safetyTimer = setTimeout(() => {
+        timedOut = true;
+        if (!destroyed && root) {
+          const btn = root.querySelector(".po-refresh-btn");
+          if (btn && btn.disabled) {
+            btn.disabled = false;
+            btn.classList.remove("is-spinning");
+            const span = btn.querySelector("span");
+            if (span) span.textContent = "Refresh";
+          }
+        }
+      }, 10000);
       try {
         if (isAuthenticated) {
           const legacyTokens = getSavedOrderTokens();
@@ -853,31 +963,56 @@ registerPageController("orders", {
               if (claimed?.claimed > 0) clearSavedOrderTokens();
             } catch {}
           }
-          const res = await fetchCustomerOrders();
+          const [res, fbStatus] = await Promise.all([
+            fetchCustomerOrders(),
+            fetchCustomerFeedbackStatus().catch(() => null)
+          ]);
           if (destroyed) return;
+          feedbackByOrder = new Map();
+          if (fbStatus?.ok && Array.isArray(fbStatus.orders)) {
+            for (const entry of fbStatus.orders) {
+              if (entry?.orderNumber) feedbackByOrder.set(entry.orderNumber, entry);
+            }
+            const showDot =
+              Number(fbStatus.unratedRecentCount) > 0 ||
+              hasUnseenBranchReply(fbStatus.orders);
+            setOrdersNavDot(showDot);
+          }
           const list = Array.isArray(res?.orders) ? res.orders.map(normalizeOrder).filter(Boolean) : [];
-          renderPage({ orders: list });
+          renderPage({ orders: list, syncing: false });
           if (showSuccessToast) showToast("Orders refreshed.");
           return;
         }
 
         const saved = getSavedOrderTokens();
         if (!saved.length) {
-          renderPage({ orders: [] });
+          renderPage({ orders: [], syncing: false });
           return;
         }
         const res = await lookupSavedOrders(saved);
         if (destroyed) return;
         const list = Array.isArray(res?.orders) ? res.orders.map(normalizeOrder).filter(Boolean) : [];
-        renderPage({ orders: list });
+        renderPage({ orders: list, syncing: false });
         if (showSuccessToast) showToast("Orders refreshed.");
       } catch (err) {
         if (destroyed) return;
         if (silent && currentOrders.length > 0) return;
         renderPage({
           orders: currentOrders,
+          syncing: false,
           error: err?.message || "Unable to reach MenuBurger server. Check your connection and try again."
         });
+      } finally {
+        clearTimeout(safetyTimer);
+        if (!destroyed && !timedOut && root) {
+          const btn = root.querySelector(".po-refresh-btn");
+          if (btn && btn.disabled) {
+            btn.disabled = false;
+            btn.classList.remove("is-spinning");
+            const span = btn.querySelector("span");
+            if (span) span.textContent = "Refresh";
+          }
+        }
       }
     };
 
@@ -897,14 +1032,18 @@ registerPageController("orders", {
       : [];
     if (cachedOrders.length > 0) {
       isAuthenticated = true;
-      renderPage({ orders: cachedOrders, syncing: true });
+      renderPage({ orders: cachedOrders, syncing: false });
+    } else if (initialAuth.initialized && !initialAuth.authenticated) {
+      isAuthenticated = false;
+      renderPage({ orders: [], syncing: false });
     }
 
-    const auth = await initCustomerAuth();
-    if (destroyed) return () => {};
-    isAuthenticated = Boolean(auth.authenticated);
-
-    await hydrateOrders({ showSuccessToast: false });
+    (async () => {
+      const auth = await initCustomerAuth().catch(() => getCustomerAuthState());
+      if (destroyed) return;
+      isAuthenticated = Boolean(auth?.authenticated);
+      await hydrateOrders({ showSuccessToast: false, silent: cachedOrders.length > 0 });
+    })();
 
     return () => {
       destroyed = true;

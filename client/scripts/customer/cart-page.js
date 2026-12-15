@@ -403,7 +403,7 @@ function openEditItemSheet(line, cartStore) {
   return sheetApi;
 }
 
-async function mountCartPage(container) {
+function mountCartPage(container) {
   ensureIconSprite();
   let disposed = false;
 
@@ -1691,7 +1691,7 @@ async function mountCartPage(container) {
     render(snap);
   });
 
-  await loadBranchData(getSelectedBranchId() || cartStore.getState().branchId);
+  loadBranchData(getSelectedBranchId() || cartStore.getState().branchId);
 
   return () => {
     disposed = true;

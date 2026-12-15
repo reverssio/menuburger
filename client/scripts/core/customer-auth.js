@@ -62,6 +62,71 @@ let glassGen = 0;
 
 const VALID_THEME_PREFS = ["default", "liquid-glass", "dark"];
 const VALID_MOTION_PREFS = ["system", "reduce", "no-preference"];
+const UI_PREFS_COOKIE_KEY = "mb_ui_prefs";
+let storagePersistRequested = false;
+
+function requestPersistentStorageOnce() {
+  if (storagePersistRequested || typeof navigator === "undefined") return;
+  storagePersistRequested = true;
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === "function") {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch {}
+}
+
+function toPrefTs(val) {
+  if (typeof val === "number") return Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
+  if (typeof val === "string" && val.trim()) {
+    const asNum = Number(val);
+    if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum);
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return 0;
+}
+
+function readUiPrefsCookie() {
+  if (typeof document === "undefined") return null;
+  try {
+    const rawCookie = document.cookie || "";
+    if (!rawCookie) return null;
+    for (const part of rawCookie.split(";")) {
+      const seg = part.trim();
+      if (seg.startsWith(`${UI_PREFS_COOKIE_KEY}=`)) {
+        const parsed = JSON.parse(decodeURIComponent(seg.slice(UI_PREFS_COOKIE_KEY.length + 1)));
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function writeUiPrefsCookie(prefs) {
+  if (typeof document === "undefined") return;
+  try {
+    const payload = encodeURIComponent(
+      JSON.stringify({
+        t: normalizeThemePref(prefs.themePref),
+        m: normalizeMotionPref(prefs.motionPref),
+        s: prefs.defaultServiceMode === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP,
+        tu: toPrefTs(prefs.themeUpdatedAt),
+        mu: toPrefTs(prefs.motionUpdatedAt),
+        su: toPrefTs(prefs.modeUpdatedAt)
+      })
+    );
+    const secure = typeof window !== "undefined" && window.location?.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `${UI_PREFS_COOKIE_KEY}=${payload}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+  } catch {}
+}
+
+function clearUiPrefsCookie() {
+  if (typeof document === "undefined") return;
+  try {
+    const secure = typeof window !== "undefined" && window.location?.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `${UI_PREFS_COOKIE_KEY}=; Path=/; Max-Age=0; SameSite=Lax${secure}`;
+  } catch {}
+}
 
 function normalizeThemePref(pref) {
   return VALID_THEME_PREFS.includes(pref) ? pref : "default";
@@ -148,7 +213,7 @@ function ensureLiquidGlassState(theme, container = null) {
     path = window.location.pathname || "";
   } catch {}
   const isLanding = path === "/" || path === "/index.html" || document.documentElement?.dataset?.mbNamespace === "landing";
-  const shouldDisable = theme !== "liquid-glass" || isGlassSuppressedByMedia() || (isLanding && !isMobileBottomNavViewport());
+  const shouldDisable = theme !== "liquid-glass" || isGlassSuppressedByMedia() || isLanding;
   if (shouldDisable) {
     glassGen += 1;
     if (glassEngineMod) {
@@ -163,7 +228,7 @@ function ensureLiquidGlassState(theme, container = null) {
   const target = container || document;
   if (glassEngineMod) {
     try {
-      glassEngineMod.initLiquidGlassEngine(target, { bottomNavOnly: isLanding });
+      glassEngineMod.initLiquidGlassEngine(target);
     } catch {}
     return;
   }
@@ -190,9 +255,9 @@ function ensureLiquidGlassState(theme, container = null) {
     } catch {}
     const curLanding =
       curPath === "/" || curPath === "/index.html" || document.documentElement?.dataset?.mbNamespace === "landing";
-    if (curLanding && !isMobileBottomNavViewport()) return;
+    if (curLanding) return;
     try {
-      mod.initLiquidGlassEngine(target, { bottomNavOnly: curLanding });
+      mod.initLiquidGlassEngine(target);
     } catch {}
   });
 }
@@ -236,32 +301,82 @@ export function syncLiquidGlassForContainer(container = null) {
 }
 
 export function getUiPrefs() {
-  const saved = readJsonStorage(CUSTOMER_UI_PREFS_KEY, {});
+  const loc = readJsonStorage(CUSTOMER_UI_PREFS_KEY, null);
+  const ck = readUiPrefsCookie();
+
+  const lTheme = VALID_THEME_PREFS.includes(loc?.themePref) ? loc.themePref : null;
+  const cThemeRaw = ck?.t ?? ck?.themePref;
+  const cTheme = VALID_THEME_PREFS.includes(cThemeRaw) ? cThemeRaw : null;
+  const lTu = toPrefTs(loc?.themeUpdatedAt || (lTheme && lTheme !== "default" ? 1 : 0));
+  const cTu = toPrefTs(ck?.tu ?? ck?.themeUpdatedAt ?? (cTheme && cTheme !== "default" ? 1 : 0));
+
+  const lMotion = VALID_MOTION_PREFS.includes(loc?.motionPref) ? loc.motionPref : null;
+  const cMotionRaw = ck?.m ?? ck?.motionPref;
+  const cMotion = VALID_MOTION_PREFS.includes(cMotionRaw) ? cMotionRaw : null;
+  const lMu = toPrefTs(loc?.motionUpdatedAt || (lMotion && lMotion !== "system" ? 1 : 0));
+  const cMu = toPrefTs(ck?.mu ?? ck?.motionUpdatedAt ?? (cMotion && cMotion !== "system" ? 1 : 0));
+
+  const lMode = loc?.defaultServiceMode === ORDER_TYPE_DELIVERY
+    ? ORDER_TYPE_DELIVERY
+    : loc?.defaultServiceMode === ORDER_TYPE_PICKUP
+      ? ORDER_TYPE_PICKUP
+      : null;
+  const cModeRaw = ck?.s ?? ck?.defaultServiceMode;
+  const cMode = cModeRaw === ORDER_TYPE_DELIVERY
+    ? ORDER_TYPE_DELIVERY
+    : cModeRaw === ORDER_TYPE_PICKUP
+      ? ORDER_TYPE_PICKUP
+      : null;
+  const lSu = toPrefTs(loc?.modeUpdatedAt || (lMode && lMode !== ORDER_TYPE_PICKUP ? 1 : 0));
+  const cSu = toPrefTs(ck?.su ?? ck?.modeUpdatedAt ?? (cMode && cMode !== ORDER_TYPE_PICKUP ? 1 : 0));
+
+  const themePref = lTheme && (!cTheme || lTu >= cTu) ? lTheme : (cTheme || "default");
+  const themeUpdatedAt = lTheme && (!cTheme || lTu >= cTu) ? lTu : (cTheme ? cTu : 0);
+
+  const motionPref = lMotion && (!cMotion || lMu >= cMu) ? lMotion : (cMotion || "system");
+  const motionUpdatedAt = lMotion && (!cMotion || lMu >= cMu) ? lMu : (cMotion ? cMu : 0);
+
+  const defaultServiceMode = lMode && (!cMode || lSu >= cSu) ? lMode : (cMode || ORDER_TYPE_PICKUP);
+  const modeUpdatedAt = lMode && (!cMode || lSu >= cSu) ? lSu : (cMode ? cSu : 0);
+
   return {
-    themePref: normalizeThemePref(saved?.themePref),
-    motionPref: normalizeMotionPref(saved?.motionPref),
-    defaultServiceMode: saved?.defaultServiceMode === ORDER_TYPE_DELIVERY ? ORDER_TYPE_DELIVERY : ORDER_TYPE_PICKUP
+    themePref,
+    motionPref,
+    defaultServiceMode,
+    themeUpdatedAt,
+    motionUpdatedAt,
+    modeUpdatedAt
   };
 }
 
-export function saveUiPrefs(patchObj, { broadcast = true, animate = false, originEl = null } = {}) {
+export function saveUiPrefs(patchObj, { broadcast = true, animate = false, originEl = null, explicit = true, timestamps = null } = {}) {
   const current = getUiPrefs();
   const prevTheme = current.themePref;
+  const nowMs = Date.now();
+  const hasThemePatch = VALID_THEME_PREFS.includes(patchObj?.themePref);
+  const hasMotionPatch = VALID_MOTION_PREFS.includes(patchObj?.motionPref);
+  const hasModePatch = patchObj?.defaultServiceMode === ORDER_TYPE_DELIVERY || patchObj?.defaultServiceMode === ORDER_TYPE_PICKUP;
+
   const next = {
-    themePref: VALID_THEME_PREFS.includes(patchObj?.themePref)
-      ? patchObj.themePref
-      : current.themePref,
-    motionPref: VALID_MOTION_PREFS.includes(patchObj?.motionPref)
-      ? patchObj.motionPref
-      : current.motionPref,
-    defaultServiceMode:
-      patchObj?.defaultServiceMode === ORDER_TYPE_DELIVERY
-        ? ORDER_TYPE_DELIVERY
-        : patchObj?.defaultServiceMode === ORDER_TYPE_PICKUP
-          ? ORDER_TYPE_PICKUP
-          : current.defaultServiceMode
+    themePref: hasThemePatch ? patchObj.themePref : current.themePref,
+    motionPref: hasMotionPatch ? patchObj.motionPref : current.motionPref,
+    defaultServiceMode: hasModePatch ? patchObj.defaultServiceMode : current.defaultServiceMode,
+    themeUpdatedAt: hasThemePatch
+      ? (toPrefTs(timestamps?.themeUpdatedAt) || (explicit ? nowMs : current.themeUpdatedAt))
+      : current.themeUpdatedAt,
+    motionUpdatedAt: hasMotionPatch
+      ? (toPrefTs(timestamps?.motionUpdatedAt) || (explicit ? nowMs : current.motionUpdatedAt))
+      : current.motionUpdatedAt,
+    modeUpdatedAt: hasModePatch
+      ? (toPrefTs(timestamps?.modeUpdatedAt) || (explicit ? nowMs : current.modeUpdatedAt))
+      : current.modeUpdatedAt
   };
+
   safeSet(CUSTOMER_UI_PREFS_KEY, JSON.stringify(next));
+  writeUiPrefsCookie(next);
+  if (explicit) {
+    requestPersistentStorageOnce();
+  }
   const applyVisualsNow = (deferGlass = false) => {
     applyMotionPrefToDom(next.motionPref);
     applyThemePrefToDom(next.themePref, null, { deferGlass });
@@ -368,12 +483,60 @@ function setSessionState({ authenticated, customer, csrfToken }) {
 
   if (state.authenticated && customer) {
     safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(customer));
-    if (customer.reducedMotionPref || customer.preferredServiceMode || customer.themePref) {
-      saveUiPrefs({
-        motionPref: customer.reducedMotionPref,
-        defaultServiceMode: customer.preferredServiceMode,
-        themePref: customer.themePref
-      });
+    const local = getUiPrefs();
+    const serverTs = toPrefTs(customer.uiPrefsUpdatedAt);
+    const localThemeTs = toPrefTs(local.themeUpdatedAt);
+    const localMotionTs = toPrefTs(local.motionUpdatedAt);
+    const localModeTs = toPrefTs(local.modeUpdatedAt);
+
+    const pullPatch = {};
+    const pullTimestamps = {};
+    const pushPatch = {};
+
+    const serverTheme = VALID_THEME_PREFS.includes(customer.themePref) ? customer.themePref : null;
+    if (serverTheme && serverTs > localThemeTs) {
+      pullPatch.themePref = serverTheme;
+      pullTimestamps.themeUpdatedAt = serverTs;
+    } else if (localThemeTs > serverTs && local.themePref !== serverTheme) {
+      pushPatch.themePref = local.themePref;
+    }
+
+    const serverMotion = VALID_MOTION_PREFS.includes(customer.reducedMotionPref) ? customer.reducedMotionPref : null;
+    if (serverMotion && serverTs > localMotionTs) {
+      pullPatch.motionPref = serverMotion;
+      pullTimestamps.motionUpdatedAt = serverTs;
+    } else if (localMotionTs > serverTs && local.motionPref !== serverMotion) {
+      pushPatch.reducedMotionPref = local.motionPref;
+    }
+
+    const serverMode = customer.preferredServiceMode === ORDER_TYPE_DELIVERY
+      ? ORDER_TYPE_DELIVERY
+      : customer.preferredServiceMode === ORDER_TYPE_PICKUP
+        ? ORDER_TYPE_PICKUP
+        : null;
+    if (serverMode && serverTs > localModeTs) {
+      pullPatch.defaultServiceMode = serverMode;
+      pullTimestamps.modeUpdatedAt = serverTs;
+    } else if (localModeTs > serverTs && local.defaultServiceMode !== serverMode) {
+      pushPatch.preferredServiceMode = local.defaultServiceMode;
+    }
+
+    if (Object.keys(pullPatch).length > 0) {
+      saveUiPrefs(pullPatch, { broadcast: false, explicit: false, timestamps: pullTimestamps });
+    }
+    if (Object.keys(pushPatch).length > 0 && state.csrfToken) {
+      requestJson("/api/customer/profile", {
+        method: "PATCH",
+        headers: authHeaders(state.csrfToken),
+        body: JSON.stringify(pushPatch)
+      })
+        .then((res) => {
+          if (res?.ok && res.customer && state.authenticated && state.customer?.id === res.customer.id) {
+            state.customer = res.customer;
+            safeSet(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(res.customer));
+          }
+        })
+        .catch(() => {});
     }
   } else {
     safeRemove(CUSTOMER_PROFILE_CACHE_KEY);
@@ -744,6 +907,23 @@ export async function fetchCustomerOrder(orderNumber) {
   return requestJson(`/api/customer/orders/${encodeURIComponent(orderNumber)}`);
 }
 
+export async function fetchCustomerFeedbackStatus() {
+  return requestJson("/api/customer/feedback/status");
+}
+
+export async function fetchOrderFeedback(orderNumber) {
+  return requestJson(`/api/customer/orders/${encodeURIComponent(orderNumber)}/feedback`);
+}
+
+export async function submitOrderFeedback(orderNumber, payload) {
+  const csrf = await ensureCsrfToken();
+  return requestJson(`/api/customer/orders/${encodeURIComponent(orderNumber)}/feedback`, {
+    method: "POST",
+    headers: authHeaders(csrf),
+    body: JSON.stringify(payload)
+  });
+}
+
 export async function cancelAccountOrder(orderNumber, reason = "Cancelled by customer") {
   const csrf = await ensureCsrfToken();
   const res = await requestJson(`/api/customer/orders/${encodeURIComponent(orderNumber)}/cancel`, {
@@ -781,6 +961,7 @@ export function clearAllLocalCustomerData() {
   safeRemove(CUSTOMER_CACHE_ORDERS_KEY);
   safeRemove(CUSTOMER_UI_PREFS_KEY);
   safeRemove(CUSTOMER_PROFILE_CACHE_KEY);
+  clearUiPrefsCookie();
   applyMotionPrefToDom("system");
   applyThemePrefToDom("default");
   const resetPrefs = getUiPrefs();

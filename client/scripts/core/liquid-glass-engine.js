@@ -1,4 +1,4 @@
-import { captureBackdropBehind, paintLensTrack } from "./dom-backdrop.js";
+import { captureBackdropBehind } from "./dom-backdrop.js";
 
 const SURFACE_SELECTOR = [
   "[data-glass-lens]",
@@ -20,8 +20,7 @@ const SURFACE_SELECTOR = [
   ".po-panel",
   ".po-order-card",
   ".po-lookup-card",
-  ".mb-sheet",
-  ".mb-toast"
+  ".mb-sheet"
 ].join(", ");
 
 const CANVAS_CLASS = "mb-glass-canvas";
@@ -77,7 +76,6 @@ uniform float uTintAlpha;
 uniform vec3 uSurface;
 uniform float uBackSkip;
 uniform sampler2D uBack;
-uniform sampler2D uFront;
 
 out vec4 outColor;
 
@@ -215,14 +213,16 @@ void main() {
     float edgeBand = clamp(1.0 - smoothstep(0.0, bevel * 0.55, -dist), 0.0, 1.0);
     vec2 magnified = local / (uMag * h + 1.0);
     vec2 bend = -dir * uRefract * pow(edgeBand, uBendCurve);
-    float split = uDisp * 0.38;
+    float split = uDisp * 0.42;
     float lod = max(mix(0.0, 1.1, pow(edgeBand, 1.3)), 0.0);
     glass = bentSample(uCenter + magnified, bend, split, lod);
     if (uSaturation != 1.0) {
       float luma = dot(glass, vec3(0.2126, 0.7152, 0.0722));
       glass = max(mix(vec3(luma), glass, uSaturation), 0.0);
     }
-    glass = mix(glass, uTint, clamp(uFrost * uTintAlpha, 0.0, 0.92));
+    float lensTintMix = mix(uTintAlpha * 0.76, uTintAlpha, clamp(uFrost, 0.0, 1.0));
+    float bevelClear = 1.0 - edgeBand * 0.26;
+    glass = mix(glass, uTint, clamp(lensTintMix * bevelClear, 0.52, 0.92));
   }
 
   float up = clamp(-dir.y, 0.0, 1.0);
@@ -260,15 +260,7 @@ void main() {
     glass = mix(glass, vec3(1.0, 0.97, 0.90), clamp(glowAt * 0.22, 0.0, 0.32));
   }
 
-  vec4 finalCol = vec4(clamp(glass, 0.0, 1.0), 1.0) * mask;
-
-  if (uMode >= 0.5) {
-    vec2 frontUv = vec2(gl_FragCoord.x / uSize.x, gl_FragCoord.y / uSize.y);
-    vec4 fg = texture(uFront, frontUv) * mask * clamp(uFrost, 0.0, 1.0);
-    finalCol = vec4(fg.rgb + finalCol.rgb * (1.0 - fg.a), clamp(fg.a + finalCol.a * (1.0 - fg.a), 0.0, 1.0));
-  }
-
-  outColor = finalCol;
+  outColor = vec4(clamp(glass, 0.0, 1.0), 1.0) * mask;
 }
 `;
 
@@ -301,16 +293,18 @@ const UNIFORM_NAMES = [
   "uTintAlpha",
   "uSurface",
   "uBackSkip",
-  "uBack",
-  "uFront"
+  "uBack"
 ];
 
 let active = false;
-let bottomNavOnlyMode = false;
+let transitionPaused = false;
 let glState = null;
 let glLost = false;
+let circuitBroken = false;
+const contextLossTimestamps = [];
 const surfaces = new Map();
 let lensController = null;
+let fallbackDockCanvas = null;
 let io = null;
 let ro = null;
 let mo = null;
@@ -320,9 +314,7 @@ let scanRafId = 0;
 let scrollDebounceId = 0;
 let lastFrameTime = 0;
 let lastBackdropTick = 0;
-let lastLandingTick = 0;
 let listenersAttached = false;
-let detachAfterRender = null;
 const internalRemovals = new WeakSet();
 const mediaCleanup = [];
 
@@ -384,10 +376,25 @@ function isReducedMotionPref() {
   return matchesMedia("(prefers-reduced-motion: reduce)");
 }
 
-function canRunEngine() {
+function isLandingRoute() {
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.mbNamespace === "landing") {
+    return true;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const p = window.location.pathname || "";
+      if (p === "/" || p === "/index.html") return true;
+    } catch {}
+  }
+  return false;
+}
+
+function canRunEngine({ allowTempLoss = false } = {}) {
   if (typeof window === "undefined" || typeof document === "undefined") return false;
-  if (glLost) return false;
+  if (circuitBroken) return false;
+  if (!allowTempLoss && glLost) return false;
   if (document.documentElement?.dataset?.theme !== "liquid-glass") return false;
+  if (isLandingRoute()) return false;
   if (matchesMedia("(prefers-reduced-transparency: reduce)")) return false;
   if (matchesMedia("(forced-colors: active)")) return false;
   return true;
@@ -406,7 +413,6 @@ function isSmokedGlassHost(host) {
   if (host.dataset.glassMaterial === "smoked") return true;
   return (
     host.classList.contains("mb-bottom-nav") ||
-    host.classList.contains("mb-toast") ||
     host.classList.contains("cart-summary") ||
     host.classList.contains("co-summary") ||
     host.classList.contains("po-lookup-card") ||
@@ -414,25 +420,21 @@ function isSmokedGlassHost(host) {
   );
 }
 
-function initSharedWebGL2() {
-  if (glState) return glState;
-  if (glLost) return null;
-  const glCanvas = document.createElement("canvas");
-  let gl = null;
-  try {
-    gl = glCanvas.getContext("webgl2", {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      powerPreference: "low-power"
-    });
-  } catch {
-    gl = null;
+function getFallbackDockCanvas() {
+  if (fallbackDockCanvas) return fallbackDockCanvas;
+  const c = document.createElement("canvas");
+  c.width = 4;
+  c.height = 4;
+  const ctx = c.getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = "#220f06";
+    ctx.fillRect(0, 0, 4, 4);
   }
-  if (!gl) return null;
+  fallbackDockCanvas = c;
+  return c;
+}
 
+function buildGlProgramState(gl) {
   const compile = (type, source) => {
     const shader = gl.createShader(type);
     if (!shader) return null;
@@ -488,59 +490,148 @@ function initSharedWebGL2() {
     uniforms.set(name, gl.getUniformLocation(program, name));
   }
 
-  const makeTexture = (mipmapped) => {
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mipmapped ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([246, 230, 200, 255]));
-    if (mipmapped) gl.generateMipmap(gl.TEXTURE_2D);
-    return tex;
-  };
-
-  const backTex = makeTexture(true);
-  const frontTex = makeTexture(false);
+  const backTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, backTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([246, 230, 200, 255]));
+  gl.generateMipmap(gl.TEXTURE_2D);
   gl.uniform1i(uniforms.get("uBack"), 0);
-  gl.uniform1i(uniforms.get("uFront"), 1);
+
+  return { vs, fs, program, vbo, uniforms, backTex };
+}
+
+function clearLensItemOverlap(ctrl) {
+  if (!ctrl || !ctrl.trackEl) return;
+  for (const el of ctrl.trackEl.querySelectorAll(".mb-bottom-nav__item")) {
+    el.classList.remove("is-lens-under");
+    el.style.removeProperty("--lens-hit");
+  }
+}
+
+function degradeGlassVisually() {
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+  lastFrameTime = 0;
+  if (typeof document !== "undefined") {
+    document.documentElement?.classList?.remove("mb-glass-webgl");
+  }
+  for (const surface of surfaces.values()) {
+    delete surface.host.dataset.mbGlassActive;
+    try {
+      surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
+    } catch {}
+  }
+  if (lensController) {
+    delete lensController.navEl.dataset.glassLensReady;
+    clearLensItemOverlap(lensController);
+    try {
+      lensController.ctx.clearRect(0, 0, lensController.canvas.width, lensController.canvas.height);
+    } catch {}
+  }
+}
+
+function initSharedWebGL2() {
+  if (glState) return glState;
+  if (circuitBroken || glLost) return null;
+  const glCanvas = document.createElement("canvas");
+  let gl = null;
+  try {
+    gl = glCanvas.getContext("webgl2", {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: "low-power"
+    });
+  } catch {
+    gl = null;
+  }
+  if (!gl) return null;
+
+  const res = buildGlProgramState(gl);
+  if (!res) return null;
 
   const onContextLost = (ev) => {
     if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
     glLost = true;
-    destroyLiquidGlassEngine({ preserveLostFlag: true });
+    const now = Date.now();
+    while (contextLossTimestamps.length && now - contextLossTimestamps[0] > 60000) {
+      contextLossTimestamps.shift();
+    }
+    contextLossTimestamps.push(now);
+    degradeGlassVisually();
+    if (contextLossTimestamps.length >= 3) {
+      circuitBroken = true;
+      destroyLiquidGlassEngine({ preserveLostFlag: true });
+    }
   };
+
+  const onContextRestored = () => {
+    if (circuitBroken || !active || !glState || !canRunEngine({ allowTempLoss: true })) return;
+    const rebuilt = buildGlProgramState(glState.gl);
+    if (!rebuilt) {
+      circuitBroken = true;
+      destroyLiquidGlassEngine({ preserveLostFlag: true });
+      return;
+    }
+    glState.vs = rebuilt.vs;
+    glState.fs = rebuilt.fs;
+    glState.program = rebuilt.program;
+    glState.vbo = rebuilt.vbo;
+    glState.uniforms = rebuilt.uniforms;
+    glState.backTex = rebuilt.backTex;
+    glLost = false;
+    document.documentElement?.classList?.add("mb-glass-webgl");
+    for (const surface of surfaces.values()) {
+      surface.needsRect = true;
+      surface.needsStyle = true;
+      surface.backdropDirty = true;
+      surface.dirty = true;
+    }
+    if (lensController) {
+      lensController.lensDirty = true;
+    }
+    wake();
+  };
+
   glCanvas.addEventListener("webglcontextlost", onContextLost, false);
+  glCanvas.addEventListener("webglcontextrestored", onContextRestored, false);
 
   glState = {
     glCanvas,
     gl,
-    vs,
-    fs,
-    program,
-    vbo,
-    uniforms,
-    backTex,
-    frontTex,
-    onContextLost
+    vs: res.vs,
+    fs: res.fs,
+    program: res.program,
+    vbo: res.vbo,
+    uniforms: res.uniforms,
+    backTex: res.backTex,
+    onContextLost,
+    onContextRestored
   };
   return glState;
 }
 
 function disposeSharedWebGL2() {
   if (!glState) return;
-  const { glCanvas, gl, vs, fs, program, vbo, backTex, frontTex, onContextLost } = glState;
+  const { glCanvas, gl, vs, fs, program, vbo, backTex, onContextLost, onContextRestored } = glState;
   glCanvas.removeEventListener("webglcontextlost", onContextLost, false);
+  glCanvas.removeEventListener("webglcontextrestored", onContextRestored, false);
   try {
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     gl.useProgram(null);
     if (backTex) gl.deleteTexture(backTex);
-    if (frontTex) gl.deleteTexture(frontTex);
-    gl.deleteBuffer(vbo);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    gl.deleteProgram(program);
+    if (vbo) gl.deleteBuffer(vbo);
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    if (program) gl.deleteProgram(program);
     const loseExt = gl.getExtension("WEBGL_lose_context");
     if (loseExt && typeof loseExt.loseContext === "function") loseExt.loseContext();
   } catch {}
@@ -560,7 +651,7 @@ function uploadCanvasTexture(gl, unit, tex, srcCanvas, mipmapped) {
 }
 
 function wake() {
-  if (!active || rafId || !glState) return;
+  if (!active || rafId || !glState || glLost || circuitBroken) return;
   if (typeof document !== "undefined" && document.hidden) return;
   rafId = window.requestAnimationFrame(tick);
 }
@@ -602,12 +693,11 @@ function measureSurface(surface) {
   }
 }
 
-function refreshSurfaceBackdrop(surface, landingWebglCanvas = null) {
+function refreshSurfaceBackdrop(surface) {
   if (!surface || !surface.host.isConnected) return false;
   const scale = surface.isNavBar ? 0.5 : 0.35;
   const ok = captureBackdropBehind(surface.host, surface.backdropCanvas, {
     scale,
-    landingWebglCanvas,
     onAssetLoaded: () => {
       surface.backdropDirty = true;
       surface.dirty = true;
@@ -619,8 +709,8 @@ function refreshSurfaceBackdrop(surface, landingWebglCanvas = null) {
   return ok;
 }
 
-function drawSurface(surface, landingWebglCanvas = null) {
-  if (!glState || !surface.visible) return;
+function drawSurface(surface) {
+  if (!glState || glLost || !surface.visible) return;
   if (surface.needsRect || surface.needsStyle) {
     measureSurface(surface);
   }
@@ -641,7 +731,7 @@ function drawSurface(surface, landingWebglCanvas = null) {
   }
 
   if (surface.backdropDirty || surface.backdropCanvas.width < 2) {
-    refreshSurfaceBackdrop(surface, landingWebglCanvas);
+    refreshSurfaceBackdrop(surface);
   }
 
   const { glCanvas, gl, uniforms, backTex } = glState;
@@ -727,7 +817,26 @@ function drawSurface(surface, landingWebglCanvas = null) {
 
   surface.ctx.clearRect(0, 0, devW, devH);
   surface.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
+  surface.host.dataset.mbGlassActive = "1";
   surface.dirty = false;
+  if (surface.isNavBar && lensController && lensController.navEl === surface.host) {
+    lensController.lensDirty = true;
+  }
+}
+
+function updateLensItemOverlap(ctrl, lensCenterX, lensW, tr) {
+  const items = ctrl.trackEl.querySelectorAll(".mb-bottom-nav__item");
+  const lensLeft = lensCenterX - lensW * 0.5;
+  const lensRight = lensCenterX + lensW * 0.5;
+  for (const el of items) {
+    const ir = el.getBoundingClientRect();
+    const itemLeft = ir.left - tr.left;
+    const itemRight = itemLeft + ir.width;
+    const overlapPx = Math.max(0, Math.min(lensRight, itemRight) - Math.max(lensLeft, itemLeft));
+    const frac = ir.width > 0 ? clamp(overlapPx / ir.width, 0, 1) : 0;
+    el.classList.toggle("is-lens-under", frac >= 0.45);
+    el.style.setProperty("--lens-hit", frac.toFixed(3));
+  }
 }
 
 function attachBottomNavLens(navEl) {
@@ -742,7 +851,7 @@ function attachBottomNavLens(navEl) {
   canvas.style.inset = "0";
   canvas.style.width = "100%";
   canvas.style.height = "100%";
-  canvas.style.zIndex = "3";
+  canvas.style.zIndex = "1";
   canvas.style.pointerEvents = "none";
   canvas.style.borderRadius = "inherit";
   canvas.style.display = "block";
@@ -751,9 +860,6 @@ function attachBottomNavLens(navEl) {
   if (!ctx) return;
 
   trackEl.appendChild(canvas);
-
-  const backCanvas = document.createElement("canvas");
-  const frontCanvas = document.createElement("canvas");
 
   const getItems = () => Array.from(trackEl.querySelectorAll(".mb-bottom-nav__item"));
 
@@ -770,7 +876,8 @@ function attachBottomNavLens(navEl) {
       w: ir.width,
       h: ir.height,
       trackW: tr.width,
-      trackH: tr.height
+      trackH: tr.height,
+      tr
     };
   };
 
@@ -785,31 +892,76 @@ function attachBottomNavLens(navEl) {
     trackEl,
     canvas,
     ctx,
-    backCanvas,
-    frontCanvas,
     x: { x: 0, v: 0 },
     w: { x: 0, v: 0 },
     swell: { x: 0, v: 0 },
     frost: { x: 1, v: 0 },
     targetIdx: getActiveIdx(),
     initialized: false,
+    hidden: false,
+    pressed: false,
+    dragPending: false,
     dragging: false,
     dragPointerId: -1,
     dragStartX: 0,
     dragMoved: false,
     dragX: 0,
-    trackDirty: true,
-    moving: false,
+    suppressClickUntil: 0,
+    lensDirty: true,
     cleanup: null
   };
 
-  const snapToActive = (animate) => {
-    const idx = getActiveIdx();
+  const setTargetIdx = (idx, { animate = true, fromPrevIdx = -1 } = {}) => {
+    const items = getItems();
+    if (idx < 0 || !items[idx]) {
+      ctrl.hidden = true;
+      delete navEl.dataset.glassLensReady;
+      clearLensItemOverlap(ctrl);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    ctrl.hidden = false;
+    const prevTarget = ctrl.targetIdx;
     ctrl.targetIdx = idx;
     const box = getTabBox(idx);
-    if (!box) return;
-    ctrl.trackDirty = true;
-    if (!ctrl.initialized || !animate || isReducedMotionPref()) {
+    if (!box) {
+      ctrl.lensDirty = true;
+      wake();
+      return;
+    }
+
+    if (!ctrl.initialized) {
+      const startBox =
+        animate && !isReducedMotionPref() && fromPrevIdx >= 0 && fromPrevIdx !== idx
+          ? getTabBox(fromPrevIdx)
+          : null;
+      if (startBox) {
+        ctrl.x.x = startBox.cx;
+        ctrl.x.v = 0;
+        ctrl.w.x = startBox.w;
+        ctrl.w.v = 0;
+        ctrl.swell.x = 0.25;
+        ctrl.swell.v = 0;
+        ctrl.frost.x = 0.28;
+        ctrl.frost.v = 0;
+      } else {
+        ctrl.x.x = box.cx;
+        ctrl.x.v = 0;
+        ctrl.w.x = box.w;
+        ctrl.w.v = 0;
+        ctrl.swell.x = 0;
+        ctrl.swell.v = 0;
+        ctrl.frost.x = 1;
+        ctrl.frost.v = 0;
+      }
+      ctrl.initialized = true;
+      ctrl.lensDirty = true;
+      updateLensItemOverlap(ctrl, ctrl.x.x, ctrl.w.x, box.tr);
+      wake();
+      return;
+    }
+
+    if (!animate || isReducedMotionPref()) {
       ctrl.x.x = box.cx;
       ctrl.x.v = 0;
       ctrl.w.x = box.w;
@@ -818,28 +970,78 @@ function attachBottomNavLens(navEl) {
       ctrl.swell.v = 0;
       ctrl.frost.x = 1;
       ctrl.frost.v = 0;
-      ctrl.initialized = true;
-      ctrl.moving = false;
-      navEl.removeAttribute("data-glass-lens-moving");
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctrl.lensDirty = true;
+      updateLensItemOverlap(ctrl, ctrl.x.x, ctrl.w.x, box.tr);
+      wake();
       return;
     }
-    ctrl.swell.x = Math.max(ctrl.swell.x, 0.35);
-    ctrl.frost.x = 0.08;
-    ctrl.moving = true;
-    navEl.dataset.glassLensMoving = "1";
+
+    if (prevTarget !== idx) {
+      ctrl.swell.x = Math.max(ctrl.swell.x, 0.34);
+      ctrl.frost.x = Math.min(ctrl.frost.x, 0.24);
+    }
+    ctrl.lensDirty = true;
     wake();
   };
 
-  const onSync = () => snapToActive(true);
+  const onTap = (ev) => {
+    const idx = Number(ev?.detail?.idx);
+    if (!Number.isInteger(idx) || idx < 0) return;
+    const items = getItems();
+    if (!items[idx]) return;
+    ctrl.dragging = false;
+    ctrl.dragPending = false;
+    if (idx === ctrl.targetIdx && ctrl.initialized) {
+      if (!isReducedMotionPref()) {
+        ctrl.swell.v = Math.max(ctrl.swell.v, 4.8);
+        ctrl.swell.x = Math.max(ctrl.swell.x, 0.22);
+        ctrl.lensDirty = true;
+        wake();
+      }
+      return;
+    }
+    setTargetIdx(idx, { animate: true });
+  };
+
+  const onSync = (ev) => {
+    const rawIdx =
+      typeof ev?.detail?.idx === "number"
+        ? ev.detail.idx
+        : typeof ev?.detail?.activeIdx === "number"
+          ? ev.detail.activeIdx
+          : getActiveIdx();
+    const immediate = Boolean(ev?.detail?.immediate);
+    if (rawIdx < 0) {
+      setTargetIdx(-1, { animate: false });
+      return;
+    }
+    if (ctrl.initialized && rawIdx === ctrl.targetIdx && !immediate) {
+      ctrl.lensDirty = true;
+      wake();
+      return;
+    }
+    setTargetIdx(rawIdx, { animate: !immediate });
+  };
+
+  navEl.addEventListener("mb:bottom-nav-tap", onTap);
   navEl.addEventListener("mb:bottom-nav-sync", onSync);
+
+  const onCaptureClick = (e) => {
+    if (e.isTrusted && performance.now() < ctrl.suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  trackEl.addEventListener("click", onCaptureClick, true);
 
   const onPointerDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     if (isReducedMotionPref()) return;
     const tr = trackEl.getBoundingClientRect();
     if (tr.width < 10) return;
-    ctrl.dragging = true;
+    ctrl.dragPending = true;
+    ctrl.dragging = false;
+    ctrl.pressed = true;
     ctrl.dragPointerId = e.pointerId;
     ctrl.dragStartX = e.clientX;
     ctrl.dragMoved = false;
@@ -852,31 +1054,35 @@ function attachBottomNavLens(navEl) {
         ctrl.initialized = true;
       }
     }
-    ctrl.trackDirty = true;
-    ctrl.moving = true;
-    navEl.dataset.glassLensMoving = "1";
+    ctrl.lensDirty = true;
     wake();
   };
 
   const onPointerMove = (e) => {
-    if (!ctrl.dragging || e.pointerId !== ctrl.dragPointerId) return;
-    if (Math.abs(e.clientX - ctrl.dragStartX) > 10) {
+    if ((!ctrl.dragPending && !ctrl.dragging) || e.pointerId !== ctrl.dragPointerId) return;
+    if (!ctrl.dragging) {
+      if (Math.abs(e.clientX - ctrl.dragStartX) <= 8) return;
+      ctrl.dragging = true;
+      ctrl.dragPending = false;
       ctrl.dragMoved = true;
     }
     const tr = trackEl.getBoundingClientRect();
     if (tr.width < 10) return;
     ctrl.dragX = clamp(e.clientX - tr.left, 24, tr.width - 24);
+    ctrl.lensDirty = true;
     wake();
   };
 
   const finishDrag = (e, cancelled) => {
-    if (!ctrl.dragging || (e && e.pointerId !== ctrl.dragPointerId)) return;
-    const wasDrag = ctrl.dragMoved;
+    if ((!ctrl.dragPending && !ctrl.dragging) || (e && e.pointerId !== ctrl.dragPointerId)) return;
+    const wasDragging = ctrl.dragging && ctrl.dragMoved;
+    ctrl.pressed = false;
+    ctrl.dragPending = false;
     ctrl.dragging = false;
     ctrl.dragPointerId = -1;
     ctrl.dragMoved = false;
 
-    if (wasDrag && !cancelled) {
+    if (wasDragging && !cancelled) {
       const items = getItems();
       const tr = trackEl.getBoundingClientRect();
       let bestIdx = ctrl.targetIdx;
@@ -890,11 +1096,21 @@ function attachBottomNavLens(navEl) {
           bestIdx = idx;
         }
       });
-      if (bestIdx !== ctrl.targetIdx && items[bestIdx]) {
+      ctrl.suppressClickUntil = performance.now() + 350;
+      const activeNow = getActiveIdx();
+      if (items[bestIdx]) {
         ctrl.targetIdx = bestIdx;
-        items[bestIdx].click();
+        if (typeof window !== "undefined") {
+          window.__mbNavState = window.__mbNavState || { activeIdx: -1, prevIdx: -1 };
+          window.__mbNavState.prevIdx = window.__mbNavState.activeIdx;
+          window.__mbNavState.activeIdx = bestIdx;
+        }
+        if (bestIdx !== activeNow) {
+          items[bestIdx].click();
+        }
       }
     }
+    ctrl.lensDirty = true;
     wake();
   };
 
@@ -907,12 +1123,16 @@ function attachBottomNavLens(navEl) {
   window.addEventListener("pointercancel", onPointerCancel, { passive: true });
 
   ctrl.cleanup = () => {
+    navEl.removeEventListener("mb:bottom-nav-tap", onTap);
     navEl.removeEventListener("mb:bottom-nav-sync", onSync);
+    trackEl.removeEventListener("click", onCaptureClick, true);
     trackEl.removeEventListener("pointerdown", onPointerDown);
     window.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerup", onPointerUp);
     window.removeEventListener("pointercancel", onPointerCancel);
+    delete navEl.dataset.glassLensReady;
     navEl.removeAttribute("data-glass-lens-moving");
+    clearLensItemOverlap(ctrl);
     if (canvas.parentElement) {
       internalRemovals.add(canvas);
       canvas.remove();
@@ -920,126 +1140,10 @@ function attachBottomNavLens(navEl) {
   };
 
   lensController = ctrl;
-  snapToActive(false);
-}
-
-function tickLens(dt) {
-  const ctrl = lensController;
-  if (!ctrl || !glState || !ctrl.navEl.isConnected) return false;
-  if (ctrl.navEl.offsetWidth < 10 || ctrl.navEl.classList.contains("is-route-hidden")) {
-    if (ctrl.moving) {
-      ctrl.moving = false;
-      ctrl.navEl.removeAttribute("data-glass-lens-moving");
-      ctrl.ctx.clearRect(0, 0, ctrl.canvas.width, ctrl.canvas.height);
-    }
-    return false;
-  }
-
-  const box = getTabBoxSafe(ctrl);
-  if (!box) return false;
-
-  const targetX = ctrl.dragging ? ctrl.dragX : box.cx;
-  const targetW = box.w;
-  const targetSwell = ctrl.dragging ? 1 : 0;
-  const targetFrost = ctrl.dragging ? 0.08 : 1;
-
-  const mx = stepSpring(ctrl.x, targetX, SPRINGS.lensX, dt);
-  const mw = stepSpring(ctrl.w, targetW, SPRINGS.lensW, dt);
-  const ms = stepSpring(ctrl.swell, targetSwell, SPRINGS.lensSwell, dt);
-  const mf = stepSpring(ctrl.frost, targetFrost, SPRINGS.lensFrost, dt);
-  const stillMoving = ctrl.dragging || mx || mw || ms || mf;
-
-  if (!stillMoving) {
-    if (ctrl.moving) {
-      ctrl.moving = false;
-      ctrl.navEl.removeAttribute("data-glass-lens-moving");
-      ctrl.ctx.clearRect(0, 0, ctrl.canvas.width, ctrl.canvas.height);
-    }
-    return false;
-  }
-
-  ctrl.moving = true;
-  ctrl.navEl.dataset.glassLensMoving = "1";
-
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const devW = Math.max(2, Math.round(box.trackW * dpr));
-  const devH = Math.max(2, Math.round(box.trackH * dpr));
-  if (ctrl.canvas.width !== devW || ctrl.canvas.height !== devH) {
-    ctrl.canvas.width = devW;
-    ctrl.canvas.height = devH;
-    ctrl.trackDirty = true;
-  }
-
-  if (ctrl.trackDirty || ctrl.backCanvas.width < 2) {
-    paintLensTrack(ctrl.trackEl, ctrl.backCanvas, ctrl.frontCanvas, {
-      scale: dpr,
-      idleColor: "#f4e6d0",
-      activeColor: "#2a1205",
-      onAssetLoaded: () => {
-        ctrl.trackDirty = true;
-        wake();
-      }
-    });
-    ctrl.trackDirty = false;
-  }
-
-  const { glCanvas, gl, uniforms, backTex, frontTex } = glState;
-  if (glCanvas.width < devW || glCanvas.height < devH) {
-    glCanvas.width = Math.max(glCanvas.width, devW);
-    glCanvas.height = Math.max(glCanvas.height, devH);
-  }
-
-  const velStretch = clamp(Math.abs(ctrl.x.v) * 0.00025, 0, 0.14);
-  const swellAmt = clamp(ctrl.swell.x + (1 - ctrl.frost.x) * 0.65, 0, 1);
-  const lensW = ctrl.w.x * (1 + 0.12 * swellAmt + velStretch);
-  const lensH = Math.min(box.trackH, box.h * (1 + 0.18 * swellAmt));
-  const designUnit = clamp(box.h, 36, 80) / 100;
-  const uUnit = designUnit * dpr;
-
-  const centerX = (ctrl.x.x * dpr) / uUnit;
-  const centerY = (box.cy * dpr) / uUnit;
-  const halfX = (lensW * 0.5 * dpr) / uUnit;
-  const halfY = (lensH * 0.5 * dpr) / uUnit;
-  const pillR = Math.min(halfX, halfY);
-
-  uploadCanvasTexture(gl, 0, backTex, ctrl.backCanvas, true);
-  uploadCanvasTexture(gl, 1, frontTex, ctrl.frontCanvas, false);
-
-  gl.viewport(0, 0, devW, devH);
-  gl.uniform2f(uniforms.get("uSize"), devW, devH);
-  gl.uniform2f(uniforms.get("uCenter"), centerX, centerY);
-  gl.uniform2f(uniforms.get("uHalf"), halfX, halfY);
-  gl.uniform4f(uniforms.get("uCorners"), pillR, pillR, pillR, pillR);
-  gl.uniform4f(uniforms.get("uFieldCorners"), pillR, pillR, pillR, pillR);
-  gl.uniform2f(uniforms.get("uLightDir"), -0.5, -0.86);
-  gl.uniform4f(uniforms.get("uGlow"), 0, 0, 60, 0.35 * (1 - ctrl.frost.x));
-  gl.uniform4f(uniforms.get("uBezel"), 0, 0, 1, 0);
-  gl.uniform1f(uniforms.get("uBezelShine"), 0.72);
-  gl.uniform1f(uniforms.get("uBevel"), 36);
-  gl.uniform1f(uniforms.get("uDevicePx"), 1 / uUnit);
-  gl.uniform1f(uniforms.get("uUnit"), uUnit);
-  gl.uniform1f(uniforms.get("uLightMix"), 0.4);
-  gl.uniform1f(uniforms.get("uHover"), swellAmt);
-  gl.uniform1f(uniforms.get("uPress"), ctrl.dragging ? 0.8 : 0.25);
-  gl.uniform1f(uniforms.get("uIsDark"), 0);
-  gl.uniform1f(uniforms.get("uMode"), 1);
-  gl.uniform1f(uniforms.get("uFrost"), clamp(ctrl.frost.x, 0, 1));
-  gl.uniform1f(uniforms.get("uFrostBlur"), 0);
-  gl.uniform1f(uniforms.get("uRefract"), 16);
-  gl.uniform1f(uniforms.get("uMag"), 0.16);
-  gl.uniform1f(uniforms.get("uDisp"), 0.55);
-  gl.uniform1f(uniforms.get("uBendCurve"), 2.1);
-  gl.uniform1f(uniforms.get("uSaturation"), 1.25);
-  gl.uniform3f(uniforms.get("uTint"), 1.0, 0.898, 0.22);
-  gl.uniform1f(uniforms.get("uTintAlpha"), 0.92);
-  gl.uniform3f(uniforms.get("uSurface"), 0.145, 0.062, 0.024);
-  gl.uniform1f(uniforms.get("uBackSkip"), 0);
-
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-  ctrl.ctx.clearRect(0, 0, devW, devH);
-  ctrl.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
-  return true;
+  const navMemory = typeof window !== "undefined" ? window.__mbNavState : null;
+  const activeIdx = getActiveIdx();
+  const prevIdx = navMemory && typeof navMemory.prevIdx === "number" ? navMemory.prevIdx : -1;
+  setTargetIdx(activeIdx, { animate: prevIdx >= 0 && prevIdx !== activeIdx, fromPrevIdx: prevIdx });
 }
 
 function getTabBoxSafe(ctrl) {
@@ -1055,13 +1159,149 @@ function getTabBoxSafe(ctrl) {
     w: ir.width,
     h: ir.height,
     trackW: tr.width,
-    trackH: tr.height
+    trackH: tr.height,
+    tr
   };
+}
+
+function tickLens(dt) {
+  const ctrl = lensController;
+  if (!ctrl || !glState || glLost || !ctrl.navEl.isConnected) return false;
+  if (ctrl.hidden || ctrl.navEl.offsetWidth < 10 || ctrl.navEl.classList.contains("is-route-hidden")) {
+    if (ctrl.navEl.dataset.glassLensReady === "1") {
+      delete ctrl.navEl.dataset.glassLensReady;
+      clearLensItemOverlap(ctrl);
+      ctrl.ctx.clearRect(0, 0, ctrl.canvas.width, ctrl.canvas.height);
+    }
+    return false;
+  }
+
+  const box = getTabBoxSafe(ctrl);
+  if (!box) return false;
+
+  if (!ctrl.initialized) {
+    ctrl.x.x = box.cx;
+    ctrl.x.v = 0;
+    ctrl.w.x = box.w;
+    ctrl.w.v = 0;
+    ctrl.swell.x = 0;
+    ctrl.swell.v = 0;
+    ctrl.frost.x = 1;
+    ctrl.frost.v = 0;
+    ctrl.initialized = true;
+    ctrl.lensDirty = true;
+  }
+
+  const reduced = isReducedMotionPref();
+  const targetX = ctrl.dragging ? ctrl.dragX : box.cx;
+  const targetW = box.w;
+  const targetSwell = ctrl.dragging ? 1 : ctrl.pressed ? 0.28 : 0;
+  const targetFrost = ctrl.dragging ? 0.14 : 1;
+
+  let stillMoving = false;
+  if (reduced) {
+    ctrl.x.x = targetX;
+    ctrl.x.v = 0;
+    ctrl.w.x = targetW;
+    ctrl.w.v = 0;
+    ctrl.swell.x = 0;
+    ctrl.swell.v = 0;
+    ctrl.frost.x = 1;
+    ctrl.frost.v = 0;
+  } else {
+    const mx = stepSpring(ctrl.x, targetX, SPRINGS.lensX, dt);
+    const mw = stepSpring(ctrl.w, targetW, SPRINGS.lensW, dt);
+    const ms = stepSpring(ctrl.swell, targetSwell, SPRINGS.lensSwell, dt);
+    const mf = stepSpring(ctrl.frost, targetFrost, SPRINGS.lensFrost, dt);
+    stillMoving = ctrl.dragging || ctrl.pressed || mx || mw || ms || mf;
+  }
+
+  if (!stillMoving && !ctrl.lensDirty) {
+    return false;
+  }
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const devW = Math.max(2, Math.round(box.trackW * dpr));
+  const devH = Math.max(2, Math.round(box.trackH * dpr));
+  if (ctrl.canvas.width !== devW || ctrl.canvas.height !== devH) {
+    ctrl.canvas.width = devW;
+    ctrl.canvas.height = devH;
+  }
+
+  const { glCanvas, gl, uniforms, backTex } = glState;
+  if (glCanvas.width < devW || glCanvas.height < devH) {
+    glCanvas.width = Math.max(glCanvas.width, devW);
+    glCanvas.height = Math.max(glCanvas.height, devH);
+  }
+
+  const velStretch = reduced ? 0 : clamp(Math.abs(ctrl.x.v) * 0.00025, 0, 0.14);
+  const swellAmt = reduced ? 0 : clamp(ctrl.swell.x + (1 - ctrl.frost.x) * 0.45, 0, 1);
+  const lensW = ctrl.w.x * (1 + 0.09 * swellAmt + velStretch);
+  const lensH = Math.min(box.trackH, box.h * (1 + 0.12 * swellAmt));
+  const clampedCenterX = clamp(ctrl.x.x, lensW * 0.5, Math.max(lensW * 0.5, box.trackW - lensW * 0.5));
+  const designUnit = clamp(box.h, 36, 80) / 100;
+  const uUnit = designUnit * dpr;
+
+  const centerX = (clampedCenterX * dpr) / uUnit;
+  const centerY = (box.cy * dpr) / uUnit;
+  const halfX = (lensW * 0.5 * dpr) / uUnit;
+  const halfY = (lensH * 0.5 * dpr) / uUnit;
+  const pillR = Math.min(halfX, halfY);
+
+  const navSurface = surfaces.get(ctrl.navEl);
+  const dockTexSource =
+    navSurface && navSurface.canvas && navSurface.canvas.width > 1 && navSurface.canvas.height > 1
+      ? navSurface.canvas
+      : navSurface && navSurface.backdropCanvas && navSurface.backdropCanvas.width > 1
+        ? navSurface.backdropCanvas
+        : getFallbackDockCanvas();
+
+  uploadCanvasTexture(gl, 0, backTex, dockTexSource, true);
+
+  gl.viewport(0, 0, devW, devH);
+  gl.uniform2f(uniforms.get("uSize"), devW, devH);
+  gl.uniform2f(uniforms.get("uCenter"), centerX, centerY);
+  gl.uniform2f(uniforms.get("uHalf"), halfX, halfY);
+  gl.uniform4f(uniforms.get("uCorners"), pillR, pillR, pillR, pillR);
+  gl.uniform4f(uniforms.get("uFieldCorners"), pillR, pillR, pillR, pillR);
+  gl.uniform2f(uniforms.get("uLightDir"), -0.5, -0.86);
+  gl.uniform4f(uniforms.get("uGlow"), 0, 0, 60, 0.32 * swellAmt);
+  gl.uniform4f(uniforms.get("uBezel"), 0, 0, 1, 0);
+  gl.uniform1f(uniforms.get("uBezelShine"), 0.72);
+  gl.uniform1f(uniforms.get("uBevel"), 36);
+  gl.uniform1f(uniforms.get("uDevicePx"), 1 / uUnit);
+  gl.uniform1f(uniforms.get("uUnit"), uUnit);
+  gl.uniform1f(uniforms.get("uLightMix"), 0.4);
+  gl.uniform1f(uniforms.get("uHover"), swellAmt);
+  gl.uniform1f(uniforms.get("uPress"), ctrl.dragging ? 0.75 : ctrl.pressed ? 0.4 : 0.18);
+  gl.uniform1f(uniforms.get("uIsDark"), 0);
+  gl.uniform1f(uniforms.get("uMode"), 1);
+  gl.uniform1f(uniforms.get("uFrost"), clamp(ctrl.frost.x, 0, 1));
+  gl.uniform1f(uniforms.get("uFrostBlur"), 0);
+  gl.uniform1f(uniforms.get("uRefract"), 16);
+  gl.uniform1f(uniforms.get("uMag"), 0.16);
+  gl.uniform1f(uniforms.get("uDisp"), 0.55);
+  gl.uniform1f(uniforms.get("uBendCurve"), 2.1);
+  gl.uniform1f(uniforms.get("uSaturation"), 1.25);
+  gl.uniform3f(uniforms.get("uTint"), 1.0, 0.898, 0.22);
+  gl.uniform1f(uniforms.get("uTintAlpha"), 0.9);
+  gl.uniform3f(uniforms.get("uSurface"), 0.145, 0.062, 0.024);
+  gl.uniform1f(uniforms.get("uBackSkip"), 0);
+
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  ctrl.ctx.clearRect(0, 0, devW, devH);
+  ctrl.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
+  ctrl.navEl.dataset.glassLensReady = "1";
+  ctrl.lensDirty = false;
+  updateLensItemOverlap(ctrl, clampedCenterX, lensW, box.tr);
+
+  return stillMoving;
 }
 
 function tick(now) {
   rafId = 0;
-  if (!active || !glState) return;
+  if (!active || !glState || glLost) return;
   if (!canRunEngine()) {
     destroyLiquidGlassEngine();
     return;
@@ -1071,39 +1311,42 @@ function tick(now) {
   lastFrameTime = now;
   const reduced = isReducedMotionPref();
 
-  const targetMix = pointer.active && !reduced ? 1 : 0;
-  const prevMix = pointer.mix;
-  pointer.mix = reduced ? 0 : pointer.mix + (targetMix - pointer.mix) * Math.min(1, dt * 6);
-  if (Math.abs(pointer.mix - targetMix) < 0.002) pointer.mix = targetMix;
-  const pointerChanged = !reduced && (pointer.moved || pointer.mix !== prevMix);
-  pointer.moved = false;
+  let running = false;
 
-  let running = pointer.mix !== targetMix;
+  if (!transitionPaused) {
+    const targetMix = pointer.active && !reduced ? 1 : 0;
+    const prevMix = pointer.mix;
+    pointer.mix = reduced ? 0 : pointer.mix + (targetMix - pointer.mix) * Math.min(1, dt * 6);
+    if (Math.abs(pointer.mix - targetMix) < 0.002) pointer.mix = targetMix;
+    const pointerChanged = !reduced && (pointer.moved || pointer.mix !== prevMix);
+    pointer.moved = false;
 
-  for (const surface of surfaces.values()) {
-    if (!surface.host.isConnected) continue;
-    let moving = false;
-    if (!reduced) {
-      const mH = stepSpring(surface.hover, surface.hovered ? 1 : 0, SPRINGS.hover, dt);
-      const mP = stepSpring(surface.press, surface.pressed ? 1 : 0, SPRINGS.press, dt);
-      const glowActive = surface.pressed || surface.glowHold > 0;
-      if (surface.glowHold > 0) {
-        surface.glowHold = Math.max(0, surface.glowHold - dt);
-        running = true;
+    if (pointer.mix !== targetMix) running = true;
+
+    for (const surface of surfaces.values()) {
+      if (!surface.host.isConnected) continue;
+      let moving = false;
+      if (!reduced) {
+        const mH = stepSpring(surface.hover, surface.hovered ? 1 : 0, SPRINGS.hover, dt);
+        const mP = stepSpring(surface.press, surface.pressed ? 1 : 0, SPRINGS.press, dt);
+        const glowActive = surface.pressed || surface.glowHold > 0;
+        if (surface.glowHold > 0) {
+          surface.glowHold = Math.max(0, surface.glowHold - dt);
+          running = true;
+        }
+        const mG = stepSpring(surface.glow, glowActive ? 1 : 0, glowActive ? SPRINGS.glowRise : SPRINGS.glowFade, dt);
+        moving = mH || mP || mG;
+        if (moving) running = true;
+      } else {
+        surface.hover.x = 0;
+        surface.press.x = 0;
+        surface.glow.x = 0;
       }
-      const mG = stepSpring(surface.glow, glowActive ? 1 : 0, glowActive ? SPRINGS.glowRise : SPRINGS.glowFade, dt);
-      moving = mH || mP || mG;
-      if (moving) running = true;
-    } else {
-      surface.hover.x = 0;
-      surface.press.x = 0;
-      surface.glow.x = 0;
-    }
 
-    if (!surface.visible) continue;
-    if (moving || pointerChanged || surface.dirty || surface.backdropDirty) {
-      drawSurface(surface, surface.landingCanvas || null);
-      surface.landingCanvas = null;
+      if (!surface.visible) continue;
+      if (moving || pointerChanged || surface.dirty || surface.backdropDirty) {
+        drawSurface(surface);
+      }
     }
   }
 
@@ -1157,7 +1400,19 @@ function attachSurface(host) {
   }
 
   host.prepend(canvas);
-  host.dataset.mbGlassActive = "1";
+
+  const initRect = host.getBoundingClientRect();
+  const vw = window.innerWidth || 1200;
+  const vh = window.innerHeight || 900;
+  const initVisible =
+    host.classList.contains("mb-bottom-nav") ||
+    host.classList.contains("mb-header") ||
+    (initRect.width > 0 &&
+      initRect.height > 0 &&
+      initRect.bottom >= -48 &&
+      initRect.top <= vh + 48 &&
+      initRect.right >= -48 &&
+      initRect.left <= vw + 48);
 
   const surface = {
     host,
@@ -1166,7 +1421,7 @@ function attachSurface(host) {
     backdropCanvas: document.createElement("canvas"),
     backdropScale: 0.5,
     backdropDirty: true,
-    visible: host.classList.contains("mb-bottom-nav") || host.classList.contains("mb-header"),
+    visible: initVisible,
     dirty: true,
     needsRect: true,
     needsStyle: true,
@@ -1186,10 +1441,10 @@ function attachSurface(host) {
     isDark: 0,
     isNavBar: false,
     isHeader: false,
+    isSheet: false,
     tint: [1, 0.96, 0.9],
     surfaceBg: [0.965, 0.902, 0.784],
     tintAlpha: 0.42,
-    landingCanvas: null,
     cleanupListeners: null
   };
 
@@ -1282,29 +1537,9 @@ function detachSurface(host) {
 }
 
 function scanContainer(root) {
-  if (!active || !glState) return;
+  if (!active || !glState || glLost || transitionPaused) return;
   if (!canRunEngine()) {
     destroyLiquidGlassEngine();
-    return;
-  }
-
-  if (bottomNavOnlyMode) {
-    const nav = document.getElementById("mb-bottom-nav");
-    if (nav) {
-      attachSurface(nav);
-      const s = surfaces.get(nav);
-      if (s) {
-        s.visible = true;
-        s.needsRect = true;
-        s.needsStyle = true;
-        s.backdropDirty = true;
-        s.dirty = true;
-      }
-    }
-    for (const host of Array.from(surfaces.keys())) {
-      if (host.id !== "mb-bottom-nav") detachSurface(host);
-    }
-    wake();
     return;
   }
 
@@ -1331,19 +1566,23 @@ function scanContainer(root) {
     surface.backdropDirty = true;
     surface.dirty = true;
   }
+  if (lensController) {
+    lensController.lensDirty = true;
+  }
   wake();
 }
 
 function scheduleScan() {
-  if (!active || scanRafId) return;
+  if (!active || transitionPaused || scanRafId) return;
   scanRafId = window.requestAnimationFrame(() => {
     scanRafId = 0;
-    if (!active) return;
+    if (!active || transitionPaused) return;
     scanContainer(document);
   });
 }
 
 function markBackdropsDirty({ throttle = true } = {}) {
+  if (transitionPaused) return;
   const now = performance.now();
   if (throttle && now - lastBackdropTick < 55) return;
   lastBackdropTick = now;
@@ -1370,7 +1609,7 @@ function onGlobalPointerLeave() {
 }
 
 function onGlobalScroll() {
-  if (!active) return;
+  if (!active || transitionPaused) return;
   if (isReducedMotionPref()) {
     if (scrollDebounceId) clearTimeout(scrollDebounceId);
     scrollDebounceId = setTimeout(() => {
@@ -1395,7 +1634,10 @@ function onGlobalResize() {
     surface.backdropDirty = true;
     surface.dirty = true;
   }
-  if (lensController) lensController.trackDirty = true;
+  if (lensController) {
+    lensController.initialized = false;
+    lensController.lensDirty = true;
+  }
   wake();
 }
 
@@ -1406,46 +1648,11 @@ function onVisibilityChange() {
       rafId = 0;
     }
     lastFrameTime = 0;
-  } else if (active) {
+  } else if (active && !glLost) {
     markBackdropsDirty({ throttle: false });
+    if (lensController) lensController.lensDirty = true;
+    wake();
   }
-}
-
-function bindLandingAfterRender() {
-  if (detachAfterRender) {
-    try {
-      detachAfterRender();
-    } catch {}
-    detachAfterRender = null;
-  }
-  if (!bottomNavOnlyMode) return;
-  const reg = typeof window !== "undefined" ? window.__mbRegister3DAfterRender : null;
-  if (typeof reg !== "function") return;
-  detachAfterRender = reg((threeCanvas) => {
-    if (!active || !bottomNavOnlyMode) return;
-    const nav = document.getElementById("mb-bottom-nav");
-    if (!nav) return;
-    if (
-      nav.offsetWidth < 10 ||
-      nav.offsetHeight < 10 ||
-      nav.classList.contains("is-route-hidden") ||
-      nav.classList.contains("is-keyboard-hidden") ||
-      document.documentElement.classList.contains("mb-loader-active")
-    ) {
-      return;
-    }
-    const now = performance.now();
-    if (now - lastLandingTick < 72) return;
-    lastLandingTick = now;
-    const s = surfaces.get(nav);
-    if (!s) return;
-    s.visible = true;
-    s.needsRect = true;
-    s.backdropDirty = true;
-    s.dirty = true;
-    s.landingCanvas = threeCanvas;
-    drawSurface(s, threeCanvas);
-  });
 }
 
 function attachGlobalListeners() {
@@ -1468,10 +1675,12 @@ function attachGlobalListeners() {
     try {
       const mql = window.matchMedia(q);
       const handler = () => {
-        if (!canRunEngine()) {
+        if (!canRunEngine({ allowTempLoss: true })) {
           destroyLiquidGlassEngine();
-        } else if (active) {
+        } else if (active && !glLost) {
           markBackdropsDirty({ throttle: false });
+          if (lensController) lensController.lensDirty = true;
+          wake();
         }
       };
       if (typeof mql.addEventListener === "function") {
@@ -1496,7 +1705,7 @@ function attachGlobalListeners() {
             woke = true;
           }
         }
-        if (woke) wake();
+        if (woke && !transitionPaused) wake();
       },
       { rootMargin: "48px 0px" }
     );
@@ -1512,14 +1721,19 @@ function attachGlobalListeners() {
         surface.needsStyle = true;
         surface.backdropDirty = true;
         surface.dirty = true;
+        if (surface.isNavBar && lensController) {
+          lensController.initialized = false;
+          lensController.lensDirty = true;
+        }
         woke = true;
       }
-      if (woke) wake();
+      if (woke && !transitionPaused) wake();
     });
   }
 
   if (typeof MutationObserver !== "undefined" && document.body) {
     mo = new MutationObserver((records) => {
+      if (transitionPaused) return;
       let needsScan = false;
       for (const rec of records) {
         for (const node of rec.addedNodes) {
@@ -1543,9 +1757,9 @@ function attachGlobalListeners() {
     mo.observe(document.body, { childList: true, subtree: true });
 
     attrMo = new MutationObserver(() => {
-      if (!canRunEngine()) {
+      if (!canRunEngine({ allowTempLoss: true })) {
         destroyLiquidGlassEngine();
-      } else if (active) {
+      } else if (active && !glLost && !transitionPaused) {
         markBackdropsDirty({ throttle: false });
       }
     });
@@ -1596,9 +1810,24 @@ function detachGlobalListeners() {
   }
 }
 
-export function initLiquidGlassEngine(container = document, { bottomNavOnly = false } = {}) {
+export function setGlassTransitionPaused(paused) {
+  transitionPaused = Boolean(paused);
+  if (!active || glLost) return;
+  if (!transitionPaused) {
+    scanContainer(document);
+    markBackdropsDirty({ throttle: false });
+    if (lensController) lensController.lensDirty = true;
+    wake();
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.__mbSetGlassTransitionPaused = setGlassTransitionPaused;
+}
+
+export function initLiquidGlassEngine(container = document) {
   if (!canRunEngine()) {
-    destroyLiquidGlassEngine();
+    destroyLiquidGlassEngine({ preserveLostFlag: circuitBroken });
     return false;
   }
   const state = initSharedWebGL2();
@@ -1606,20 +1835,10 @@ export function initLiquidGlassEngine(container = document, { bottomNavOnly = fa
     document.documentElement?.classList?.remove("mb-glass-webgl");
     return false;
   }
-  bottomNavOnlyMode = Boolean(bottomNavOnly);
   active = true;
   document.documentElement?.classList?.add("mb-glass-webgl");
   attachGlobalListeners();
   scanContainer(container || document);
-  bindLandingAfterRender();
-  if (bottomNavOnlyMode) {
-    setTimeout(() => {
-      if (active && bottomNavOnlyMode) {
-        bindLandingAfterRender();
-        markBackdropsDirty({ throttle: false });
-      }
-    }, 280);
-  }
   return true;
 }
 
@@ -1632,19 +1851,13 @@ export function notifyGlassLensSync(barEl = null) {
 }
 
 export function refreshGlassBackdrops() {
-  if (!active) return;
+  if (!active || glLost) return;
   markBackdropsDirty({ throttle: false });
 }
 
 export function destroyLiquidGlassEngine({ preserveLostFlag = false } = {}) {
   active = false;
-  bottomNavOnlyMode = false;
-  if (detachAfterRender) {
-    try {
-      detachAfterRender();
-    } catch {}
-    detachAfterRender = null;
-  }
+  transitionPaused = false;
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = 0;

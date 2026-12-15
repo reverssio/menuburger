@@ -237,6 +237,12 @@ function renderKpis() {
       value: formatPeso(completedTotalPhp),
       note: `${completedOrders.length} settled ${completedOrders.length === 1 ? "order" : "orders"}`,
       highlight: false
+    },
+    {
+      label: "Awaiting Feedback",
+      value: state.feedbackCounts ? String(state.feedbackCounts.awaitingFeedbackCount ?? 0) : "—",
+      note: "Completed branch orders in last 14 days",
+      highlight: false
     }
   ];
 
@@ -804,8 +810,12 @@ async function loadOrders(showErrors = true) {
   state.isFetching = true;
   renderBanner();
   try {
-    const data = await staffApi.getOrders();
+    const [data, fbData] = await Promise.all([
+      staffApi.getOrders(),
+      staffApi.getFeedback().catch(() => null)
+    ]);
     state.orders = Array.isArray(data.orders) ? data.orders : [];
+    if (fbData?.ok) state.feedbackCounts = fbData;
     state.lastUpdated = new Date();
   } catch (err) {
     if (showErrors) {

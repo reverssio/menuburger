@@ -397,6 +397,39 @@ function renderSummaryTab() {
   );
   stack.appendChild(taxCard);
 
+  if (state.feedbackSummary?.ok) {
+    const fbSum = state.feedbackSummary.summary || {};
+    const fbComp = Array.isArray(state.feedbackSummary.branchComparison) ? state.feedbackSummary.branchComparison : [];
+    const fbCard = el("section", { className: "staff-card" });
+    fbCard.appendChild(
+      el("div", { className: "staff-card__head" }, [
+        el("div", {}, [
+          el("h2", { className: "staff-card__title", textContent: "Customer Ratings Summary (Read-Only)" }),
+          el("p", {
+            className: "staff-muted",
+            textContent: `Aggregate ratings across ${fbSum.totalCount || 0} reviews (average ${fbSum.avgRating !== null && fbSum.avgRating !== undefined ? `${Number(fbSum.avgRating).toFixed(2)} / 5` : "—"}).`
+          })
+        ])
+      ])
+    );
+    const compRows = fbComp.map((b) =>
+      el("tr", {}, [
+        el("td", { style: { fontWeight: "700" }, textContent: b.branchName || b.branchId }),
+        el("td", { className: "staff-mono", textContent: String(b.totalCount || 0) }),
+        el("td", {
+          className: "staff-mono",
+          style: { fontWeight: "800" },
+          textContent: b.avgRating !== null && b.avgRating !== undefined ? `${Number(b.avgRating).toFixed(2)} / 5` : "—"
+        }),
+        el("td", { className: "staff-mono", textContent: String(b.needsAttentionCount || 0) })
+      ])
+    );
+    fbCard.appendChild(
+      buildTable(["Branch", "Reviews", "Average Rating", "Unresolved 1–2★"], compRows, "No aggregate customer ratings yet.")
+    );
+    stack.appendChild(fbCard);
+  }
+
   panelEl.appendChild(stack);
 }
 
@@ -626,8 +659,13 @@ async function loadReport(showRefreshBanner = false) {
   state.loading = true;
   updateToolbarState();
   try {
-    const data = await staffApi.getReportSummary(state.selectedBranchId);
+    const fbQs = state.selectedBranchId ? `branchId=${encodeURIComponent(state.selectedBranchId)}` : "";
+    const [data, fbRes] = await Promise.all([
+      staffApi.getReportSummary(state.selectedBranchId),
+      staffApi.getFeedback(fbQs).catch(() => null)
+    ]);
     state.report = data;
+    state.feedbackSummary = fbRes?.ok ? fbRes : null;
     if (Array.isArray(data.branches) && data.branches.length) {
       state.branches = data.branches;
       populateBranchOptions();

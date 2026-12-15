@@ -35,6 +35,9 @@ export const appState = {
   hovered: -1,
   vel: 0,
   labelEls: [],
+  labelMetrics: [],
+  navReserveTop: 76,
+  navReserveBottom: 24,
   rotEl: null,
   finaleChars: []
 };
@@ -311,26 +314,28 @@ export function init3DExperience(container) {
 
       burgerGroup.add(model);
 
-      try {
-        pieceInfo.forEach(info => {
-          if (!info.mat) return;
-          info.mat.transparent = true;
-          info.mat.depthWrite = false;
-          info.mat.needsUpdate = true;
-        });
-        renderer.compile(scene, camera);
+      const precompileDualVariants = () => {
+        try {
+          pieceInfo.forEach(info => {
+            if (!info.mat) return;
+            info.mat.transparent = true;
+            info.mat.depthWrite = false;
+            info.mat.needsUpdate = true;
+          });
+          renderer.compile(scene, camera);
 
-        pieceInfo.forEach(info => {
-          if (!info.mat) return;
-          info.mat.transparent = false;
-          info.mat.depthWrite = true;
-          info.mat.opacity = 1;
-          info.mat.needsUpdate = true;
-        });
-        renderer.compile(scene, camera);
-      } catch (compileErr) {
-        console.warn("Shader pre-compile skipped:", compileErr);
-      }
+          pieceInfo.forEach(info => {
+            if (!info.mat) return;
+            info.mat.transparent = false;
+            info.mat.depthWrite = true;
+            info.mat.opacity = 1;
+            info.mat.needsUpdate = true;
+          });
+          renderer.compile(scene, camera);
+        } catch {}
+      };
+      precompileDualVariants();
+      recompileShaders = precompileDualVariants;
 
       dracoLoader.dispose();
       window.__burgerLoadError = false;
@@ -372,22 +377,70 @@ export function init3DExperience(container) {
   const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
   if (resizeObserver) resizeObserver.observe(webglContainer);
 
+  let recompileShaders = () => {};
   let contextLost = false;
+  let contextBroken = false;
+  let contextRestoreTimer = 0;
+  const contextLossTimestamps = [];
+
+  const enterVisualUnavailable = () => {
+    contextBroken = true;
+    contextLost = true;
+    if (contextRestoreTimer) {
+      clearTimeout(contextRestoreTimer);
+      contextRestoreTimer = 0;
+    }
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (webglContainer) webglContainer.classList.add("is-model-unavailable");
+    document.documentElement.classList.add("is-model-unavailable");
+  };
+
   const onContextLost = e => {
     e.preventDefault();
+    if (disposed) return;
     contextLost = true;
-  };
-  const onContextRestored = () => {
-    contextLost = false;
-    onResize();
-    renderer.render(scene, camera);
-
-    if (afterRenderListeners.size > 0) {
-      for (const fn of afterRenderListeners) {
-        try {
-          fn(renderer.domElement);
-        } catch {}
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    const now = Date.now();
+    while (contextLossTimestamps.length && now - contextLossTimestamps[0] > 60000) {
+      contextLossTimestamps.shift();
+    }
+    contextLossTimestamps.push(now);
+    if (contextLossTimestamps.length >= 3) {
+      enterVisualUnavailable();
+      return;
+    }
+    if (contextRestoreTimer) clearTimeout(contextRestoreTimer);
+    contextRestoreTimer = setTimeout(() => {
+      contextRestoreTimer = 0;
+      if (!disposed && contextLost) {
+        enterVisualUnavailable();
       }
+    }, 4000);
+  };
+
+  const onContextRestored = () => {
+    if (contextRestoreTimer) {
+      clearTimeout(contextRestoreTimer);
+      contextRestoreTimer = 0;
+    }
+    if (disposed || contextBroken) return;
+    contextLost = false;
+    if (webglContainer) webglContainer.classList.remove("is-model-unavailable");
+    document.documentElement.classList.remove("is-model-unavailable");
+    onResize();
+    recompileShaders();
+    try {
+      renderer.render(scene, camera);
+    } catch {}
+    if (!rafId) {
+      clock.getDelta();
+      animate();
     }
   };
   renderer.domElement.addEventListener("webglcontextlost", onContextLost, false);
@@ -396,10 +449,14 @@ export function init3DExperience(container) {
   const clock = new THREE.Clock();
   let hasInitializedState = false;
   let rafId = 0;
+  const projectedSlots = sL.map(item => ({ idx: 0, side: item.side, x: 0, y: 0, h: 40, visible: false }));
 
   function animate() {
+    if (disposed || contextLost || contextBroken) {
+      rafId = 0;
+      return;
+    }
     rafId = requestAnimationFrame(animate);
-    if (contextLost) return;
 
     const dt = Math.min(clock.getDelta(), 1 / 30);
     const elapsedTime = clock.getElapsedTime();
@@ -422,7 +479,8 @@ export function init3DExperience(container) {
     const orderVisibility = 1 - orderVacate;
 
     const R = Math.max(S, appState.click) * (1 - T) + 0.75 * Math.sin(Math.PI * T);
-    const w = Math.max(smoothstep(0.3, 0.48, g.anatomy) * (1 - smoothstep(0, 0.06, g.layers)), Math.min(appState.click, 1)) * (1 - b) * (1 - x) * (1 - T) * (appState.fly[5] || 0);
+    const anatomyWindow = smoothstep(0.18, 0.34, g.anatomy) * (1 - smoothstep(0.84, 0.96, g.anatomy)) * (1 - smoothstep(0, 0.02, g.layers));
+    const w = Math.max(anatomyWindow, Math.min(appState.click, 1)) * (1 - b) * (1 - x) * (1 - T) * (appState.fly[5] || 0);
 
     const B = A * (1 - 0.28 * S) * (1 + 0.14 * x) * (1 - 0.1 * C) * (isMobile ? (1 - 0.15 * b) : 1);
     const P = B * (1 - 0.2 * (isMobile ? (1 - smoothstep(0.15, 0.9, g.hero)) : 0));
@@ -582,19 +640,31 @@ export function init3DExperience(container) {
     rightAxis.setFromMatrixColumn(camera.matrixWorld, 0);
     const winW = canvasW;
     const winH = canvasH;
+    const edgePad = 10;
+    const topReserve = Math.max(56, appState.navReserveTop || 76);
+    const bottomReserve = Math.max(20, appState.navReserveBottom || 24);
+    const opVal = w.toFixed(2);
 
-    for (let t = 0; t < sL.length; t++) {
-      let labelEl = appState.labelEls[t];
-      if (!labelEl) continue;
-      if (w < 0.004) {
-        if (labelEl.style.opacity !== "0") labelEl.style.opacity = "0";
-        continue;
+    if (w < 0.004) {
+      for (let t = 0; t < sL.length; t++) {
+        let labelEl = appState.labelEls[t];
+        if (labelEl && labelEl.style.opacity !== "0") {
+          labelEl.style.opacity = "0";
+          labelEl.style.setProperty("--reveal", "0");
+        }
       }
-      let meshIdx = uc[t];
-      let pieceMesh = pieces[meshIdx];
-      let pInfo = pieceInfo[meshIdx];
+    } else {
+      for (let t = 0; t < sL.length; t++) {
+        const slot = projectedSlots[t];
+        slot.idx = t;
+        slot.visible = false;
+        let labelEl = appState.labelEls[t];
+        if (!labelEl) continue;
+        let meshIdx = uc[t];
+        let pieceMesh = pieces[meshIdx];
+        let pInfo = pieceInfo[meshIdx];
+        if (!pieceMesh || !pInfo) continue;
 
-      if (pieceMesh && pInfo) {
         pieceMesh.getWorldPosition(centerProj);
         edgeProj.copy(centerProj).addScaledVector(rightAxis, pInfo.radius * mState.s);
         centerProj.project(camera);
@@ -603,10 +673,61 @@ export function init3DExperience(container) {
         let iX = (0.5 * centerProj.x + 0.5) * winW;
         let aY = (-0.5 * centerProj.y + 0.5) * winH;
         let oRad = 0.5 * Math.abs(edgeProj.x - centerProj.x) * winW;
-        let lSign = sL[t].side === "left" ? -1 : 1;
-        let trans = `translate3d(${(iX + lSign * oRad * 0.5).toFixed(0)}px, ${aY.toFixed(0)}px, 0)`;
-        let opVal = w.toFixed(2);
+        let isLeft = sL[t].side === "left";
+        let lSign = isLeft ? -1 : 1;
+        let metric = appState.labelMetrics[t];
+        let lw = metric ? metric.w : Math.min(168, winW * 0.44);
+        let lh = metric ? metric.h : 44;
 
+        let rawX = iX + lSign * oRad * 0.5;
+        let clampedX;
+        if (isLeft) {
+          let minLeftAnchor = Math.min(winW - edgePad, edgePad + lw);
+          clampedX = Math.min(winW - edgePad, Math.max(minLeftAnchor, rawX));
+        } else {
+          let maxRightAnchor = Math.max(edgePad, winW - edgePad - lw);
+          clampedX = Math.max(edgePad, Math.min(maxRightAnchor, rawX));
+        }
+
+        let minY = topReserve + lh * 0.5;
+        let maxY = Math.max(minY, winH - bottomReserve - lh * 0.5);
+        let clampedY = Math.max(minY, Math.min(maxY, aY));
+
+        slot.x = clampedX;
+        slot.y = clampedY;
+        slot.h = lh;
+        slot.visible = true;
+      }
+
+      for (const side of ["left", "right"]) {
+        const group = projectedSlots.filter(s => s.visible && s.side === side);
+        if (group.length > 1) {
+          group.sort((a, b) => a.y - b.y);
+          for (let k = 1; k < group.length; k++) {
+            const prev = group[k - 1];
+            const curr = group[k];
+            const minGap = prev.h * 0.5 + curr.h * 0.5 + 6;
+            if (curr.y - prev.y < minGap) {
+              curr.y = prev.y + minGap;
+            }
+          }
+          const last = group[group.length - 1];
+          const maxBottom = Math.max(topReserve + last.h * 0.5, winH - bottomReserve - last.h * 0.5);
+          if (last.y > maxBottom) {
+            const shift = last.y - maxBottom;
+            for (let k = 0; k < group.length; k++) {
+              const minTop = topReserve + group[k].h * 0.5;
+              group[k].y = Math.max(minTop, group[k].y - shift);
+            }
+          }
+        }
+      }
+
+      for (let t = 0; t < sL.length; t++) {
+        const slot = projectedSlots[t];
+        let labelEl = appState.labelEls[t];
+        if (!labelEl || !slot.visible) continue;
+        let trans = `translate3d(${slot.x.toFixed(0)}px, ${slot.y.toFixed(0)}px, 0)`;
         if (labelEl.style.transform !== trans) labelEl.style.transform = trans;
         if (labelEl.style.opacity !== opVal) {
           labelEl.style.opacity = opVal;
@@ -674,7 +795,14 @@ export function init3DExperience(container) {
       disposed = true;
       afterRenderListeners.clear();
       clearTimeout(loadTimeoutId);
-      cancelAnimationFrame(rafId);
+      if (contextRestoreTimer) {
+        clearTimeout(contextRestoreTimer);
+        contextRestoreTimer = 0;
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       renderer.domElement.removeEventListener("webglcontextlost", onContextLost, false);
       renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored, false);
       window.removeEventListener("resize", onResize);

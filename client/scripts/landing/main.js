@@ -257,6 +257,43 @@ export function mountLanding(container) {
   appState.rotEl = root.querySelector(".readout b");
   appState.labelEls = LAYERS.map((_, i) => root.querySelectorAll(".label")[i]);
 
+  let labelMeasureTimer = 0;
+  function measureLabelMetrics() {
+    if (disposed) return;
+    const navEl = root.querySelector(".nav");
+    const bottomDock = document.getElementById("mb-bottom-nav");
+    const dockVisible =
+      bottomDock &&
+      bottomDock.offsetHeight > 0 &&
+      !bottomDock.classList.contains("is-route-hidden") &&
+      window.getComputedStyle(bottomDock).display !== "none";
+    appState.navReserveTop = (navEl ? Math.ceil(navEl.getBoundingClientRect().height) : 68) + 12;
+    appState.navReserveBottom = dockVisible ? Math.ceil(bottomDock.getBoundingClientRect().height) + 28 : 24;
+    appState.labelMetrics = appState.labelEls.map((el) => {
+      if (!el) return { w: 148, h: 44 };
+      const rect = el.getBoundingClientRect();
+      return {
+        w: Math.max(48, Math.ceil(rect.width || el.offsetWidth || 148)),
+        h: Math.max(24, Math.ceil(rect.height || el.offsetHeight || 44))
+      };
+    });
+  }
+  const scheduleLabelMeasure = () => {
+    if (labelMeasureTimer) clearTimeout(labelMeasureTimer);
+    labelMeasureTimer = setTimeout(() => {
+      labelMeasureTimer = 0;
+      measureLabelMetrics();
+    }, 90);
+  };
+  measureLabelMetrics();
+  addListener(window, "resize", scheduleLabelMeasure, { passive: true });
+  cleanups.push(() => {
+    if (labelMeasureTimer) {
+      clearTimeout(labelMeasureTimer);
+      labelMeasureTimer = 0;
+    }
+  });
+
   function updateFinaleChars() {
     appState.finaleChars = Array.from(root.querySelectorAll(".finale__char")).map((el) => {
       const rect = el.getBoundingClientRect();
@@ -336,15 +373,21 @@ export function mountLanding(container) {
   gsap.set(root.querySelectorAll(".hero [data-reveal]"), { autoAlpha: 0, y: 24 });
 
   const heroWordEl = root.querySelector(".hero__word");
+  if (heroWordEl) {
+    gsap.killTweensOf(heroWordEl);
+    gsap.set(heroWordEl, { clearProps: "transform" });
+  }
   const heroSplit = SplitText.create(heroWordEl, { type: "chars", mask: "chars", charsClass: "char" });
   heroChars = heroSplit.chars;
-  gsap.set(heroSplit.chars, { yPercent: 115 });
+  gsap.killTweensOf(heroSplit.chars);
+  gsap.set(heroSplit.chars, { yPercent: 115, clearProps: "opacity" });
 
   const runIntroLanding = () => {
     if (disposed) return;
     try {
       sessionStorage.setItem("menuburger_seen", "1");
     } catch {}
+    document.documentElement.classList.add("mb-seen-session");
     const tl = gsap.timeline({
       defaults: { ease: "expo.out" },
       onComplete: () => {
@@ -927,6 +970,7 @@ export function mountLanding(container) {
       heroCharCoords = null;
       ScrollTrigger.refresh();
       updateFinaleChars();
+      measureLabelMetrics();
     });
   }
 
@@ -1036,6 +1080,13 @@ export function mountLanding(container) {
       } catch {}
       introTl = null;
     }
+    try {
+      gsap.killTweensOf(appState);
+      gsap.killTweensOf(appState.fly);
+      if (heroSplit?.chars) gsap.killTweensOf(heroSplit.chars);
+      if (heroWordEl) gsap.killTweensOf(heroWordEl);
+      gsap.killTweensOf(root.querySelectorAll(".hero [data-reveal]"));
+    } catch {}
     if (typeof loaderCleanup === "function") loaderCleanup();
     parallaxCleanup();
     disposeStageCleanups(root);

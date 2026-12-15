@@ -35,13 +35,13 @@ html[data-theme="dark"] {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 3;
+  z-index: 1;
   border-radius: inherit;
 }
 
 [data-mb-glass-active="1"] > :not(.mb-glass-canvas):not(.mb-glass-lens-canvas) {
   position: relative;
-  z-index: 1;
+  z-index: 2;
 }
 
 .mb-theme-wave-canvas {
@@ -207,14 +207,26 @@ html[data-theme="liquid-glass"] .mb-bottom-nav {
   background-color: var(--glass-dark-surface);
   color: #f4e6d0;
   border: 1px solid var(--glass-dark-border);
-  box-shadow: var(--glass-dark-shadow);
+  box-shadow: inset 0 1px 0 rgba(255, 242, 220, 0.24), var(--glass-dark-shadow);
+}
+
+html[data-theme="liquid-glass"].mb-glass-webgl .mb-bottom-nav[data-glass-lens-ready="1"] .mb-bottom-nav__indicator {
+  opacity: 0 !important;
+  visibility: hidden;
+  transition: none !important;
+}
+
+html[data-theme="liquid-glass"][data-mb-namespace="landing"] .mb-bottom-nav {
+  background-color: rgba(28, 12, 4, 0.72);
+  border-color: rgba(255, 242, 220, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 242, 220, 0.32), 0 14px 34px rgba(18, 7, 2, 0.34);
 }
 
 html[data-theme="liquid-glass"] .mb-toast {
-  background-color: rgba(34, 15, 6, 0.8);
+  background-color: rgba(28, 12, 4, 0.86);
   color: #f4e6d0;
-  border: 1px solid var(--glass-dark-border);
-  box-shadow: var(--glass-dark-shadow);
+  border: 1px solid rgba(255, 242, 220, 0.3);
+  box-shadow: inset 0 1px 0 rgba(255, 242, 220, 0.26), 0 14px 32px rgba(18, 7, 2, 0.34);
 }
 
 html[data-theme="liquid-glass"] .co-summary,
@@ -311,7 +323,6 @@ html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].mb-she
 }
 
 html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].mb-bottom-nav,
-html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].mb-toast,
 html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].cart-summary,
 html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].co-summary,
 html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].po-lookup-card,
@@ -358,6 +369,11 @@ html[data-theme="liquid-glass"].mb-glass-webgl [data-mb-glass-active="1"].po-ord
     html[data-theme="liquid-glass"] .staff-login-card {
       -webkit-backdrop-filter: blur(18px) saturate(1.42);
       backdrop-filter: blur(18px) saturate(1.42);
+    }
+
+    html[data-theme="liquid-glass"][data-mb-namespace="landing"] .mb-bottom-nav {
+      -webkit-backdrop-filter: blur(22px) saturate(1.45);
+      backdrop-filter: blur(22px) saturate(1.45);
     }
   }
 }

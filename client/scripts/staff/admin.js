@@ -7,6 +7,7 @@ import {
 import { ORDER_STATUS_LABELS, getNextStatusForOrder } from "/shared/statusFlow.js";
 import { validatePasswordPolicy } from "/shared/validation.js";
 import { staffApi } from "/scripts/staff/staff-api.js";
+import { renderStaffFeedbackTab } from "/scripts/staff/staff-feedback-panel.js";
 import {
   buildLockedSettlementModalBody,
   buildOrderSettledRow,
@@ -24,6 +25,7 @@ const TABS = [
   { id: "discounts", label: "Discounts" },
   { id: "approvals", label: "Approvals" },
   { id: "orders", label: "Orders" },
+  { id: "feedback", label: "Feedback" },
   { id: "logs", label: "Audit & Price Logs" }
 ];
 
@@ -37,7 +39,15 @@ const state = {
   menuSelectedBranch: "",
   ordersBranchFilter: "",
   ordersStatusFilter: "all",
-  ordersTypeFilter: "all"
+  ordersTypeFilter: "all",
+  feedbackFilters: {
+    branchId: "",
+    rating: "",
+    orderType: "",
+    triageStatus: "",
+    dateFrom: "",
+    dateTo: ""
+  }
 };
 
 function el(tag, attrs = {}, children = []) {
@@ -1667,7 +1677,20 @@ async function loadActiveTab() {
     else if (state.activeTab === "discounts") await renderDiscountsTab(container);
     else if (state.activeTab === "approvals") await renderApprovalsTab(container);
     else if (state.activeTab === "orders") await renderOrdersTab(container);
-    else if (state.activeTab === "logs") await renderLogsTab(container);
+    else if (state.activeTab === "feedback") {
+      if (!state.branches.length) {
+        try {
+          const bRes = await staffApi.getBranches();
+          state.branches = Array.isArray(bRes?.branches) ? bRes.branches : [];
+        } catch {}
+      }
+      await renderStaffFeedbackTab(container, {
+        isAdmin: true,
+        branches: state.branches,
+        filterState: state.feedbackFilters,
+        setBanner: (msg, kind) => showBanner(msg, kind !== "error")
+      });
+    } else if (state.activeTab === "logs") await renderLogsTab(container);
 
     temp.appendChild(container);
     panel.textContent = "";

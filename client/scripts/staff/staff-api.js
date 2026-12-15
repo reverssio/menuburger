@@ -114,5 +114,10 @@ export const staffApi = {
   updateUser: (id, body) => staffFetch(`/api/staff/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
   getAuditLogs: () => staffFetch("/api/staff/admin/audit-logs"),
   getPriceLogs: () => staffFetch("/api/staff/admin/price-logs"),
-  getReportSummary: (branchId = "") => staffFetch(`/api/staff/reports/summary${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`)
+  getReportSummary: (branchId = "") => staffFetch(`/api/staff/reports/summary${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ""}`),
+  getFeedback: (qs = "") => staffFetch(`/api/staff/feedback${qs ? `?${qs}` : ""}`),
+  updateFeedbackTriage: (id, nextStatus) =>
+    staffFetch(`/api/staff/feedback/${id}/triage`, { method: "PATCH", body: JSON.stringify({ nextStatus }) }),
+  replyToFeedback: (id, replyText) =>
+    staffFetch(`/api/staff/feedback/${id}/reply`, { method: "POST", body: JSON.stringify({ replyText }) })
 };

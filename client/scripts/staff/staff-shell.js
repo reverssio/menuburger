@@ -19,17 +19,40 @@ let staffGlassPromise = null;
 let staffGlassGen = 0;
 
 function readStaffUiPrefs() {
+  let loc = null;
+  let ck = null;
   try {
     const raw = window.localStorage.getItem(CUSTOMER_UI_PREFS_KEY);
-    if (!raw) return { themePref: "default", motionPref: "system" };
-    const parsed = JSON.parse(raw);
-    return {
-      themePref: VALID_THEMES.includes(parsed?.themePref) ? parsed.themePref : "default",
-      motionPref: VALID_MOTIONS.includes(parsed?.motionPref) ? parsed.motionPref : "system"
-    };
-  } catch {
-    return { themePref: "default", motionPref: "system" };
-  }
+    if (raw) loc = JSON.parse(raw);
+  } catch {}
+  try {
+    const rawCookie = document.cookie || "";
+    for (const part of rawCookie.split(";")) {
+      const seg = part.trim();
+      if (seg.startsWith("mb_ui_prefs=")) {
+        ck = JSON.parse(decodeURIComponent(seg.slice("mb_ui_prefs=".length)));
+        break;
+      }
+    }
+  } catch {}
+  const toTs = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const lTheme = VALID_THEMES.includes(loc?.themePref) ? loc.themePref : null;
+  const cThemeRaw = ck?.t ?? ck?.themePref;
+  const cTheme = VALID_THEMES.includes(cThemeRaw) ? cThemeRaw : null;
+  const lTu = toTs(loc?.themeUpdatedAt || (lTheme && lTheme !== "default" ? 1 : 0));
+  const cTu = toTs(ck?.tu ?? ck?.themeUpdatedAt ?? (cTheme && cTheme !== "default" ? 1 : 0));
+  const lMotion = VALID_MOTIONS.includes(loc?.motionPref) ? loc.motionPref : null;
+  const cMotionRaw = ck?.m ?? ck?.motionPref;
+  const cMotion = VALID_MOTIONS.includes(cMotionRaw) ? cMotionRaw : null;
+  const lMu = toTs(loc?.motionUpdatedAt || (lMotion && lMotion !== "system" ? 1 : 0));
+  const cMu = toTs(ck?.mu ?? ck?.motionUpdatedAt ?? (cMotion && cMotion !== "system" ? 1 : 0));
+
+  const themePref = lTheme && (!cTheme || lTu >= cTu) ? lTheme : (cTheme || "default");
+  const motionPref = lMotion && (!cMotion || lMu >= cMu) ? lMotion : (cMotion || "system");
+  return { themePref, motionPref };
 }
 
 function upsertStaffMeta(name, content) {

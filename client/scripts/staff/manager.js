@@ -6,6 +6,7 @@ import {
 } from "/shared/config.js";
 import { ORDER_STATUS_LABELS, getNextStatusForOrder } from "/shared/statusFlow.js";
 import { staffApi } from "/scripts/staff/staff-api.js";
+import { renderStaffFeedbackTab } from "/scripts/staff/staff-feedback-panel.js";
 import {
   buildLockedSettlementModalBody,
   buildOrderSettledRow,
@@ -21,6 +22,7 @@ const TABS = [
   { id: "orders", label: "Orders" },
   { id: "menu", label: "Branch Menu" },
   { id: "discounts", label: "Branch Discounts" },
+  { id: "feedback", label: "Feedback" },
   { id: "audit", label: "Staff & Audit" }
 ];
 
@@ -30,7 +32,14 @@ const state = {
   ordersStatusFilter: "all",
   ordersTypeFilter: "all",
   menuCategoryFilter: "all",
-  menuSearch: ""
+  menuSearch: "",
+  feedbackFilters: {
+    rating: "",
+    orderType: "",
+    triageStatus: "",
+    dateFrom: "",
+    dateTo: ""
+  }
 };
 
 function el(tag, attrs = {}, children = []) {
@@ -1158,7 +1167,13 @@ async function loadActiveTab() {
     else if (state.activeTab === "orders") await renderOrdersTab(container);
     else if (state.activeTab === "menu") await renderMenuTab(container);
     else if (state.activeTab === "discounts") await renderDiscountsTab(container);
-    else if (state.activeTab === "audit") await renderAuditTab(container);
+    else if (state.activeTab === "feedback") {
+      await renderStaffFeedbackTab(container, {
+        isAdmin: false,
+        filterState: state.feedbackFilters,
+        setBanner: (msg, kind) => showBanner(msg, kind !== "error")
+      });
+    } else if (state.activeTab === "audit") await renderAuditTab(container);
 
     panel.textContent = "";
     panel.appendChild(container);

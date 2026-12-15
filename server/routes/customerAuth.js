@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { SESSION_SECRET, SUPABASE_URL, getTrustedOrigin } from "../config/env.js";
+import { SESSION_SECRET, SUPABASE_URL, getTrustedOrigin, isRequestHttps } from "../config/env.js";
 import {
   authGetSettings,
   authGetUser,
@@ -63,6 +63,7 @@ function mapCustomerRow(row, emailVerified = true, extra = {}) {
     preferredServiceMode: row.preferred_service_mode || ORDER_TYPE_PICKUP,
     reducedMotionPref: row.reduced_motion_pref || "system",
     themePref: row.theme_pref || "default",
+    uiPrefsUpdatedAt: row.ui_prefs_updated_at || null,
     emailVerified: Boolean(emailVerified),
     twoFactorEnabled: Boolean(extra.twoFactorEnabled),
     createdAt: row.created_at || null
@@ -145,6 +146,7 @@ async function fetchHydratedCustomer({
     preferredServiceMode: ORDER_TYPE_PICKUP,
     reducedMotionPref: "system",
     themePref: "default",
+    uiPrefsUpdatedAt: null,
     emailVerified: Boolean(emailVerified),
     twoFactorEnabled: Boolean(twoFactorEnabled)
   };
@@ -439,7 +441,8 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       customer: {
         ...ctx.customer,
         fullName: formatCustomerName(ctx.customer.fullName || ""),
-        themePref: ctx.customer.themePref || "default"
+        themePref: ctx.customer.themePref || "default",
+        uiPrefsUpdatedAt: ctx.customer.uiPrefsUpdatedAt || null
       },
       csrfToken: ctx.session.csrfToken
     });
@@ -1918,6 +1921,13 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     if (n.preferredServiceMode !== undefined) dbPatch.preferred_service_mode = n.preferredServiceMode;
     if (n.reducedMotionPref !== undefined) dbPatch.reduced_motion_pref = n.reducedMotionPref;
     if (n.themePref !== undefined) dbPatch.theme_pref = n.themePref;
+    const touchedUiPrefs =
+      n.preferredServiceMode !== undefined ||
+      n.reducedMotionPref !== undefined ||
+      n.themePref !== undefined;
+    if (touchedUiPrefs) {
+      dbPatch.ui_prefs_updated_at = new Date().toISOString();
+    }
 
     if (Object.keys(dbPatch).length === 0) {
       return sendJson(res, 200, {
@@ -1925,7 +1935,8 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         customer: {
           ...auth.customer,
           fullName: formatCustomerName(auth.customer.fullName || ""),
-          themePref: auth.customer.themePref || "default"
+          themePref: auth.customer.themePref || "default",
+          uiPrefsUpdatedAt: auth.customer.uiPrefsUpdatedAt || null
         }
       });
     }
@@ -1948,13 +1959,37 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       p_ip: getClientIp(req)
     });
 
-    return sendJson(res, 200, {
-      ok: true,
-      customer: mapCustomerRow(updated.data[0], auth.customer.emailVerified, {
-        twoFactorEnabled: auth.customer.twoFactorEnabled,
-        recoveryCodesRemaining: auth.customer.recoveryCodesRemaining
-      })
+    const mappedCustomer = mapCustomerRow(updated.data[0], auth.customer.emailVerified, {
+      twoFactorEnabled: auth.customer.twoFactorEnabled,
+      recoveryCodesRemaining: auth.customer.recoveryCodesRemaining
     });
+
+    const extraHeaders = {};
+    if (touchedUiPrefs && mappedCustomer) {
+      const tsMs = mappedCustomer.uiPrefsUpdatedAt ? Date.parse(mappedCustomer.uiPrefsUpdatedAt) || Date.now() : Date.now();
+      const payload = encodeURIComponent(
+        JSON.stringify({
+          t: mappedCustomer.themePref || "default",
+          m: mappedCustomer.reducedMotionPref || "system",
+          s: mappedCustomer.preferredServiceMode || ORDER_TYPE_PICKUP,
+          tu: tsMs,
+          mu: tsMs,
+          su: tsMs
+        })
+      );
+      const isHttps = isRequestHttps(req);
+      extraHeaders["Set-Cookie"] = `mb_ui_prefs=${payload}; Path=/; Max-Age=31536000; SameSite=Lax${isHttps ? "; Secure" : ""}`;
+    }
+
+    return sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        customer: mappedCustomer
+      },
+      extraHeaders
+    );
   }
 
   if (method === "GET" && pathname === "/api/customer/cart") {

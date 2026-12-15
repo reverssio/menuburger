@@ -15,10 +15,15 @@ import {
   cancelAccountOrder,
   fetchCustomerOrder,
   fetchCustomerOrders,
+  fetchOrderFeedback,
   getCustomerAuthState,
   initCustomerAuth,
   subscribeCustomerAuth
 } from "/scripts/core/customer-auth.js";
+import {
+  buildOrderStatusFeedbackSection,
+  openFeedbackSheet
+} from "/scripts/core/feedback-ui.js";
 import {
   cancelCustomerOrder,
   fetchBranchMenu,
@@ -767,7 +772,7 @@ function buildReceiptSection(order) {
 }
 
 registerPageController("order-status", {
-  async mount(container) {
+  mount(container) {
     ensureIconSprite();
     const detachOffline = mountOfflineBanner();
     const lenisApi = createSubpageLenis();
@@ -788,6 +793,9 @@ registerPageController("order-status", {
     let hasAnimatedHero = false;
     let usingAccountApi = false;
     let isAuthenticated = Boolean(getCustomerAuthState().authenticated);
+    let currentFeedbackData = null;
+    let feedbackLoadedForOrder = "";
+    let autoOpenedRateSheet = false;
 
     const addOrderItemsToCart = (order, menuData) => {
       if (!isAuthenticated) return;
@@ -1181,6 +1189,27 @@ registerPageController("order-status", {
       grid.appendChild(buildReceiptSection(order));
       wrap.appendChild(grid);
 
+      let fbSectionNode = null;
+      if (isAuthenticated && usingAccountApi && order.status === "completed" && currentFeedbackData?.ok) {
+        fbSectionNode = buildOrderStatusFeedbackSection({
+          order,
+          feedbackData: currentFeedbackData,
+          onFeedbackUpdated: (savedFb) => {
+            if (destroyed) return;
+            currentFeedbackData = {
+              ...currentFeedbackData,
+              canRate: false,
+              canEdit: Boolean(savedFb?.canEdit),
+              feedback: savedFb
+            };
+            renderOrderView();
+          }
+        });
+        if (fbSectionNode) {
+          wrap.appendChild(fbSectionNode);
+        }
+      }
+
       const footerActions = document.createElement("div");
       footerActions.className = "po-footer-actions";
 
@@ -1224,6 +1253,39 @@ registerPageController("order-status", {
 
       primaryGroup.appendChild(ordersLink);
       primaryGroup.appendChild(reorderBtn);
+      if (
+        isAuthenticated &&
+        usingAccountApi &&
+        order.status === "completed" &&
+        currentFeedbackData?.ok &&
+        currentFeedbackData.canRate &&
+        !fbSectionNode
+      ) {
+        const rateFooterBtn = document.createElement("button");
+        rateFooterBtn.type = "button";
+        rateFooterBtn.className = "mb-btn mb-btn--secondary";
+        rateFooterBtn.textContent = "Rate this order";
+        rateFooterBtn.addEventListener("click", () => {
+          openFeedbackSheet({
+            orderNumber: order.orderNumber,
+            orderType: order.orderType,
+            items: currentFeedbackData.items || [],
+            existingFeedback: null,
+            readOnly: false,
+            onSaved: (savedFb) => {
+              if (destroyed) return;
+              currentFeedbackData = {
+                ...currentFeedbackData,
+                canRate: false,
+                canEdit: Boolean(savedFb?.canEdit),
+                feedback: savedFb
+              };
+              renderOrderView();
+            }
+          });
+        });
+        primaryGroup.appendChild(rateFooterBtn);
+      }
       primaryGroup.appendChild(orderMoreLink);
       footerActions.appendChild(primaryGroup);
 
@@ -1268,6 +1330,44 @@ registerPageController("order-status", {
             );
           }
         }
+      }
+      if (
+        currentOrder?.status === "completed" &&
+        isAuthenticated &&
+        usingAccountApi &&
+        feedbackLoadedForOrder !== currentOrder.orderNumber
+      ) {
+        const orderNumToCheck = currentOrder.orderNumber;
+        feedbackLoadedForOrder = orderNumToCheck;
+        fetchOrderFeedback(orderNumToCheck)
+          .then((fbRes) => {
+            if (destroyed || !currentOrder || currentOrder.orderNumber !== orderNumToCheck) return;
+            if (!fbRes?.ok) return;
+            currentFeedbackData = fbRes;
+            renderOrderView();
+            const wantRate = new URLSearchParams(window.location.search).get("rate") === "1";
+            if (wantRate && !autoOpenedRateSheet && (fbRes.canRate || fbRes.canEdit)) {
+              autoOpenedRateSheet = true;
+              openFeedbackSheet({
+                orderNumber: currentOrder.orderNumber,
+                orderType: currentOrder.orderType,
+                items: fbRes.items || [],
+                existingFeedback: fbRes.feedback || null,
+                readOnly: false,
+                onSaved: (savedFb) => {
+                  if (destroyed) return;
+                  currentFeedbackData = {
+                    ...currentFeedbackData,
+                    canRate: false,
+                    canEdit: Boolean(savedFb?.canEdit),
+                    feedback: savedFb
+                  };
+                  renderOrderView();
+                }
+              });
+            }
+          })
+          .catch(() => {});
       }
     };
 
@@ -1377,46 +1477,49 @@ registerPageController("order-status", {
       }
     });
 
-    const auth = await initCustomerAuth();
-    if (destroyed) return () => {};
-    isAuthenticated = Boolean(auth.authenticated);
+    (async () => {
+      const auth = await initCustomerAuth().catch(() => getCustomerAuthState());
+      if (destroyed) return;
+      isAuthenticated = Boolean(auth?.authenticated);
 
-    const params = new URLSearchParams(window.location.search);
-    const paramOrder = (params.get("order") || "").trim();
-    const paramToken = (params.get("token") || "").trim();
-    if (paramOrder && paramToken) {
-      saveOrderToken(paramOrder, paramToken);
-      try {
-        window.history.replaceState(null, "", `/order-status?order=${encodeURIComponent(paramOrder)}`);
-      } catch {}
-    }
-    const savedList = getSavedOrderTokens();
-    const storedForParam = paramOrder
-      ? savedList.find((entry) => entry.orderNumber === paramOrder)?.trackingToken || ""
-      : "";
-    const resolvedToken = paramToken || storedForParam;
+      const params = new URLSearchParams(window.location.search);
+      const paramOrder = (params.get("order") || "").trim();
+      const paramToken = (params.get("token") || "").trim();
+      if (paramOrder && paramToken) {
+        saveOrderToken(paramOrder, paramToken);
+        try {
+          window.history.replaceState(null, "", `/order-status?order=${encodeURIComponent(paramOrder)}`);
+        } catch {}
+      }
+      const savedList = getSavedOrderTokens();
+      const storedForParam = paramOrder
+        ? savedList.find((entry) => entry.orderNumber === paramOrder)?.trackingToken || ""
+        : "";
+      const resolvedToken = paramToken || storedForParam;
 
-    if (paramOrder && (resolvedToken || auth.authenticated)) {
-      await loadOrder(paramOrder, resolvedToken, auth.authenticated);
-    } else if (auth.authenticated) {
-      try {
-        const listRes = await fetchCustomerOrders();
-        const latest = Array.isArray(listRes?.orders) ? listRes.orders[0] : null;
-        if (latest?.orderNumber) {
-          await loadOrder(latest.orderNumber, "", true);
+      if (paramOrder && (resolvedToken || isAuthenticated)) {
+        await loadOrder(paramOrder, resolvedToken, isAuthenticated);
+      } else if (isAuthenticated) {
+        try {
+          const listRes = await fetchCustomerOrders();
+          if (destroyed) return;
+          const latest = Array.isArray(listRes?.orders) ? listRes.orders[0] : null;
+          if (latest?.orderNumber) {
+            await loadOrder(latest.orderNumber, "", true);
+          } else {
+            renderLookupOnly("", paramOrder, resolvedToken);
+          }
+        } catch {
+          if (!destroyed) renderLookupOnly("", paramOrder, resolvedToken);
+        }
+      } else {
+        if (savedList.length > 0) {
+          await loadOrder(savedList[0].orderNumber, savedList[0].trackingToken, false);
         } else {
           renderLookupOnly("", paramOrder, resolvedToken);
         }
-      } catch {
-        renderLookupOnly("", paramOrder, resolvedToken);
       }
-    } else {
-      if (savedList.length > 0) {
-        await loadOrder(savedList[0].orderNumber, savedList[0].trackingToken, false);
-      } else {
-        renderLookupOnly("", paramOrder, resolvedToken);
-      }
-    }
+    })();
 
     return () => {
       destroyed = true;

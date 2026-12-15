@@ -3,7 +3,7 @@ import { initCustomerAuth, syncLiquidGlassForContainer } from "./customer-auth.j
 import { isReducedMotion } from "./motion.js";
 import { closeAllOverlays, forceReleaseAllScrollLocks } from "./scroll-lock.js";
 import { cancelThemeTransition } from "./theme-transition.js";
-import { mountFloatingBottomNav, syncFloatingBottomNav } from "./ui-shell.js";
+import { clearToasts, mountFloatingBottomNav, syncFloatingBottomNav } from "./ui-shell.js";
 
 const PAGE_STYLESHEETS = {
   landing: ["/styles/landing.css"],
@@ -11,8 +11,8 @@ const PAGE_STYLESHEETS = {
   order: ["/styles/customer.css", "/styles/order.css"],
   cart: ["/styles/customer.css", "/styles/cart.css"],
   checkout: ["/styles/customer.css", "/styles/checkout.css"],
-  "order-status": ["/styles/customer.css", "/styles/post-order.css"],
-  orders: ["/styles/customer.css", "/styles/post-order.css"],
+  "order-status": ["/styles/customer.css", "/styles/post-order.css", "/styles/feedback.css"],
+  orders: ["/styles/customer.css", "/styles/post-order.css", "/styles/feedback.css"],
   account: ["/styles/customer.css", "/styles/account.css"],
   login: ["/styles/customer.css", "/styles/auth.css"],
   signup: ["/styles/customer.css", "/styles/auth.css"],
@@ -147,7 +147,43 @@ function teardownActiveController() {
   }
 }
 
-async function mountNamespace(namespace, container, { deferPrune = false } = {}) {
+function setGlassPaused(paused) {
+  if (typeof window !== "undefined" && typeof window.__mbSetGlassTransitionPaused === "function") {
+    try {
+      window.__mbSetGlassTransitionPaused(Boolean(paused));
+    } catch {}
+  }
+}
+
+function markSeenSessionForLanding(container = null) {
+  try {
+    sessionStorage.setItem("menuburger_seen", "1");
+  } catch {}
+  document.documentElement.classList.add("mb-seen-session");
+  document.documentElement.classList.remove("mb-loader-active");
+  const loaderEl = container ? container.querySelector(".loader") : document.querySelector(".loader");
+  if (loaderEl) {
+    loaderEl.style.display = "none";
+  }
+}
+
+function resolveNamespaceFromPath(pathname) {
+  const p = String(pathname || "/").replace(/\/+$/, "") || "/";
+  if (p === "/" || p === "/index.html") return "landing";
+  if (p === "/order") return "order";
+  if (p === "/branches") return "branches";
+  if (p === "/cart") return "cart";
+  if (p === "/checkout") return "checkout";
+  if (p === "/orders") return "orders";
+  if (p === "/order-status") return "order-status";
+  if (p === "/account") return "account";
+  if (p === "/settings") return "settings";
+  if (p === "/login") return "login";
+  if (p === "/signup") return "signup";
+  return "";
+}
+
+async function mountNamespace(namespace, container, { deferPrune = false, immediateNav = false } = {}) {
   const myGen = ++navGen;
   teardownActiveController();
 
@@ -156,7 +192,7 @@ async function mountNamespace(namespace, container, { deferPrune = false } = {})
   document.documentElement.dataset.mbNamespace = namespace || "";
   document.body.style.overflow = "";
   document.body.style.cursor = "";
-  syncFloatingBottomNav(namespace);
+  syncFloatingBottomNav(namespace, { immediate: immediateNav });
 
   await preloadStylesheets(namespace);
   if (myGen !== navGen) return;
@@ -203,6 +239,12 @@ export function initCustomerRouter() {
   if (initialized) return;
   initialized = true;
 
+  try {
+    if (sessionStorage.getItem("menuburger_seen") === "1") {
+      document.documentElement.classList.add("mb-seen-session");
+    }
+  } catch {}
+
   const cartStore = getCartStore();
   initCustomerAuth();
   mountFloatingBottomNav(cartStore);
@@ -210,16 +252,48 @@ export function initCustomerRouter() {
   const currentContainer = document.querySelector('[data-barba="container"]');
   const initialNs = currentContainer?.dataset?.barbaNamespace || null;
   if (initialNs && currentContainer) {
-    mountNamespace(initialNs, currentContainer);
+    mountNamespace(initialNs, currentContainer, { immediateNav: true });
   }
 
   window.addEventListener("popstate", () => {
+    clearToasts({ immediate: true });
     closeAllOverlays({ restoreScroll: false });
+    const guessedNs = resolveNamespaceFromPath(window.location.pathname);
+    if (guessedNs) {
+      syncFloatingBottomNav(guessedNs);
+    }
   });
 
   if (!window.barba) return;
 
+  let pendingNavUrl = "";
+
+  document.addEventListener("click", (ev) => {
+    if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+    const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (!link || link.hasAttribute("data-barba-prevent") || (link.target && link.target !== "_self")) return;
+    try {
+      const parsed = new URL(link.href, window.location.origin);
+      if (parsed.origin !== window.location.origin) return;
+      if (parsed.pathname.startsWith("/staff") || parsed.pathname.startsWith("/api")) return;
+      if (parsed.pathname === window.location.pathname && parsed.search === window.location.search && !parsed.hash) {
+        ev.preventDefault();
+        if (window.scrollY > 12) {
+          window.scrollTo({ top: 0, behavior: isReducedMotion() ? "auto" : "smooth" });
+        }
+        return;
+      }
+      if (!window.barba?.transitions?.isRunning) return;
+      ev.preventDefault();
+      pendingNavUrl = parsed.href;
+      const targetNs = resolveNamespaceFromPath(parsed.pathname);
+      if (targetNs) syncFloatingBottomNav(targetNs);
+    } catch {}
+  }, true);
+
   window.barba.init({
+    timeout: 8000,
+    preventRunning: true,
     prevent: ({ el, href }) => {
       if (!href) return true;
       if (el && el.hasAttribute("data-barba-prevent")) return true;
@@ -240,10 +314,17 @@ export function initCustomerRouter() {
         sync: true,
         async beforeLeave(data) {
           cancelThemeTransition();
+          clearToasts({ immediate: true });
           closeAllOverlays({ restoreScroll: false });
+          setGlassPaused(true);
           const leavingNs = data.current?.namespace;
           const nextNs = data.next?.namespace;
-          syncFloatingBottomNav(nextNs);
+          if (nextNs) {
+            syncFloatingBottomNav(nextNs);
+          }
+          if (leavingNs === "landing" || nextNs === "landing") {
+            markSeenSessionForLanding(nextNs === "landing" ? data.next?.container : null);
+          }
           await Promise.all([
             preloadStylesheets(nextNs),
             resolveController(nextNs)
@@ -288,6 +369,10 @@ export function initCustomerRouter() {
           const reduced = isReducedMotion() || !window.gsap;
           const nextContainer = data.next?.container;
 
+          if (nextNs === "landing") {
+            markSeenSessionForLanding(nextContainer);
+          }
+
           window.scrollTo(0, 0);
 
           if (nextContainer) {
@@ -298,7 +383,12 @@ export function initCustomerRouter() {
             }
           }
 
-          await mountNamespace(nextNs, nextContainer, { deferPrune: true });
+          try {
+            await mountNamespace(nextNs, nextContainer, { deferPrune: true });
+          } catch (err) {
+            setGlassPaused(false);
+            throw err;
+          }
 
           if (!reduced && nextContainer) {
             await window.gsap.to(nextContainer, {
@@ -322,8 +412,10 @@ export function initCustomerRouter() {
           const nextNs = data.next?.namespace;
           if (nextNs) {
             pruneStaleStylesheets(nextNs);
+            syncFloatingBottomNav(nextNs);
           }
           const nextContainer = data.next?.container;
+          setGlassPaused(false);
           syncLiquidGlassForContainer(nextContainer);
           if (
             nextContainer &&
@@ -357,6 +449,19 @@ export function initCustomerRouter() {
               );
             }
           }
+          if (pendingNavUrl) {
+            const nextQueued = pendingNavUrl;
+            pendingNavUrl = "";
+            if (nextQueued !== window.location.href) {
+              setTimeout(() => {
+                if (window.barba && typeof window.barba.go === "function" && !window.barba.transitions?.isRunning) {
+                  try {
+                    window.barba.go(nextQueued);
+                  } catch {}
+                }
+              }, 0);
+            }
+          }
         }
       }
     ]
@@ -365,12 +470,13 @@ export function initCustomerRouter() {
   window.addEventListener("pageshow", (ev) => {
     if (ev.persisted) {
       closeAllOverlays({ restoreScroll: false });
+      setGlassPaused(false);
       const container = document.querySelector('[data-barba="container"]');
       const ns = container?.dataset?.barbaNamespace || activeNamespace;
       if (ns && container) {
         container.style.opacity = "";
         container.style.transform = "";
-        mountNamespace(ns, container);
+        mountNamespace(ns, container, { immediateNav: true });
       }
     }
   });

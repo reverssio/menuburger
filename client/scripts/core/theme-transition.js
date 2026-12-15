@@ -206,6 +206,11 @@ export function runThemeTransition({ fromTheme, toTheme, applyDom, onSettled = n
   }
 
   const myGen = ++transitionGen;
+  if (typeof window !== "undefined" && typeof window.__mbClearToasts === "function") {
+    try {
+      window.__mbClearToasts();
+    } catch {}
+  }
   cleanupWaveArtifacts();
 
   const root = document.documentElement;

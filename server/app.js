@@ -5,8 +5,10 @@ import { checkRateLimit } from "./middleware/rateLimit.js";
 import { applySecurityHeaders } from "./middleware/securityHeaders.js";
 import { handleAuthRoutes } from "./routes/auth.js";
 import { handleCustomerAuthRoutes } from "./routes/customerAuth.js";
+import { handleCustomerFeedbackRoutes } from "./routes/customerFeedback.js";
 import { handlePublicRoutes } from "./routes/public.js";
 import { handleStaffAdminRoutes } from "./routes/staffAdmin.js";
+import { handleStaffFeedbackRoutes } from "./routes/staffFeedback.js";
 import { handleStaffInventoryRoutes } from "./routes/staffInventory.js";
 import { handleStaffMenuRoutes } from "./routes/staffMenu.js";
 import { handleStaffOrderRoutes } from "./routes/staffOrders.js";
@@ -60,9 +62,11 @@ export async function requestHandler(req, res) {
     try {
       const handlers = [
         handleCustomerAuthRoutes,
+        handleCustomerFeedbackRoutes,
         handlePublicRoutes,
         handleAuthRoutes,
         handleStaffOrderRoutes,
+        handleStaffFeedbackRoutes,
         handleStaffMenuRoutes,
         handleStaffInventoryRoutes,
         handleStaffProcurementRoutes,

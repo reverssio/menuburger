@@ -1,10 +1,13 @@
 import { CUSTOMER_PROFILE_CACHE_KEY } from "/shared/config.js";
 import { formatCustomerName } from "/shared/validation.js";
 import {
+  fetchCustomerFeedbackStatus,
   getCustomerAuthState,
   initCustomerAuth,
   subscribeCustomerAuth
 } from "../core/customer-auth.js";
+import { hasUnseenBranchReply, isFeedbackSnoozed } from "../core/feedback-ui.js";
+import { setOrdersNavDot } from "../core/ui-shell.js";
 import { createIcon, ensureIconSprite } from "../core/icons.js";
 import { isReducedMotion } from "../core/motion.js";
 
@@ -401,6 +404,24 @@ export function mountLandingGreeting(container) {
     body.className = "mb-greeting__body";
     body.textContent = copy.body;
     aside.appendChild(body);
+
+    fetchCustomerFeedbackStatus()
+      .then((fbStatus) => {
+        if (disposed || !fbStatus?.ok) return;
+        const showDot =
+          Number(fbStatus.unratedRecentCount) > 0 ||
+          hasUnseenBranchReply(fbStatus.orders);
+        setOrdersNavDot(showDot);
+        const latest = fbStatus.latestUnratedOrder;
+        if (latest?.orderNumber && !isFeedbackSnoozed(latest.orderNumber) && aside.isConnected && !aside.querySelector(".mb-greeting__fb-link")) {
+          const fbLink = document.createElement("a");
+          fbLink.className = "mb-greeting__fb-link";
+          fbLink.href = `/order-status?order=${encodeURIComponent(latest.orderNumber)}&rate=1`;
+          fbLink.textContent = `How was order ${latest.orderNumber}? Share a quick rating`;
+          body.insertAdjacentElement("afterend", fbLink);
+        }
+      })
+      .catch(() => {});
 
     const actions = document.createElement("div");
     actions.className = "mb-greeting__actions";

@@ -4,7 +4,7 @@
 
 MenuBurger runs on a zero-dependency Node.js ES-module backend (`server/app.js`, hosted locally by `server/index.js` and on Vercel via `api/index.js`) connected to **Supabase PostgreSQL 17** and **Supabase GoTrue Auth**. It powers both the customer ordering storefront (with isolated customer accounts, synced carts, optional Email OTP 2FA, and live order tracking) and seven role-scoped staff operations portals across two branches (**Tunasan Branch** and **Biñan Branch**).
 
-Every operational record lives authoritatively in Supabase PostgreSQL: branches, the 18-item catalog, variants, options, branch availability and price overrides, 30 ingredients and packaging SKUs, Bill of Materials (BOM) recipes, per-branch stock, suppliers, purchase orders, staff users, customer accounts, synced carts, promos and redemptions, orders, payments, price-change logs, audit logs, encrypted sessions, MFA challenges and recovery codes, and durable rate-limit buckets.
+Every operational record lives authoritatively in Supabase PostgreSQL: branches, the 18-item catalog, variants, options, branch availability and price overrides, 30 ingredients and packaging SKUs, Bill of Materials (BOM) recipes, per-branch stock, suppliers, purchase orders, staff users, customer accounts, synced carts, promos and redemptions, orders, payments, customer order feedback (ratings, per-item sentiment, and triage/public replies), price-change logs, audit logs, encrypted sessions, MFA challenges and recovery codes, and durable rate-limit buckets.
 
 ### Zero `service_role` Architecture
 
@@ -19,13 +19,13 @@ flowchart LR
   Browser["Customer or Staff Browser"] --> Entry["Local Node (server/index.js) or Vercel Edge + api/index.js"]
   Entry --> App["Shared Handler (server/app.js)"]
   App --> Guards["X-Request-Id, Method/Origin/CT Guards, Rate Limiter"]
-  Guards --> Static["Static Files, /checkout & /staff Gates, 206 Range Streaming"]
-  Guards --> Routes["9 REST API Routers (server/routes/*)"]
+  Guards --> Static["Static Files, Cookie-Stamped Theme SSR, /checkout & /staff Gates, 206 Range Streaming"]
+  Guards --> Routes["11 REST API Routers (server/routes/*)"]
   Routes --> Auth["Isolated Staff Auth & Customer Auth (+ Email OTP 2FA)"]
   Auth --> GoTrue["Supabase GoTrue Auth (/auth/v1)"]
   Auth --> PostgREST["Supabase PostgREST & SECURITY DEFINER RPCs (/rest/v1)"]
   PostgREST --> RLS["PostgreSQL 17 RLS, Branch Isolation, Triggers & Locks"]
-  RLS --> DB["26 public 3NF Tables + 8 private Tables"]
+  RLS --> DB["29 public 3NF Tables + 8 private Tables"]
 ```
 
 ---
@@ -42,17 +42,18 @@ menuburger/
 ├── .env.example                        Environment variable contract
 ├── api/index.js                        Vercel Node.js serverless function adapter
 ├── server/
-│   ├── app.js                          Shared HTTP dispatcher, API guards, and 9-router registry
+│   ├── app.js                          Shared HTTP dispatcher, API guards, and 11-router registry
 │   ├── index.js                        Local HTTP server entry point
 │   ├── config/env.js                   .env loader, APP_ORIGIN, HKDF token cipher key, assertConfig()
 │   ├── db/supabase.js                  Native fetch client for PostgREST, RPC, and GoTrue (incl. Email OTP)
 │   ├── middleware/
 │   │   ├── securityHeaders.js          4 CSP profiles (Customer, Staff, API, SVG), HSTS, COOP/CORP/XFO
-│   │   ├── rateLimit.js                Dual local + Postgres rate limits across 11 groups
+│   │   ├── rateLimit.js                Dual local + Postgres rate limits across 12 groups
 │   │   ├── auth.js                     Staff opaque cookies, AES-256-GCM crypto, Same-Origin & CSRF
 │   │   └── customerAuth.js             Customer session, recovery, OAuth state & bound 2FA pending cookies
 │   ├── routes/
 │   │   ├── customerAuth.js             Customer auth, signup conflict, 2FA, OAuth, profile, cart & orders
+│   │   ├── customerFeedback.js         Customer feedback eligibility, status summary & 24h submit/edit
 │   │   ├── public.js                   Bootstrap, branches, menus, promos, order placement & guest tracking
 │   │   ├── auth.js                     Staff /me, /login, /logout, /change-password
 │   │   ├── staffOrders.js              Order queue (Kitchen scope + PII/totals strip) & locked transitions
@@ -60,12 +61,13 @@ menuburger/
 │   │   ├── staffInventory.js           Branch stock, reasoned adjustments (24h threshold) & 250-row ledger
 │   │   ├── staffProcurement.js         Suppliers, RPC-backed POs & atomic PO receiving
 │   │   ├── staffAdmin.js               Branches, staff lifecycle, audit logs & price logs
-│   │   └── staffReports.js             Financial summaries (?branchId= / ?branch=) & formula-safe CSV
-│   ├── static/serveStatic.js           12 customer pages, /checkout 302 gate, 8 staff pages & Range streaming
+│   │   ├── staffReports.js             Financial summaries (?branchId= / ?branch=) & formula-safe CSV
+│   │   └── staffFeedback.js            Role-scoped feedback dashboards, triage updates & single public reply
+│   ├── static/serveStatic.js           12 customer pages, cookie-stamped theme SSR, /checkout & /staff gates
 │   └── utils/http.js                   sendJson, 415/64KB readJsonBody, timing pad, redacted logs, CSV escape
 ├── shared/                             Isomorphic config, statusFlow, discounts, validation
 ├── database/
-│   ├── migrations/                     001–014 SQL migrations
+│   ├── migrations/                     001–015 SQL migrations
 │   ├── seeds/001_seed_menuburger.sql   Idempotent seed reading app.seed_staff_password
 │   ├── email-templates/                5 MenuBurger HTML templates for Supabase Auth
 │   └── scripts/                        backup.mjs, restore-verify.mjs, pg_backup.sh
@@ -79,13 +81,14 @@ menuburger/
 
 ### Shared Request Dispatcher (`server/app.js`, `api/index.js`)
 - Validates required configuration on boot via `assertConfig()` (HTTPS `SUPABASE_URL` in production, non-`service_role` key, `SESSION_SECRET >= 32` characters).
-- Tags every request with `X-Request-Id` (`crypto.randomUUID()`), rejects malformed URLs (`400`), restricts `/api/*` to `GET, POST, PUT, PATCH, DELETE` (`405` with `Allow`), enforces `verifySameOrigin(req)` on all non-`GET` API calls (`403`), applies global `api` rate limiting (`160` req / `60s`), and dispatches through all 9 routers.
+- Tags every request with `X-Request-Id` (`crypto.randomUUID()`), rejects malformed URLs (`400`), restricts `/api/*` to `GET, POST, PUT, PATCH, DELETE` (`405` with `Allow`), enforces `verifySameOrigin(req)` on all non-`GET` API calls (`403`), applies global `api` rate limiting (`160` req / `60s`), and dispatches through all 11 routers.
 - Logs unexpected `5xx` errors via redacted JSON (`logServerEvent`) without exposing secrets or stack traces.
 
 ### Static File, Route Gating, and Range Streaming (`server/static/serveStatic.js`)
 - Allows only `GET` and `HEAD` (`405` otherwise); blocks dotfiles, `/server`, `/database`, `/accounts.txt`, `/package.json`, NUL bytes, backslashes, and `fs.realpathSync()` traversal escapes (`404`).
 - **Server-Side `/checkout` Auth Gate**: Requests to `/checkout` check `getActiveCustomerSession(req)` before streaming HTML and return HTTP `302` (`Location: /login?next=/checkout`) when signed out.
 - **Server-Side `/staff/*` Role Gate**: The 7 staff workspaces verify `getActiveStaffSession(req)` before streaming HTML, redirecting unauthenticated or customer-only browsers (`302`) to `/staff/login` and wrong-role staff sessions (`302`) to their own `homePath`.
+- **Cookie-Stamped Theme SSR**: Before sending any HTML page (customer or staff), `stampHtmlUiPrefs()` reads `mb_ui_prefs` from request cookies against strict allowlists (`default` | `liquid-glass` | `dark`; `system` | `reduce` | `no-preference`), stamps `data-theme`, `data-motion-pref`, `<meta name="color-scheme">`, and `<meta name="theme-color">`, sets `Vary: Cookie`, and recomputes `Content-Length` without altering the canonical 1-line importmap or CSP hashes.
 - **Media Streaming and Caching**: Supports RFC byte-range (`206 Partial Content` / `416`) streaming for `/models/burger.glb` and `.mp4`/`.webm`/`.m4v` video files (`client/assets/video/menuburger-launch.mp4`, `48.0s`, `8.37 MB` / `8,773,804` bytes, served locally by `serveStatic.js` and directly from Vercel Edge CDN via `vercel.json` `public_empty/assets/video/`). Product WebP URLs append startup SHA-256 content hashes (`?v=<8hex>`) with `public, max-age=31536000, immutable` on Vercel; unversioned media uses `max-age=86400, s-maxage=86400, stale-while-revalidate=604800`; localhost dev sends `no-cache` on CSS/JS/WebP so edits show up immediately.
 
 ### Security Headers (`server/middleware/securityHeaders.js`)
@@ -99,8 +102,8 @@ Every response sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, 
 | SVG Assets | `default-src 'none'; sandbox` |
 
 ### Dual-Layer Rate Limiting and Body Hygiene (`rateLimit.js`, `http.js`)
-`consumeRateLimit()` checks an in-memory sliding window and then atomically consumes hashed IP and account keys in `private.rate_limit_buckets` (`public.server_rate_limit_consume`) across **11 groups**:
-`login` (`15/5m` IP, `8/15m` acct), `signup` (`6/15m` IP, `3/1h` acct), `passwordReset` (`6/15m` IP, `3/30m` acct), `passwordChange` (`10/15m` IP, `5/15m` acct), `verifyCallback` (`12/15m` IP), `mfaSend` (`6/15m` IP, `4/15m` acct), `mfaVerify` (`15/15m` IP, `8/15m` acct), `orders` (`12/5m` IP, `8/5m` acct), `promo` (`15/5m` IP, `10/5m` acct), `track` (`20/5m` IP), and `api` (`160/1m` IP). High-risk auth and order groups fail closed (`503`) if Postgres rate limiting is unreachable. `readJsonBody()` enforces `application/json` (`415`) and a `65,536`-byte cap (`413`). `escapeCsvCell()` prefixes `=`, `+`, `-`, `@`, `\t`, and `\r` cells with `'` on CSV export.
+`consumeRateLimit()` checks an in-memory sliding window and then atomically consumes hashed IP and account keys in `private.rate_limit_buckets` (`public.server_rate_limit_consume`) across **12 groups**:
+`login` (`15/5m` IP, `8/15m` acct), `signup` (`6/15m` IP, `3/1h` acct), `passwordReset` (`6/15m` IP, `3/30m` acct), `passwordChange` (`10/15m` IP, `5/15m` acct), `verifyCallback` (`12/15m` IP), `mfaSend` (`6/15m` IP, `4/15m` acct), `mfaVerify` (`15/15m` IP, `8/15m` acct), `orders` (`12/5m` IP, `8/5m` acct), `feedback` (`15/10m` IP, `10/10m` acct, fail-closed), `promo` (`15/5m` IP, `10/5m` acct), `track` (`20/5m` IP), and `api` (`160/1m` IP). High-risk auth, order, and feedback groups fail closed (`503`) if Postgres rate limiting is unreachable. `readJsonBody()` enforces `application/json` (`415`) and a `65,536`-byte cap (`413`). `escapeCsvCell()` prefixes `=`, `+`, `-`, `@`, `\t`, and `\r` cells with `'` on CSV export.
 
 ---
 
@@ -129,7 +132,7 @@ Supabase GoTrue access and refresh tokens stored in `private.staff_sessions`, `p
 | Method and Endpoint | Auth / Guard | Purpose |
 | :--- | :--- | :--- |
 | `GET /api/customer/auth/providers` | Public | Lists enabled auth providers (`email`, `google`, `facebook`) without exposing server config |
-| `GET /api/customer/auth/me` | Optional customer cookie | Returns `{ authenticated, customer, csrfToken }` |
+| `GET /api/customer/auth/me` | Optional customer cookie | Returns `{ authenticated, customer, csrfToken }` (including `themePref` and `uiPrefsUpdatedAt`) |
 | `POST /api/customer/auth/signup` | Public + `signup` limit | Validates inputs, returns `409 email-exists` on duplicate customer or staff email, creates GoTrue user |
 | `POST /api/customer/auth/login` | Public + `login` limit | Authenticates customer; issues session cookie or initiates step-2 Email OTP 2FA (`mb_mfa_pending`) |
 | `POST /api/customer/auth/2fa/verify` | Bound `mb_mfa_pending` + `mfaVerify` limit | Verifies 6-digit Email OTP or single-use recovery code and issues customer session |
@@ -147,7 +150,10 @@ Supabase GoTrue access and refresh tokens stored in `private.staff_sessions`, `p
 | `POST /api/customer/2fa/disable/start` | Customer + CSRF + `mfaSend` limit | Sends 6-digit disable verification code |
 | `POST /api/customer/2fa/disable/confirm` | Customer + CSRF + `mfaVerify` limit | Confirms current password or OTP/recovery code and disables 2FA |
 | `GET /api/customer/profile` | Customer | Reads authenticated customer profile (`public.customers`) |
-| `PATCH /api/customer/profile` | Customer + CSRF | Updates title-cased `fullName`, PH mobile, default delivery address/landmark, preferred branch/mode, `reducedMotionPref`, and `themePref` |
+| `PATCH /api/customer/profile` | Customer + CSRF | Updates title-cased `fullName`, PH mobile, default delivery address/landmark, preferred branch/mode, `reducedMotionPref`, `themePref`, and `uiPrefsUpdatedAt`, and sets `Set-Cookie: mb_ui_prefs` |
+| `GET /api/customer/feedback/status` | Customer (`401` signed out) | Lists per-order feedback status, unrated completed orders, and latest public branch replies (`customer_list_feedback_status`) |
+| `GET /api/customer/orders/:orderNumber/feedback` | Customer (`401` signed out) | Returns order items, rating eligibility, existing feedback, and public branch reply (`customer_get_order_feedback`) |
+| `POST` / `PATCH /api/customer/orders/:orderNumber/feedback` | Customer + CSRF + `feedback` limit | Submits (`201`) or edits within 24h (`200`) rating, aspect scores, item sentiment, and markup-stripped note (`<= 500` chars) via `customer_submit_or_edit_feedback` |
 | `GET /api/customer/cart` | Customer (`401` signed out) | Loads account-synced cart (`public.customer_carts`) |
 | `PUT /api/customer/cart` | Customer + CSRF (`401` signed out) | Sanitizes and saves customer cart snapshot |
 | `GET /api/customer/orders` | Customer (`401` signed out) | Lists orders owned by `auth.uid()` (`customer_list_orders`) |
@@ -177,6 +183,7 @@ All 7 staff portals enforce role allowlists, branch isolation, CSRF tokens, and 
 - **Inventory (`staffInventory.js`)**: Returns branch stock, adjustments, and up to `250` recent `inventory_transactions`; enforces `>= 4` character adjustment reasons (`>= 3` in DB) and routes large or rolling 24-hour cumulative adjustments to Branch Manager approval.
 - **Procurement (`staffProcurement.js`)**: Calls `staff_create_purchase_order` (4 parameters) and `staff_update_purchase_order_status` (`p_status`) returning `{ id, poNumber, po_number, ... }`, and atomic `staff_receive_purchase_order`.
 - **Admin and Reports (`staffAdmin.js`, `staffReports.js`)**: Includes `last_login_at` and `locked_until` on `branch_manager`'s own-branch roster; supports both `?branchId=` and `?branch=` on `/api/staff/reports/summary` and `/api/staff/reports/export.csv`; logs `sales_report_exported`, supplier changes, menu/branch/discount changes, and staff account unlocks cleanly via `server_record_staff_audit`.
+- **Customer Feedback Operations (`staffFeedback.js`)**: `GET /api/staff/feedback` returns role-scoped payloads via `staff_get_feedback_dashboard` (`403` for `inventory_staff` and `procurement_officer`; anonymous item sentiment only for `kitchen_staff`; `awaitingFeedbackCount` only for `cashier`; aggregate ratings and branch totals only for `accountant`; full own-branch feed for `branch_manager` with `403` on cross-branch requests; chain-wide feed plus Tunasan vs. Biñan comparison for `administrator`). `PATCH /api/staff/feedback/:id/triage` advances `triage_status` (`new` | `acknowledged` | `in_progress` | `resolved`) and logs `feedback_status_updated`. `POST /api/staff/feedback/:id/reply` posts the single public branch reply (`201`, `409 already-replied` on duplicates) and logs `feedback_replied`. Both write endpoints allow only `branch_manager` (own branch) and `administrator`.
 
 ---
 
@@ -185,15 +192,16 @@ All 7 staff portals enforce role allowlists, branch isolation, CSRF tokens, and 
 - **Fulfillment and Payment Coupling (`shared/config.js`, `shared/validation.js`)**: Delivery uses `cash` only (requiring `10–240` char address, optional landmark, optional `cashChangeFor >= total`). Pick-up uses `pay_at_counter` only and rejects `deliveryAddress`, `deliveryLandmark`, and `cashChangeFor` (`400 invalid-pickup-fields`).
 - **Pricing and Promos (`shared/discounts.js`)**: Prices include 12% VAT. Senior/PWD discounts are removed and rejected (`400`). Only branch- and usage-checked promo codes apply, formatted uniformly via `formatPromoLine()`.
 - **Order Lifecycles (`shared/statusFlow.js`)**: Pick-up (`placed → received → preparing → ready_for_pickup → completed`), Delivery (`placed → received → preparing → ready_for_delivery → out_for_delivery → completed`). Cancellation is permitted only while `status === "placed"`.
-- **Browser Storage Keys**: `menuburger_branch_v2`, `menuburger_cart_v3` (price-free lines, schema v4), `menuburger_prefs_v3`, `menuburger_order_tokens_v3`, `menuburger_orders_cache_v1`, `menuburger_customer_cache_v1`, `menuburger_ui_prefs_v1` (`themePref`, `motionPref`, `defaultServiceMode`), `menuburger_greeting_seen_v1`, `sessionStorage.menuburger_greeting_shown_session_v1`, `sessionStorage.menuburger_seen`, and `BroadcastChannel("menuburger_sync_v3")`.
+- **Feedback Validation (`shared/validation.js`)**: Enforces `MAX_FEEDBACK_TEXT_LENGTH = 500`, strips HTML tags and control characters via `stripFeedbackMarkup()`, and validates customer submissions (`validateCustomerFeedback`), staff triage transitions (`FEEDBACK_TRIAGE_STATUSES`, `validateStaffFeedbackTriage`), and staff public replies (`validateStaffFeedbackReply`).
+- **Browser Storage Keys and Prefs Cookie**: `menuburger_branch_v2`, `menuburger_cart_v3` (price-free lines, schema v4), `menuburger_prefs_v3`, `menuburger_order_tokens_v3`, `menuburger_orders_cache_v1`, `menuburger_customer_cache_v1`, `menuburger_ui_prefs_v1` (`themePref`, `motionPref`, `defaultServiceMode`, `themeUpdatedAt`, `motionUpdatedAt`, `modeUpdatedAt`), cookie `mb_ui_prefs`, `menuburger_fb_snooze_v1`, `menuburger_fb_seen_replies_v1`, `menuburger_greeting_seen_v1`, `sessionStorage.menuburger_greeting_shown_session_v1`, `sessionStorage.menuburger_seen`, and `BroadcastChannel("menuburger_sync_v3")`.
 
 ---
 
-## 7. Supabase PostgreSQL 3NF Schema (Migrations `001`–`014`)
+## 7. Supabase PostgreSQL 3NF Schema (Migrations `001`–`015`)
 
-The live database contains **26 `public` tables**, **8 `private` tables**, **49 RLS policies**, **59 explicit indexes**, **20 triggers**, and **61 PL/pgSQL functions** (`45` public RPCs, `16` private helpers/triggers). Round 2 UI/UX updates required zero new schema migrations (`001`–`014` remain authoritative and unchanged).
+The live database contains **29 `public` tables**, **8 `private` tables**, **52 RLS policies**, **123 total indexes** (**86 non-PK indexes**), **27 triggers**, and **70 PL/pgSQL functions** (`51` public RPCs, `19` private helpers/triggers).
 
-### Schema Additions in Migrations `012`–`014`
+### Schema Additions in Migrations `012`–`015`
 
 | Migration | Key Changes |
 | :--- | :--- |
@@ -201,13 +209,14 @@ The live database contains **26 `public` tables**, **8 `private` tables**, **49 
 | `012_auth_hardening_mfa_and_locked_settlement.sql` | `private.normalize_person_name()` + live name backfill; `uq_customers_email_lower`, `uq_staff_users_email_lower`, `chk_customers_email_normalized`; `public.customers.theme_pref`; normalization triggers; upgraded `customer_auth_precheck` (provider, confirmation, 2FA flags); system-locked `amount_tendered_php` (`amount-locked`) in `staff_advance_order_status`; `private.customer_mfa_settings`, `private.customer_mfa_challenges`, `private.customer_recovery_codes` + 8 MFA RPCs + challenge cleanup in `customer_sessions_revoke_all` |
 | `013_grant_customer_theme_pref_update.sql` | `GRANT UPDATE (theme_pref) ON public.customers TO authenticated` so authenticated customer JWTs can persist theme selections |
 | `014_audit_hardening_and_fixes.sql` | Added `SECURITY DEFINER` to `private.fn_normalize_customer_row()` and `private.fn_normalize_order_customer_name()`; checked role before order lookup in `staff_advance_order_status`; restricted staff cancellation strictly to `placed` and revoked promo redemptions on staff cancel; added `max_uses` check to `validate_promo_public`; added `staff_account_unlocked` audit logging to `staff_admin_update_user`; restricted `customers_admin_select` strictly to `administrator` (removing `accountant` PII access); restricted `orders_select` and `order_items_select` for `kitchen_staff` to `received`/`preparing`/`ready_for_pickup`/`ready_for_delivery`; revoked direct PostgREST `DELETE` on 11 master, catalog, branch-menu, supplier, and purchase-order tables from `authenticated` |
+| `015_customer_feedback_and_prefs_sync.sql` | Added `public.customers.ui_prefs_updated_at` (`GRANT UPDATE`) and returned `themePref` + `uiPrefsUpdatedAt` from `customer_session_get`; created 3NF tables `public.order_feedback`, `public.order_feedback_items` (with `is_active` soft-unset flag for zero-delete immutability), and `public.order_feedback_responses` (with partial unique index `uq_order_feedback_one_public_reply` enforcing one public reply per feedback); added FK/query indexes, guard triggers (`private.fn_guard_order_feedback`, `private.fn_guard_order_feedback_item`), `SELECT`-only RLS policies across all 3 tables with `REVOKE INSERT, UPDATE, DELETE` from `anon` and `authenticated`, and 6 `SECURITY DEFINER` RPCs (`customer_submit_or_edit_feedback`, `customer_get_order_feedback`, `customer_list_feedback_status`, `staff_get_feedback_dashboard`, `staff_update_feedback_triage`, `staff_reply_to_feedback`) |
 
 ### Row-Level Security and Role-Audit Verification
-All 8 roles (Customer, Branch Manager, Cashier, Kitchen Staff, Inventory Staff, Procurement Officer, Accountant, Administrator) were audited live across REST APIs, direct Supabase PostgREST queries with real JWTs, and headless Chromium:
-- `anon` queries can read only active public catalog records (`branches`, `menu_items`, `categories`, etc.) and receive `401`/`406`/`0` rows on protected tables.
-- Customer JWTs read only their own `customers`, `customer_carts`, and `orders` rows, see `0` rows on all staff/inventory/audit tables, and get `403` on direct `DELETE`.
-- Branch-scoped staff (`branch_manager`, `cashier`, `kitchen_staff`, `inventory_staff`) receive `0` cross-branch rows across all branch tables; `kitchen_staff` sees only kitchen-ready statuses (`0` unapproved `placed` orders); `accountant` sees `0` `customers` rows and cannot mutate any table (`403`/`0` rows).
-- Direct PostgREST `DELETE` returns `403` (`42501 permission denied`) across all operational, ledger, branch, catalog, branch-menu, supplier, and purchase-order tables (`orders`, `order_items`, `payments`, `audit_logs`, `price_change_logs`, `branch_inventory`, `inventory_adjustments`, `inventory_transactions`, `staff_users`, `customers`, `branches`, `menu_items`, `branch_menu_items`, `ingredients`, `suppliers`, `purchase_orders`, `purchase_order_items`).
+All 8 roles (Customer, Branch Manager, Cashier, Kitchen Staff, Inventory Staff, Procurement Officer, Accountant, Administrator) and `anon` were audited live across REST APIs, direct Supabase PostgREST queries with real JWTs, and headless Chromium:
+- `anon` queries can read only active public catalog records (`branches`, `menu_items`, `categories`, etc.) and receive `401`/`406`/`0` rows on protected tables including all 3 feedback tables.
+- Customer JWTs read only their own `customers`, `customer_carts`, `orders`, `order_feedback`, `order_feedback_items`, and public-reply-only `order_feedback_responses` rows (zero internal `status_change` entries), see `0` rows on all staff/inventory/audit tables, and get `403` on direct `INSERT`/`UPDATE`/`DELETE` against feedback tables.
+- Branch-scoped staff (`branch_manager`, `cashier`, `kitchen_staff`, `inventory_staff`) receive `0` cross-branch rows across all branch tables; `kitchen_staff` sees only kitchen-ready order statuses and `0` direct `order_feedback` rows (receiving anonymous item sentiment solely through `staff_get_feedback_dashboard`); `cashier`, `accountant`, `inventory_staff`, and `procurement_officer` see `0` direct `order_feedback` rows (`accountant` sees `0` `customers` rows and cannot mutate any table).
+- Direct PostgREST `DELETE` returns `403` (`42501 permission denied`) across all operational, feedback, ledger, branch, catalog, branch-menu, supplier, and purchase-order tables (`orders`, `order_items`, `payments`, `order_feedback`, `order_feedback_items`, `order_feedback_responses`, `audit_logs`, `price_change_logs`, `branch_inventory`, `inventory_adjustments`, `inventory_transactions`, `staff_users`, `customers`, `branches`, `menu_items`, `branch_menu_items`, `ingredients`, `suppliers`, `purchase_orders`, `purchase_order_items`).
 
 ---
 
@@ -220,8 +229,10 @@ All 8 roles (Customer, Branch Manager, Cashier, Kitchen Staff, Inventory Staff, 
 5. **Order Approval Status Sync (`staffOrders.js`)**: Always validate against `ALL_ORDER_STATUSES` from `shared/statusFlow.js` (`received`, never hardcoded `confirmed`).
 6. **Customer Profile Trigger Permission (`014`)**: `private.fn_normalize_customer_row()` and `private.fn_normalize_order_customer_name()` must stay `SECURITY DEFINER` because `authenticated` has no privilege on schema `private`.
 7. **2FA Callback Bypass and Bound Pending Cookie (`customerAuth.js`)**: Keep `mb_mfa_pending` AES-256-GCM bound to `{ customerId, challengeHash, accessToken, refreshToken }` and keep `verify-callback` rejecting non-recovery callbacks (`403`) whenever `twoFactorEnabled` is true.
-8. **Procurement RPC Alignment (`staffProcurement.js`) and Audit RPC Callers (`auth.js`, `staffMenu.js`, `staffProcurement.js`, `staffReports.js`)**: Keep `staff_create_purchase_order` on its 4-argument signature, `staff_update_purchase_order_status` on `p_status`, and all `server_record_staff_audit` callers on `p_actor_id`, `p_entity_type`, and `p_entity_id`.
+8. **Procurement RPC Alignment (`staffProcurement.js`) and Audit RPC Callers (`auth.js`, `staffMenu.js`, `staffProcurement.js`, `staffReports.js`, `staffFeedback.js`)**: Keep `staff_create_purchase_order` on its 4-argument signature, `staff_update_purchase_order_status` on `p_status`, and all `server_record_staff_audit` callers on `p_actor_id`, `p_entity_type`, and `p_entity_id`.
 9. **Placed-Only Staff Cancellation and Discount Delete Row Check (`014`, `statusFlow.js`, `staffMenu.js`)**: Keep staff cancellation limited to `status = 'placed'` with promo redemption revocation, and keep `DELETE /api/staff/discounts/:id` checking `deleted.data.length > 0` before returning `200` or logging an audit row.
+10. **Feedback Immutability, Single Public Reply, and PII Isolation (`015`, `customerFeedback.js`, `staffFeedback.js`)**: Keep `REVOKE INSERT, UPDATE, DELETE` on `order_feedback`, `order_feedback_items`, and `order_feedback_responses` (mutations run strictly through the 6 `SECURITY DEFINER` RPCs using `is_active` soft-unset instead of `DELETE`), keep `uq_order_feedback_one_public_reply` enforcing one public reply (`409 already-replied`), and keep `kitchen_staff`, `cashier`, and `accountant` locked to their anonymous/aggregate payloads.
+11. **Theme Persistence Cookie SSR and Timestamp Sync (`015`, `serveStatic.js`, `customerAuth.js`)**: Keep `customer_session_get` returning `themePref` + `uiPrefsUpdatedAt`, keep `PATCH /api/customer/profile` writing `ui_prefs_updated_at` and `Set-Cookie: mb_ui_prefs`, and keep `serveStatic.js` allowlist-stamping HTML with `Vary: Cookie`.
 
 ---
 

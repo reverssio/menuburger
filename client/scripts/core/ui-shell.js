@@ -162,50 +162,240 @@ export function mountOfflineBanner() {
   };
 }
 
-export function showToast(message, { actionLabel = "", onAction = null, duration = 4200 } = {}) {
+let activeToastState = null;
+
+function syncToastDockClearance(region) {
+  if (!region || typeof window === "undefined") return;
+  const dock = document.getElementById("mb-bottom-nav");
+  let dockClear = 20;
+  if (dock && !dock.classList.contains("is-route-hidden") && !dock.classList.contains("is-keyboard-hidden")) {
+    const cs = window.getComputedStyle(dock);
+    if (cs.display !== "none" && cs.visibility !== "hidden" && Number.parseFloat(cs.opacity) > 0.05) {
+      const rect = dock.getBoundingClientRect();
+      if (rect.height > 10) {
+        dockClear = Math.ceil(rect.height) + 26;
+      }
+    }
+  }
+  region.style.setProperty("--mb-dock-clear", `${dockClear}px`);
+}
+
+export function clearToasts({ immediate = true } = {}) {
+  const prev = activeToastState;
+  activeToastState = null;
+  if (prev) {
+    prev.dismiss(immediate);
+  }
+  const region = typeof document !== "undefined" ? document.getElementById("mb-toast-region") : null;
+  if (region && immediate) {
+    region.textContent = "";
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.__mbClearToasts = () => clearToasts({ immediate: true });
+}
+
+export function showToast(message, { actionLabel = "", onAction = null, duration = null } = {}) {
+  const cleanMsg = String(message || "").trim();
+  if (!cleanMsg || typeof document === "undefined") return () => {};
+
+  const hasAction = Boolean(actionLabel && typeof onAction === "function");
+  const resolvedDuration = Math.max(1800, Number(duration) || (hasAction ? 5200 : 3400));
+
   let region = document.getElementById("mb-toast-region");
   if (!region) {
     region = document.createElement("div");
     region.id = "mb-toast-region";
     region.className = "mb-toast-region";
     region.setAttribute("aria-live", "polite");
+    region.setAttribute("aria-atomic", "true");
     document.body.appendChild(region);
+  }
+  syncToastDockClearance(region);
+
+  if (
+    activeToastState &&
+    activeToastState.message === cleanMsg &&
+    activeToastState.actionLabel === (hasAction ? actionLabel : "") &&
+    activeToastState.el.isConnected
+  ) {
+    activeToastState.resetTimer(resolvedDuration);
+    return () => activeToastState?.dismiss?.(false);
+  }
+
+  if (activeToastState) {
+    const prev = activeToastState;
+    activeToastState = null;
+    prev.dismiss(true);
   }
 
   const toast = document.createElement("div");
   toast.className = "mb-toast";
+  toast.setAttribute("role", "status");
   const text = document.createElement("span");
-  text.textContent = message;
+  text.className = "mb-toast__text";
+  text.textContent = cleanMsg;
   toast.appendChild(text);
 
   let dismissed = false;
-  const dismiss = () => {
-    if (dismissed) return;
-    dismissed = true;
-    toast.remove();
+  let timerId = 0;
+  let remainingMs = resolvedDuration;
+  let startedAt = 0;
+  let paused = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragging = false;
+  let swipedAway = false;
+
+  const stopTimer = () => {
+    if (timerId) {
+      clearTimeout(timerId);
+      timerId = 0;
+    }
   };
 
-  if (actionLabel && typeof onAction === "function") {
+  const dismiss = (immediate = false) => {
+    if (dismissed) return;
+    dismissed = true;
+    stopTimer();
+    if (activeToastState && activeToastState.el === toast) {
+      activeToastState = null;
+    }
+    if (immediate || isReducedMotion() || !window.gsap) {
+      toast.remove();
+      return;
+    }
+    window.gsap.killTweensOf(toast);
+    window.gsap.to(toast, {
+      y: 10,
+      opacity: 0,
+      duration: 0.18,
+      ease: "power2.in",
+      onComplete: () => toast.remove()
+    });
+  };
+
+  const startTimer = (ms) => {
+    stopTimer();
+    remainingMs = Math.max(400, ms);
+    if (paused || dismissed) return;
+    startedAt = performance.now();
+    timerId = setTimeout(() => {
+      timerId = 0;
+      dismiss(false);
+    }, remainingMs);
+  };
+
+  const pauseTimer = () => {
+    if (dismissed || paused) return;
+    paused = true;
+    if (timerId && startedAt) {
+      remainingMs = Math.max(400, remainingMs - (performance.now() - startedAt));
+    }
+    stopTimer();
+  };
+
+  const resumeTimer = () => {
+    if (dismissed || !paused) return;
+    paused = false;
+    startTimer(remainingMs);
+  };
+
+  if (hasAction) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "mb-toast__action";
     btn.textContent = actionLabel;
-    btn.addEventListener("click", () => {
-      onAction();
-      dismiss();
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      try {
+        onAction();
+      } catch {}
+      dismiss(true);
     });
     toast.appendChild(btn);
   }
 
-  region.appendChild(toast);
-  if (!isReducedMotion() && window.gsap) {
-    window.gsap.fromTo(toast, { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.26, ease: "power3.out" });
-  }
-  const timer = setTimeout(dismiss, duration);
-  return () => {
-    clearTimeout(timer);
-    dismiss();
+  toast.addEventListener("pointerenter", pauseTimer);
+  toast.addEventListener("pointerleave", resumeTimer);
+  toast.addEventListener("focusin", pauseTimer);
+  toast.addEventListener("focusout", resumeTimer);
+  toast.addEventListener("touchstart", pauseTimer, { passive: true });
+  toast.addEventListener("touchend", resumeTimer, { passive: true });
+
+  toast.addEventListener("pointerdown", (e) => {
+    if (e.target && e.target.closest && e.target.closest(".mb-toast__action")) return;
+    dragging = true;
+    swipedAway = false;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    pauseTimer();
+  });
+
+  toast.addEventListener("pointermove", (e) => {
+    if (!dragging || dismissed) return;
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
+    if (Math.abs(dx) > 6 || dy > 6) {
+      const clampedY = Math.max(0, dy);
+      toast.style.transform = `translate3d(${dx.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0)`;
+      toast.style.opacity = String(Math.max(0.25, 1 - (Math.abs(dx) + clampedY) / 140));
+    }
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
+    if (Math.abs(dx) >= 44 || dy >= 44) {
+      swipedAway = true;
+      dismiss(true);
+      return;
+    }
+    toast.style.removeProperty("transform");
+    toast.style.removeProperty("opacity");
+    resumeTimer();
   };
+
+  toast.addEventListener("pointerup", endDrag);
+  toast.addEventListener("pointercancel", () => {
+    dragging = false;
+    toast.style.removeProperty("transform");
+    toast.style.removeProperty("opacity");
+    resumeTimer();
+  });
+
+  toast.addEventListener("click", (e) => {
+    if (swipedAway) return;
+    if (e.target && e.target.closest && e.target.closest(".mb-toast__action")) return;
+    dismiss(false);
+  });
+
+  region.textContent = "";
+  region.appendChild(toast);
+
+  activeToastState = {
+    el: toast,
+    message: cleanMsg,
+    actionLabel: hasAction ? actionLabel : "",
+    dismiss,
+    resetTimer: (ms) => {
+      paused = false;
+      startTimer(ms);
+    }
+  };
+
+  if (!isReducedMotion() && window.gsap) {
+    window.gsap.fromTo(
+      toast,
+      { y: 12, opacity: 0 },
+      { y: 0, opacity: 1, duration: 0.22, ease: "power3.out", clearProps: "transform" }
+    );
+  }
+  startTimer(resolvedDuration);
+  return () => dismiss(false);
 }
 
 function getFocusableElements(container) {
@@ -582,7 +772,53 @@ const BOTTOM_NAV_ITEMS = [
 
 const BOTTOM_NAV_HIDDEN_NS = new Set(["checkout", "login", "signup"]);
 
+const NAV_SPRING_SPECS = {
+  x: { omega: 22, zeta: 0.72 },
+  w: { omega: 24, zeta: 0.78 },
+  swell: { omega: 20, zeta: 0.68 }
+};
+
 let bottomNavState = null;
+
+function clampNav(v, a = 0, b = 1) {
+  return Math.max(a, Math.min(b, v));
+}
+
+function stepNavSpring(s, target, spec, dt) {
+  const omega = spec.omega;
+  const zeta = spec.zeta;
+  const d = s.x - target;
+  if (zeta > 0.9995) {
+    const b = s.v + omega * d;
+    const e = Math.exp(-omega * dt);
+    s.x = target + (d + b * dt) * e;
+    s.v = (s.v - omega * b * dt) * e;
+  } else {
+    const wd = omega * Math.sqrt(1 - zeta * zeta);
+    const b = (s.v + zeta * omega * d) / wd;
+    const e = Math.exp(-zeta * omega * dt);
+    const cos = Math.cos(wd * dt);
+    const sin = Math.sin(wd * dt);
+    const x = (d * cos + b * sin) * e;
+    s.x = target + x;
+    s.v = e * wd * (b * cos - d * sin) - zeta * omega * x;
+  }
+  const scale = Math.max(1, Math.abs(target));
+  const settled = Math.abs(s.x - target) < 5e-4 * scale && Math.abs(s.v) < 0.005 * scale;
+  if (settled) {
+    s.x = target;
+    s.v = 0;
+  }
+  return !settled;
+}
+
+function ensureNavStateMemory() {
+  if (typeof window === "undefined") return { activeIdx: -1, prevIdx: -1 };
+  if (!window.__mbNavState) {
+    window.__mbNavState = { activeIdx: -1, prevIdx: -1 };
+  }
+  return window.__mbNavState;
+}
 
 function mapNamespaceToTab(namespace) {
   if (namespace === "landing") return "landing";
@@ -591,6 +827,14 @@ function mapNamespaceToTab(namespace) {
   if (namespace === "orders" || namespace === "order-status") return "orders";
   if (namespace === "account" || namespace === "settings") return "account";
   return "";
+}
+
+export function setOrdersNavDot(visible) {
+  if (typeof document === "undefined") return;
+  const dot = document.getElementById("mb-bottom-orders-dot");
+  if (dot) {
+    dot.hidden = !visible;
+  }
 }
 
 export function mountFloatingBottomNav(cartStore) {
@@ -616,6 +860,7 @@ export function mountFloatingBottomNav(cartStore) {
   track.appendChild(indicator);
 
   const linkMap = new Map();
+  const itemEls = [];
   let cartBadgeEl = null;
   let cartLabelEl = null;
 
@@ -639,6 +884,15 @@ export function mountFloatingBottomNav(cartStore) {
       icoWrap.appendChild(cartBadgeEl);
     }
 
+    if (item.id === "orders") {
+      const fbDot = document.createElement("span");
+      fbDot.id = "mb-bottom-orders-dot";
+      fbDot.className = "mb-bottom-nav__dot";
+      fbDot.hidden = true;
+      fbDot.setAttribute("aria-hidden", "true");
+      icoWrap.appendChild(fbDot);
+    }
+
     const label = document.createElement("span");
     label.className = "mb-bottom-nav__label";
     label.textContent = item.label;
@@ -648,10 +902,364 @@ export function mountFloatingBottomNav(cartStore) {
     a.appendChild(label);
     track.appendChild(a);
     linkMap.set(item.id, { el: a, index });
+    itemEls.push(a);
   });
 
   nav.appendChild(track);
   document.body.appendChild(nav);
+
+  const springPill = {
+    active: false,
+    initialized: false,
+    targetIdx: 0,
+    x: { x: 0, v: 0 },
+    w: { x: 0, v: 0 },
+    swell: { x: 0, v: 0 },
+    pressed: false,
+    dragPending: false,
+    dragging: false,
+    dragPointerId: -1,
+    dragStartX: 0,
+    dragMoved: false,
+    dragX: 0,
+    suppressClickUntil: 0,
+    rafId: 0,
+    lastTime: 0,
+    dirty: false
+  };
+
+  const shouldUseCssSpringPill = () => {
+    const html = document.documentElement;
+    if (!html || html.dataset.theme !== "liquid-glass") return false;
+    if (html.classList.contains("mb-glass-webgl") && nav.dataset.glassLensReady === "1") return false;
+    return true;
+  };
+
+  const getTabMetrics = (idx) => {
+    const el = itemEls[idx];
+    if (!el) return null;
+    const tr = track.getBoundingClientRect();
+    const ir = el.getBoundingClientRect();
+    if (tr.width < 4 || ir.width < 4) return null;
+    return {
+      cx: ir.left - tr.left + ir.width * 0.5,
+      w: ir.width,
+      h: ir.height,
+      trackW: tr.width,
+      tr
+    };
+  };
+
+  const clearCssSpringStyles = () => {
+    if (springPill.rafId) {
+      cancelAnimationFrame(springPill.rafId);
+      springPill.rafId = 0;
+    }
+    springPill.lastTime = 0;
+    springPill.active = false;
+    delete nav.dataset.cssSpringPill;
+    indicator.style.removeProperty("transform");
+    indicator.style.removeProperty("inline-size");
+    indicator.style.removeProperty("width");
+    if (nav.dataset.glassLensReady !== "1") {
+      for (const el of itemEls) {
+        el.classList.remove("is-lens-under");
+        el.style.removeProperty("--lens-hit");
+      }
+    }
+  };
+
+  const updateCssOverlap = (centerX, pillW, tr) => {
+    const lensLeft = centerX - pillW * 0.5;
+    const lensRight = centerX + pillW * 0.5;
+    for (const el of itemEls) {
+      const ir = el.getBoundingClientRect();
+      const itemLeft = ir.left - tr.left;
+      const itemRight = itemLeft + ir.width;
+      const overlapPx = Math.max(0, Math.min(lensRight, itemRight) - Math.max(lensLeft, itemLeft));
+      const frac = ir.width > 0 ? clampNav(overlapPx / ir.width, 0, 1) : 0;
+      el.classList.toggle("is-lens-under", frac >= 0.45);
+      el.style.setProperty("--lens-hit", frac.toFixed(3));
+    }
+  };
+
+  const paintCssSpringFrame = (now) => {
+    springPill.rafId = 0;
+    if (!shouldUseCssSpringPill()) {
+      clearCssSpringStyles();
+      return;
+    }
+    if (nav.offsetWidth < 10 || nav.classList.contains("is-route-hidden") || springPill.targetIdx < 0) {
+      springPill.lastTime = 0;
+      return;
+    }
+    const box = getTabMetrics(springPill.targetIdx);
+    if (!box) {
+      springPill.lastTime = 0;
+      return;
+    }
+
+    const dt = springPill.lastTime ? Math.min((now - springPill.lastTime) / 1000, 1 / 30) : 1 / 60;
+    springPill.lastTime = now;
+    const reduced = isReducedMotion();
+
+    if (!springPill.initialized) {
+      const mem = ensureNavStateMemory();
+      const prevBox =
+        !reduced && mem.prevIdx >= 0 && mem.prevIdx !== springPill.targetIdx
+          ? getTabMetrics(mem.prevIdx)
+          : null;
+      springPill.x.x = prevBox ? prevBox.cx : box.cx;
+      springPill.x.v = 0;
+      springPill.w.x = prevBox ? prevBox.w : box.w;
+      springPill.w.v = 0;
+      springPill.swell.x = prevBox ? 0.25 : 0;
+      springPill.swell.v = 0;
+      springPill.initialized = true;
+    }
+
+    const targetX = springPill.dragging ? springPill.dragX : box.cx;
+    const targetW = box.w;
+    const targetSwell = springPill.dragging ? 1 : springPill.pressed ? 0.28 : 0;
+
+    let moving = false;
+    if (reduced) {
+      springPill.x.x = targetX;
+      springPill.x.v = 0;
+      springPill.w.x = targetW;
+      springPill.w.v = 0;
+      springPill.swell.x = 0;
+      springPill.swell.v = 0;
+    } else {
+      const mx = stepNavSpring(springPill.x, targetX, NAV_SPRING_SPECS.x, dt);
+      const mw = stepNavSpring(springPill.w, targetW, NAV_SPRING_SPECS.w, dt);
+      const ms = stepNavSpring(springPill.swell, targetSwell, NAV_SPRING_SPECS.swell, dt);
+      moving = springPill.dragging || springPill.pressed || mx || mw || ms;
+    }
+
+    const velStretch = reduced ? 0 : clampNav(Math.abs(springPill.x.v) * 0.00025, 0, 0.14);
+    const swellAmt = reduced ? 0 : clampNav(springPill.swell.x, 0, 1);
+    const scaleX = 1 + 0.08 * swellAmt + velStretch;
+    const scaleY = 1 + 0.1 * swellAmt;
+    const visualW = springPill.w.x * scaleX;
+    const clampedCx = clampNav(springPill.x.x, visualW * 0.5, Math.max(visualW * 0.5, box.trackW - visualW * 0.5));
+    const leftPx = clampedCx - springPill.w.x * 0.5;
+
+    nav.dataset.cssSpringPill = "1";
+    springPill.active = true;
+    indicator.style.opacity = "1";
+    indicator.style.inlineSize = `${springPill.w.x.toFixed(2)}px`;
+    indicator.style.transform = `translate3d(${leftPx.toFixed(2)}px, 0, 0) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
+    updateCssOverlap(clampedCx, visualW, box.tr);
+    springPill.dirty = false;
+
+    if (moving) {
+      springPill.rafId = window.requestAnimationFrame(paintCssSpringFrame);
+    } else {
+      springPill.lastTime = 0;
+    }
+  };
+
+  const wakeCssSpring = () => {
+    if (!shouldUseCssSpringPill()) {
+      clearCssSpringStyles();
+      return;
+    }
+    if (!springPill.rafId) {
+      springPill.rafId = window.requestAnimationFrame(paintCssSpringFrame);
+    }
+  };
+
+  const syncCssSpringTarget = (idx, { immediate = false, pulseIfSame = false } = {}) => {
+    if (!shouldUseCssSpringPill()) {
+      clearCssSpringStyles();
+      return;
+    }
+    if (idx < 0 || !itemEls[idx]) {
+      springPill.targetIdx = -1;
+      indicator.style.opacity = "0";
+      for (const el of itemEls) {
+        el.classList.remove("is-lens-under");
+        el.style.removeProperty("--lens-hit");
+      }
+      return;
+    }
+    if (idx === springPill.targetIdx && springPill.initialized && !immediate) {
+      if (pulseIfSame && !isReducedMotion()) {
+        springPill.swell.v = Math.max(springPill.swell.v, 4.8);
+        springPill.swell.x = Math.max(springPill.swell.x, 0.22);
+      }
+      springPill.dirty = true;
+      wakeCssSpring();
+      return;
+    }
+    springPill.targetIdx = idx;
+    springPill.dragging = false;
+    springPill.dragPending = false;
+    if (immediate || isReducedMotion()) {
+      const box = getTabMetrics(idx);
+      if (box) {
+        springPill.x.x = box.cx;
+        springPill.x.v = 0;
+        springPill.w.x = box.w;
+        springPill.w.v = 0;
+        springPill.swell.x = 0;
+        springPill.swell.v = 0;
+        springPill.initialized = true;
+      }
+    } else if (springPill.initialized) {
+      springPill.swell.x = Math.max(springPill.swell.x, 0.32);
+    }
+    springPill.dirty = true;
+    wakeCssSpring();
+  };
+
+  track.addEventListener(
+    "click",
+    (ev) => {
+      if (ev.isTrusted && performance.now() < springPill.suppressClickUntil) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      const link = ev.target instanceof Element ? ev.target.closest(".mb-bottom-nav__item") : null;
+      if (!link || !track.contains(link)) return;
+      const idx = Number(link.dataset.navIdx);
+      if (!Number.isInteger(idx) || idx < 0) return;
+
+      const href = link.getAttribute("href") || "";
+      try {
+        const parsed = new URL(href, window.location.origin);
+        if (parsed.pathname === window.location.pathname && parsed.search === window.location.search && !parsed.hash) {
+          ev.preventDefault();
+        }
+      } catch {}
+
+      const mem = ensureNavStateMemory();
+      if (mem.activeIdx !== idx) {
+        mem.prevIdx = mem.activeIdx;
+        mem.activeIdx = idx;
+      }
+
+      nav.dispatchEvent(new CustomEvent("mb:bottom-nav-tap", { detail: { idx, href } }));
+      if (shouldUseCssSpringPill()) {
+        syncCssSpringTarget(idx, { immediate: false, pulseIfSame: true });
+      }
+    },
+    true
+  );
+
+  track.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!shouldUseCssSpringPill() || isReducedMotion()) return;
+      if (e.button !== undefined && e.button !== 0) return;
+      const tr = track.getBoundingClientRect();
+      if (tr.width < 10) return;
+      springPill.dragPending = true;
+      springPill.dragging = false;
+      springPill.pressed = true;
+      springPill.dragPointerId = e.pointerId;
+      springPill.dragStartX = e.clientX;
+      springPill.dragMoved = false;
+      springPill.dragX = clampNav(e.clientX - tr.left, 24, tr.width - 24);
+      wakeCssSpring();
+    },
+    { passive: true }
+  );
+
+  window.addEventListener(
+    "pointermove",
+    (e) => {
+      if (!shouldUseCssSpringPill()) return;
+      if ((!springPill.dragPending && !springPill.dragging) || e.pointerId !== springPill.dragPointerId) return;
+      if (!springPill.dragging) {
+        if (Math.abs(e.clientX - springPill.dragStartX) <= 8) return;
+        springPill.dragging = true;
+        springPill.dragPending = false;
+        springPill.dragMoved = true;
+      }
+      const tr = track.getBoundingClientRect();
+      if (tr.width < 10) return;
+      springPill.dragX = clampNav(e.clientX - tr.left, 24, tr.width - 24);
+      wakeCssSpring();
+    },
+    { passive: true }
+  );
+
+  const finishCssDrag = (e, cancelled) => {
+    if ((!springPill.dragPending && !springPill.dragging) || (e && e.pointerId !== springPill.dragPointerId)) return;
+    const wasDragging = springPill.dragging && springPill.dragMoved;
+    springPill.pressed = false;
+    springPill.dragPending = false;
+    springPill.dragging = false;
+    springPill.dragPointerId = -1;
+    springPill.dragMoved = false;
+    if (wasDragging && !cancelled && shouldUseCssSpringPill()) {
+      const tr = track.getBoundingClientRect();
+      let bestIdx = springPill.targetIdx;
+      let bestDist = Infinity;
+      itemEls.forEach((el, idx) => {
+        const ir = el.getBoundingClientRect();
+        const cx = ir.left - tr.left + ir.width * 0.5;
+        const dist = Math.abs(cx - springPill.dragX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      });
+      springPill.suppressClickUntil = performance.now() + 350;
+      const curActive = itemEls.findIndex((el) => el.classList.contains("is-active"));
+      if (itemEls[bestIdx]) {
+        springPill.targetIdx = bestIdx;
+        const mem = ensureNavStateMemory();
+        mem.prevIdx = mem.activeIdx;
+        mem.activeIdx = bestIdx;
+        if (bestIdx !== curActive) {
+          itemEls[bestIdx].click();
+        }
+      }
+    }
+    if (shouldUseCssSpringPill()) {
+      wakeCssSpring();
+    }
+  };
+
+  window.addEventListener("pointerup", (e) => finishCssDrag(e, false), { passive: true });
+  window.addEventListener("pointercancel", (e) => finishCssDrag(e, true), { passive: true });
+  window.addEventListener(
+    "resize",
+    () => {
+      if (shouldUseCssSpringPill()) {
+        springPill.initialized = false;
+        wakeCssSpring();
+      }
+    },
+    { passive: true }
+  );
+
+  if (typeof MutationObserver !== "undefined") {
+    const syncSpringMode = () => {
+      if (shouldUseCssSpringPill()) {
+        const idx = itemEls.findIndex((el) => el.classList.contains("is-active"));
+        if (idx >= 0) {
+          syncCssSpringTarget(idx, { immediate: !springPill.initialized });
+        }
+      } else if (springPill.active || nav.dataset.cssSpringPill === "1") {
+        clearCssSpringStyles();
+      }
+    };
+    const rootMo = new MutationObserver(syncSpringMode);
+    rootMo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-mb-namespace", "class"]
+    });
+    const navMo = new MutationObserver(syncSpringMode);
+    navMo.observe(nav, {
+      attributes: true,
+      attributeFilter: ["data-glass-lens-ready"]
+    });
+  }
 
   let lastCount = null;
   let lastSignedIn = Boolean(getCustomerAuthState().authenticated);
@@ -720,12 +1328,12 @@ export function mountFloatingBottomNav(cartStore) {
     setTimeout(syncKeyboard, 80);
   });
 
-  bottomNavState = { nav, indicator, linkMap };
+  bottomNavState = { nav, indicator, linkMap, syncCssSpringTarget, shouldUseCssSpringPill, clearCssSpringStyles };
 }
 
-export function syncFloatingBottomNav(namespace) {
+export function syncFloatingBottomNav(namespace, { immediate = false } = {}) {
   if (!bottomNavState) return;
-  const { nav, indicator, linkMap } = bottomNavState;
+  const { nav, indicator, linkMap, syncCssSpringTarget, shouldUseCssSpringPill, clearCssSpringStyles } = bottomNavState;
   const hidden = BOTTOM_NAV_HIDDEN_NS.has(namespace);
   nav.classList.toggle("is-route-hidden", hidden);
   document.documentElement.classList.toggle("has-mb-bottom-nav", !hidden);
@@ -742,6 +1350,13 @@ export function syncFloatingBottomNav(namespace) {
       entry.el.removeAttribute("aria-current");
     }
   }
+
+  const mem = ensureNavStateMemory();
+  if (activeIdx >= 0 && mem.activeIdx !== activeIdx) {
+    mem.prevIdx = mem.activeIdx;
+    mem.activeIdx = activeIdx;
+  }
+
   if (activeIdx >= 0) {
     indicator.style.opacity = "1";
     indicator.style.setProperty("--mb-tab-idx", String(activeIdx));
@@ -749,7 +1364,12 @@ export function syncFloatingBottomNav(namespace) {
     indicator.style.opacity = "0";
   }
   nav.dataset.activeTab = activeId || "";
-  nav.dispatchEvent(new CustomEvent("mb:bottom-nav-sync", { detail: { activeId, activeIdx } }));
+  if (shouldUseCssSpringPill()) {
+    syncCssSpringTarget(activeIdx, { immediate });
+  } else if (nav.dataset.cssSpringPill === "1") {
+    clearCssSpringStyles();
+  }
+  nav.dispatchEvent(new CustomEvent("mb:bottom-nav-sync", { detail: { activeId, activeIdx, idx: activeIdx, immediate } }));
 }
 
 export function mountCustomerHeader(hostEl, {

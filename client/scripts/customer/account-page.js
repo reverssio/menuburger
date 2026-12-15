@@ -15,6 +15,7 @@ import {
   fetchCustomerOrders,
   fetchCustomerProfile,
   getCachedCustomerOrders,
+  getCustomerAuthState,
   initCustomerAuth,
   updateCustomerProfile
 } from "/scripts/core/customer-auth.js";
@@ -56,7 +57,7 @@ function formatDate(iso) {
 }
 
 registerPageController("account", {
-  async mount(container) {
+  mount(container) {
     ensureIconSprite();
     ensureLiveAnnouncer();
     const headerHost = container.querySelector("#account-header-host");
@@ -760,23 +761,72 @@ registerPageController("account", {
       revertSplit = revealTextWithSplitType(nameEl, { y: 16, duration: 0.48 });
     };
 
-    const auth = await initCustomerAuth();
-    if (disposed) return () => {};
-    if (!auth.authenticated) {
-      renderGuestView();
-    } else {
-      customer = auth.customer;
+    const buildAccountSig = (cust, ordList) => {
+      if (!cust) return "guest";
+      try {
+        return JSON.stringify({
+          id: cust.id,
+          fullName: cust.fullName,
+          email: cust.email,
+          contactNumber: cust.contactNumber,
+          defaultDeliveryAddress: cust.defaultDeliveryAddress,
+          defaultDeliveryLandmark: cust.defaultDeliveryLandmark,
+          preferredBranchId: cust.preferredBranchId,
+          preferredServiceMode: cust.preferredServiceMode,
+          hasPassword: cust.hasPassword,
+          emailVerified: cust.emailVerified,
+          orders: (Array.isArray(ordList) ? ordList : []).slice(0, 6).map((o) => [
+            o.orderNumber,
+            o.status,
+            o.totalPhp ?? o.totals?.total ?? 0
+          ])
+        });
+      } catch {
+        return String(Date.now());
+      }
+    };
+
+    let lastRenderedSig = "";
+    const initialAuth = getCustomerAuthState();
+    if (initialAuth.authenticated && initialAuth.customer) {
+      customer = initialAuth.customer;
+      lastRenderedSig = buildAccountSig(customer, orders);
       renderAccountView();
-      Promise.all([
+    } else if (initialAuth.initialized && !initialAuth.authenticated) {
+      lastRenderedSig = "guest";
+      renderGuestView();
+    }
+
+    (async () => {
+      const auth = await initCustomerAuth().catch(() => getCustomerAuthState());
+      if (disposed) return;
+      if (!auth?.authenticated) {
+        if (lastRenderedSig !== "guest") {
+          customer = null;
+          lastRenderedSig = "guest";
+          renderGuestView();
+        }
+        return;
+      }
+      customer = auth.customer;
+      const authSig = buildAccountSig(customer, orders);
+      if (authSig !== lastRenderedSig) {
+        lastRenderedSig = authSig;
+        renderAccountView();
+      }
+      const [profRes, ordRes] = await Promise.all([
         fetchCustomerProfile().catch(() => null),
         fetchCustomerOrders().catch(() => null)
-      ]).then(([profRes, ordRes]) => {
-        if (disposed) return;
-        if (profRes?.customer) customer = profRes.customer;
-        if (Array.isArray(ordRes?.orders)) orders = ordRes.orders;
+      ]);
+      if (disposed) return;
+      if (profRes?.customer) customer = profRes.customer;
+      if (Array.isArray(ordRes?.orders)) orders = ordRes.orders;
+      const nextSig = buildAccountSig(customer, orders);
+      if (nextSig !== lastRenderedSig) {
+        lastRenderedSig = nextSig;
         renderAccountView();
-      });
-    }
+      }
+    })();
 
     return () => {
       disposed = true;

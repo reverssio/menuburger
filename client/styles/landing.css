@@ -137,3 +137,8 @@ html[data-motion-pref="reduce"] .mb-greeting__seal{transform:none}
 @media (prefers-reduced-motion:reduce){.film__screen,.film__ctrl,.film__progress-fill{transition:none}.film__ctrl:hover,.film__ctrl:active{transform:none}}
 html[data-motion-pref="reduce"] .film__screen,html[data-motion-pref="reduce"] .film__ctrl,html[data-motion-pref="reduce"] .film__progress-fill{transition:none}
 html[data-motion-pref="reduce"] .film__ctrl:hover,html[data-motion-pref="reduce"] .film__ctrl:active{transform:none}
+html.mb-seen-session .loader{display:none!important}
+.webgl.is-model-unavailable{opacity:0;pointer-events:none}
+@media (max-width:760px){.label{max-inline-size:min(44vw,168px)}.label__line{width:clamp(10px,3.2vw,24px);flex:none}.label__dot{width:8px;height:8px;box-shadow:0 0 0 3px #fff2dc40}.label__text{padding:4px 7px;min-inline-size:0}.label__text strong{font-size:clamp(.82rem,3.3vw,1.02rem);line-height:1.08;overflow-wrap:break-word}.label__text span{font-size:clamp(.62rem,2.35vw,.74rem);line-height:1.25;overflow-wrap:break-word}}
+@media (max-width:360px){.label{max-inline-size:44vw}.label__line{width:10px}.label__text{padding:3px 6px}.label__text strong{font-size:.78rem}.label__text span{font-size:.6rem}}
+@media (max-height:520px){.label{max-inline-size:min(34vw,220px)}.label__line{width:clamp(14px,3.2vw,36px);flex:none}.label__text strong{font-size:clamp(.84rem,3.6vh,1.1rem);line-height:1.05}.label__text span{font-size:clamp(.62rem,2.4vh,.76rem);line-height:1.2}}

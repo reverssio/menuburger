@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { CLIENT_DIR, IS_VERCEL, SHARED_DIR } from "../config/env.js";
-import { getActiveStaffSession } from "../middleware/auth.js";
+import { getActiveStaffSession, parseCookies } from "../middleware/auth.js";
 import { getActiveCustomerSession } from "../middleware/customerAuth.js";
 import { applySecurityHeaders } from "../middleware/securityHeaders.js";
 import { STAFF_ROLES } from "../../shared/config.js";
@@ -95,7 +95,58 @@ function pipeStream(stream, res) {
   });
 }
 
-async function streamFile(req, res, filePath, statusCode = 200, { isStaff = false, noReferrer = false } = {}) {
+const VALID_THEMES = new Set(["default", "liquid-glass", "dark"]);
+const VALID_MOTIONS = new Set(["system", "reduce", "no-preference"]);
+
+function readUiPrefsFromRequest(req) {
+  let theme = "default";
+  let motion = "system";
+  try {
+    const cookies = parseCookies(req);
+    const raw = cookies.mb_ui_prefs;
+    if (raw && raw.length <= 1024) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        const t = typeof parsed.t === "string" ? parsed.t : parsed.themePref;
+        const m = typeof parsed.m === "string" ? parsed.m : parsed.motionPref;
+        if (VALID_THEMES.has(t)) theme = t;
+        if (VALID_MOTIONS.has(m)) motion = m;
+      }
+    }
+  } catch {}
+  return { theme, motion };
+}
+
+function upsertHtmlMeta(html, name, content) {
+  const re = new RegExp(`<meta\\s+name=["']${name}["'][^>]*>`, "i");
+  const tag = `<meta name="${name}" content="${content}">`;
+  if (re.test(html)) {
+    return html.replace(re, tag);
+  }
+  return html.replace(/<head([^>]*)>/i, `<head$1>\n  ${tag}`);
+}
+
+function stampHtmlUiPrefs(rawHtml, req, { isStaff = false, isLanding = false } = {}) {
+  const { theme, motion } = readUiPrefsFromRequest(req);
+  const isDark = theme === "dark";
+  const colorScheme = isDark ? "dark" : "light";
+  const themeColor = isDark
+    ? (isStaff ? "#1c0c04" : "#170c06")
+    : (isLanding ? "#e8971c" : "#f6e6c8");
+
+  let html = rawHtml.replace(/<html\b([^>]*)>/i, (full, attrs) => {
+    let cleaned = String(attrs || "")
+      .replace(/\s+data-theme=(?:"[^"]*"|'[^']*')/gi, "")
+      .replace(/\s+data-motion-pref=(?:"[^"]*"|'[^']*')/gi, "");
+    return `<html${cleaned} data-theme="${theme}" data-motion-pref="${motion}">`;
+  });
+
+  html = upsertHtmlMeta(html, "color-scheme", colorScheme);
+  html = upsertHtmlMeta(html, "theme-color", themeColor);
+  return html;
+}
+
+async function streamFile(req, res, filePath, statusCode = 200, { isStaff = false, noReferrer = false, isLanding = false } = {}) {
   let stat;
   try {
     stat = fs.statSync(filePath);
@@ -144,6 +195,26 @@ async function streamFile(req, res, filePath, statusCode = 200, { isStaff = fals
   }
 
   const rangeHeader = req.headers.range;
+  if (isHtml) {
+    let rawHtml;
+    try {
+      rawHtml = fs.readFileSync(filePath, "utf8");
+    } catch {
+      return false;
+    }
+    const stamped = stampHtmlUiPrefs(rawHtml, req, { isStaff, isLanding });
+    const buf = Buffer.from(stamped, "utf8");
+    res.statusCode = statusCode;
+    res.setHeader("Vary", "Cookie");
+    res.setHeader("Content-Length", String(buf.length));
+    if (req.method === "HEAD") {
+      res.end();
+      return true;
+    }
+    res.end(buf);
+    return true;
+  }
+
   if (rangeHeader && statusCode === 200) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
     if (!match || (!match[1] && !match[2])) {
@@ -271,8 +342,9 @@ export async function serveStaticOrPage(req, res, rawPathname) {
     }
     const pagePath = path.join(CLIENT_DIR, CUSTOMER_ROUTES[normalized]);
     const status = normalized === "/404" ? 404 : 200;
+    const isLanding = normalized === "/" || normalized === "/index.html";
     const noReferrer = normalized === "/login" || normalized === "/signup" || normalized === "/order-status" || normalized === "/account";
-    if (!(await streamFile(req, res, pagePath, status, { noReferrer }))) await send404(req, res);
+    if (!(await streamFile(req, res, pagePath, status, { noReferrer, isLanding }))) await send404(req, res);
     return;
   }
 
