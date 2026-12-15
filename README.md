@@ -8,6 +8,12 @@ Live site: [https://menuburger-liart.vercel.app](https://menuburger-liart.vercel
 
 MenuBurger is an online ordering storefront and branch operations platform for a two-branch burger chain (**Tunasan Branch** and **Biñan Branch**). It runs on plain HTML, CSS, browser-native ES modules, a zero-dependency Node.js server, and Supabase PostgreSQL with GoTrue Auth.
 
+## Project Objective
+
+The system aims to improve restaurant operations
+by providing an organized platform for online
+ordering and multi-branch management.
+
 ---
 
 ## What Is Included
