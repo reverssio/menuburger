@@ -1,5 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "main": false
+    }
+  },
+  "ignoreCommand": "[ \"$VERCEL_GIT_COMMIT_REF\" != \"version-2\" ]",
   "buildCommand": "mkdir -p public_empty/assets/video && printf 'User-agent: *\\nDisallow: /staff/\\n' > public_empty/robots.txt && cp -f client/assets/video/* public_empty/assets/video/",
   "outputDirectory": "public_empty",
   "headers": [
