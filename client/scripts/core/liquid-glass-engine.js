@@ -522,16 +522,22 @@ function degradeGlassVisually() {
   }
   for (const surface of surfaces.values()) {
     delete surface.host.dataset.mbGlassActive;
+    surface.canvas.style.display = "none";
     try {
       surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
     } catch {}
+    surface.canvas.width = 0;
+    surface.canvas.height = 0;
   }
   if (lensController) {
     delete lensController.navEl.dataset.glassLensReady;
+    lensController.canvas.style.display = "none";
     clearLensItemOverlap(lensController);
     try {
       lensController.ctx.clearRect(0, 0, lensController.canvas.width, lensController.canvas.height);
     } catch {}
+    lensController.canvas.width = 0;
+    lensController.canvas.height = 0;
   }
 }
 
@@ -711,12 +717,19 @@ function refreshSurfaceBackdrop(surface) {
 
 function drawSurface(surface) {
   if (!glState || glLost || !surface.visible) return;
+  if (glState.gl.isContextLost()) {
+    glLost = true;
+    degradeGlassVisually();
+    return;
+  }
   if (surface.needsRect || surface.needsStyle) {
     measureSurface(surface);
   }
   const w = surface.w;
   const h = surface.h;
   if (w < 4 || h < 4) {
+    surface.canvas.style.display = "none";
+    delete surface.host.dataset.mbGlassActive;
     surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
     return;
   }
@@ -815,8 +828,15 @@ function drawSurface(surface) {
 
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+  if (gl.isContextLost()) {
+    glLost = true;
+    degradeGlassVisually();
+    return;
+  }
+
   surface.ctx.clearRect(0, 0, devW, devH);
   surface.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
+  surface.canvas.style.display = "block";
   surface.host.dataset.mbGlassActive = "1";
   surface.dirty = false;
   if (surface.isNavBar && lensController && lensController.navEl === surface.host) {
@@ -854,7 +874,7 @@ function attachBottomNavLens(navEl) {
   canvas.style.zIndex = "1";
   canvas.style.pointerEvents = "none";
   canvas.style.borderRadius = "inherit";
-  canvas.style.display = "block";
+  canvas.style.display = "none";
 
   const ctx = canvas.getContext("2d", { alpha: true });
   if (!ctx) return;
@@ -915,6 +935,7 @@ function attachBottomNavLens(navEl) {
     const items = getItems();
     if (idx < 0 || !items[idx]) {
       ctrl.hidden = true;
+      canvas.style.display = "none";
       delete navEl.dataset.glassLensReady;
       clearLensItemOverlap(ctrl);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1015,7 +1036,7 @@ function attachBottomNavLens(navEl) {
       setTargetIdx(-1, { animate: false });
       return;
     }
-    if (ctrl.initialized && rawIdx === ctrl.targetIdx && !immediate) {
+    if (ctrl.initialized && !ctrl.hidden && rawIdx === ctrl.targetIdx && !immediate) {
       ctrl.lensDirty = true;
       wake();
       return;
@@ -1167,7 +1188,14 @@ function getTabBoxSafe(ctrl) {
 function tickLens(dt) {
   const ctrl = lensController;
   if (!ctrl || !glState || glLost || !ctrl.navEl.isConnected) return false;
+  if (glState.gl.isContextLost()) {
+    glLost = true;
+    degradeGlassVisually();
+    return false;
+  }
   if (ctrl.hidden || ctrl.navEl.offsetWidth < 10 || ctrl.navEl.classList.contains("is-route-hidden")) {
+    ctrl.canvas.style.display = "none";
+    ctrl.lensDirty = true;
     if (ctrl.navEl.dataset.glassLensReady === "1") {
       delete ctrl.navEl.dataset.glassLensReady;
       clearLensItemOverlap(ctrl);
@@ -1290,8 +1318,15 @@ function tickLens(dt) {
 
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+  if (gl.isContextLost()) {
+    glLost = true;
+    degradeGlassVisually();
+    return false;
+  }
+
   ctrl.ctx.clearRect(0, 0, devW, devH);
   ctrl.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
+  ctrl.canvas.style.display = "block";
   ctrl.navEl.dataset.glassLensReady = "1";
   ctrl.lensDirty = false;
   updateLensItemOverlap(ctrl, clampedCenterX, lensW, box.tr);
@@ -1388,7 +1423,7 @@ function attachSurface(host) {
   canvas.style.zIndex = "0";
   canvas.style.pointerEvents = "none";
   canvas.style.borderRadius = "inherit";
-  canvas.style.display = "block";
+  canvas.style.display = "none";
 
   const ctx = canvas.getContext("2d", { alpha: true });
   if (!ctx) {

@@ -850,11 +850,13 @@
 
 .set-mfa-input--otp {
   font-family: var(--font-mono);
-  font-size: 1.35rem;
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(1.15rem, 4.5vw, 1.38rem);
   font-weight: 700;
-  letter-spacing: 0.32em;
+  letter-spacing: clamp(0.18em, 1.2vw, 0.3em);
   text-align: center;
   min-block-size: 52px;
+  padding-inline: 12px;
 }
 
 .set-mfa-input--recovery {
@@ -869,7 +871,17 @@
 .set-mfa-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
+}
+
+.set-mfa-actions > .mb-btn--primary,
+.set-mfa-actions > .mb-btn--danger {
+  flex: 1 1 100%;
+}
+
+.set-mfa-actions > .mb-btn--secondary {
+  flex: 1 1 auto;
 }
 
 .set-mfa-link-btn {

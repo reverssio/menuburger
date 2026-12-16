@@ -1,4 +1,5 @@
 import { SESSION_SECRET, isRequestHttps } from "../config/env.js";
+import { EMAIL_OTP_TTL_SECONDS } from "../../shared/config.js";
 import { authRefresh, rpc } from "../db/supabase.js";
 import {
   decryptTokenValue,
@@ -87,7 +88,7 @@ export function readOAuthStateCookie(req) {
   return cookies[HOST_OAUTH_STATE_COOKIE_NAME] || cookies[OAUTH_STATE_COOKIE_NAME] || "";
 }
 
-export function buildMfaChallengeCookie(req, rawToken, maxAgeSec = 600) {
+export function buildMfaChallengeCookie(req, rawToken, maxAgeSec = EMAIL_OTP_TTL_SECONDS) {
   const isHttps = isRequestHttps(req);
   const name = isHttps ? HOST_MFA_CHALLENGE_COOKIE_NAME : MFA_CHALLENGE_COOKIE_NAME;
   const parts = [
@@ -110,7 +111,7 @@ export function clearMfaChallengeCookie(req) {
   return buildMfaChallengeCookie(req, "", 0);
 }
 
-export function buildMfaPendingTokensCookie(req, tokens, maxAgeSec = 600) {
+export function buildMfaPendingTokensCookie(req, tokens, maxAgeSec = EMAIL_OTP_TTL_SECONDS) {
   const isHttps = isRequestHttps(req);
   const name = isHttps ? HOST_MFA_PENDING_COOKIE_NAME : MFA_PENDING_COOKIE_NAME;
   const encoded =

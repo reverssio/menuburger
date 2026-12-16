@@ -38,11 +38,18 @@ import { consumeRateLimit, getClientIp } from "../middleware/rateLimit.js";
 import { enforceMinDelay, logServerEvent, readJsonBody, sendJson } from "../utils/http.js";
 import { normalizeCustomerOrder, handlePlaceCustomerOrder } from "./public.js";
 import {
+  EMAIL_OTP_LENGTH,
+  EMAIL_OTP_RESEND_COOLDOWN_SEC,
+  EMAIL_OTP_TTL_SECONDS,
+  MFA_RECOVERY_CODE_LENGTH,
   ORDER_TYPES,
   ORDER_TYPE_PICKUP
 } from "../../shared/config.js";
 import {
   formatCustomerName,
+  normalizeRecoveryCodeInput,
+  validateEmailOtp,
+  validateRecoveryCode,
   validateCustomerName,
   validateCustomerProfile,
   validateEmail,
@@ -75,14 +82,11 @@ function mapCustomerRow(row, emailVerified = true, extra = {}) {
 }
 
 const RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const MFA_CHALLENGE_TTL_SEC = 600;
-const MFA_RESEND_COOLDOWN_SEC = 60;
+const MFA_CHALLENGE_TTL_SEC = EMAIL_OTP_TTL_SECONDS;
+const MFA_RESEND_COOLDOWN_SEC = EMAIL_OTP_RESEND_COOLDOWN_SEC;
 
 function normalizeRecoveryCode(rawCode) {
-  return String(rawCode || "")
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, "");
+  return normalizeRecoveryCodeInput(rawCode);
 }
 
 function hashRecoveryCode(customerId, rawCode) {
@@ -94,12 +98,13 @@ function generateRecoveryCodes(count = 8) {
   const codes = [];
   const seen = new Set();
   while (codes.length < count) {
-    const buf = crypto.randomBytes(8);
+    const buf = crypto.randomBytes(MFA_RECOVERY_CODE_LENGTH);
     let raw = "";
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < MFA_RECOVERY_CODE_LENGTH; i += 1) {
       raw += RECOVERY_ALPHABET[buf[i] % RECOVERY_ALPHABET.length];
     }
-    const formatted = `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+    const splitAt = Math.floor(MFA_RECOVERY_CODE_LENGTH / 2);
+    const formatted = `${raw.slice(0, splitAt)}-${raw.slice(splitAt, MFA_RECOVERY_CODE_LENGTH)}`;
     if (!seen.has(formatted)) {
       seen.add(formatted);
       codes.push(formatted);
@@ -239,7 +244,7 @@ async function sendOtpEmailOrError(email, req) {
     req
   );
   if (info.isRateLimited) {
-    const retryAfterSec = info.retryAfterSec || 60;
+    const retryAfterSec = info.retryAfterSec || MFA_RESEND_COOLDOWN_SEC;
     const waitUnit = info.retryAfterSec === 1 ? "second" : "seconds";
     return {
       ok: false,
@@ -363,11 +368,12 @@ async function verifyEmailOtpChallenge({
     return null;
   }
 
-  if (!/^\d{6}$/.test(code)) {
+  const otpCheck = validateEmailOtp(code);
+  if (!otpCheck.valid) {
     const errPayload = {
       ok: false,
       reason: "validation-error",
-      error: "Enter the 6-digit verification code from your email."
+      error: otpCheck.error
     };
     if (fieldName) errPayload.field = fieldName;
     sendJson(res, 400, errPayload);
@@ -397,7 +403,7 @@ async function verifyEmailOtpChallenge({
 
   const ch = chRes.data;
   const ip = getClientIp(req);
-  const verifyRes = await authVerifyEmailOtp({ email: ch.email, token: code });
+  const verifyRes = await authVerifyEmailOtp({ email: ch.email, token: otpCheck.value });
   if (!verifyRes.ok || !verifyRes.data?.access_token) {
     if (verifyRes.status === 0 || verifyRes.status >= 500) {
       sendJson(res, 503, { ok: false, error: "Verification service unavailable. Try again shortly." });
@@ -423,6 +429,19 @@ async function verifyEmailOtpChallenge({
       { "Set-Cookie": clearMfaCookies(req, clearPendingOnFail) }
     );
     return null;
+  }
+
+  if (!otpCheck.lengthMatchesExpected) {
+    logServerEvent(
+      "warn",
+      "mfa_otp_length_drift",
+      {
+        purpose,
+        expectedLength: EMAIL_OTP_LENGTH,
+        observedLength: otpCheck.value.length
+      },
+      req
+    );
   }
 
   const consumeRes = await rpc("customer_mfa_challenge_consume", {
@@ -896,6 +915,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
           ok: true,
           requiresTwoFactor: true,
           maskedEmail: maskEmail(pre.data.email),
+          codeLength: EMAIL_OTP_LENGTH,
           expiresInSec: MFA_CHALLENGE_TTL_SEC,
           resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
         },
@@ -1007,14 +1027,15 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       }
 
       const ip = getClientIp(req);
-      const normalizedRec = normalizeRecoveryCode(body.recoveryCode);
-      if (normalizedRec.length !== 8) {
+      const recCheck = validateRecoveryCode(body.recoveryCode);
+      if (!recCheck.valid) {
         return sendJson(res, 400, {
           ok: false,
           reason: "validation-error",
-          error: "Enter an 8-character recovery code (XXXX-XXXX)."
+          error: recCheck.error
         });
       }
+      const normalizedRec = recCheck.value;
 
       const pending = readMfaPendingTokensCookie(req);
       if (
@@ -1258,6 +1279,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
 
     return sendJson(res, 200, {
       ok: true,
+      codeLength: EMAIL_OTP_LENGTH,
       resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
     });
   }
@@ -1588,7 +1610,8 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       enabled: Boolean(statusRes.data.enabled),
       enabledAt: statusRes.data.enabledAt || null,
       recoveryCodesRemaining: Number(statusRes.data.recoveryCodesRemaining) || 0,
-      hasPassword: preRes.ok ? preRes.data?.hasPassword !== false : true
+      hasPassword: preRes.ok ? preRes.data?.hasPassword !== false : true,
+      codeLength: EMAIL_OTP_LENGTH
     });
   }
 
@@ -1638,6 +1661,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       {
         ok: true,
         maskedEmail: maskEmail(auth.customer.email),
+        codeLength: EMAIL_OTP_LENGTH,
         expiresInSec: MFA_CHALLENGE_TTL_SEC,
         resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
       },
@@ -1746,6 +1770,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       {
         ok: true,
         maskedEmail: maskEmail(auth.customer.email),
+        codeLength: EMAIL_OTP_LENGTH,
         expiresInSec: MFA_CHALLENGE_TTL_SEC,
         resendCooldownSec: MFA_RESEND_COOLDOWN_SEC
       },
@@ -1819,15 +1844,16 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       (typeof body.recoveryCode === "string" && body.recoveryCode.trim().length > 0 && !body.code);
 
     if (useRecovery) {
-      const normalizedRec = normalizeRecoveryCode(body.recoveryCode);
-      if (normalizedRec.length !== 8) {
+      const recCheck = validateRecoveryCode(body.recoveryCode);
+      if (!recCheck.valid) {
         return sendJson(res, 400, {
           ok: false,
           reason: "validation-error",
           field: "recoveryCode",
-          error: "Enter an 8-character recovery code (XXXX-XXXX)."
+          error: recCheck.error
         });
       }
+      const normalizedRec = recCheck.value;
       const codeHash = hashRecoveryCode(auth.customer.id, normalizedRec);
       const recRes = await rpc("customer_mfa_consume_recovery_code", {
         p_server_secret: SESSION_SECRET,

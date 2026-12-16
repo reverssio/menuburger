@@ -63,6 +63,14 @@ export const PASSWORD_HISTORY_DEPTH = 5;
 export const MAX_FAILED_LOGINS = 5;
 export const LOCKOUT_MINUTES = 15;
 
+export const EMAIL_OTP_LENGTH = 6;
+export const EMAIL_OTP_MIN_LENGTH = EMAIL_OTP_LENGTH;
+export const EMAIL_OTP_MAX_LENGTH = 10;
+export const EMAIL_OTP_TTL_SECONDS = 600;
+export const EMAIL_OTP_TTL_MINUTES = EMAIL_OTP_TTL_SECONDS / 60;
+export const EMAIL_OTP_RESEND_COOLDOWN_SEC = 60;
+export const MFA_RECOVERY_CODE_LENGTH = 8;
+
 export function getFixedPaymentMethod(orderType) {
   return orderType === ORDER_TYPE_DELIVERY ? PAYMENT_METHOD_CASH : PAYMENT_METHOD_COUNTER;
 }

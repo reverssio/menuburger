@@ -406,6 +406,8 @@ function getFocusableElements(container) {
   ).filter((el) => el.offsetParent !== null || el === document.activeElement);
 }
 
+let openSheetCount = 0;
+
 export function openSheet({ title = "", contentNode = null, footerNode = null, onClose = null, maxWidth = 560 } = {}) {
   ensureIconSprite();
   const prevFocus = document.activeElement;
@@ -454,6 +456,8 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
   }
 
   backdrop.appendChild(sheet);
+  openSheetCount += 1;
+  document.documentElement.classList.add("has-mb-sheet-open");
   document.body.appendChild(backdrop);
 
   const releaseScrollLock = acquireScrollLock({ rootEl: backdrop, scrollEl: body });
@@ -465,6 +469,10 @@ export function openSheet({ title = "", contentNode = null, footerNode = null, o
   const close = ({ skipRestoreScroll = false } = {}) => {
     if (closed) return;
     closed = true;
+    openSheetCount = Math.max(0, openSheetCount - 1);
+    if (openSheetCount === 0) {
+      document.documentElement.classList.remove("has-mb-sheet-open");
+    }
     unregisterOverlay();
     detachDrag();
     window.removeEventListener("keydown", onKeyDown);

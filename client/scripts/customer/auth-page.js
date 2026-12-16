@@ -1,12 +1,21 @@
-import { PASSWORD_MIN_LENGTH } from "/shared/config.js";
+import {
+  EMAIL_OTP_LENGTH,
+  EMAIL_OTP_RESEND_COOLDOWN_SEC,
+  EMAIL_OTP_TTL_MINUTES,
+  MFA_RECOVERY_CODE_LENGTH,
+  PASSWORD_MIN_LENGTH
+} from "/shared/config.js";
 import {
   attachAutoCapitalizeNameInput,
+  attachEmailOtpInput,
   evaluatePasswordStrength,
   formatCustomerName,
   validateCustomerName,
   validateEmail,
+  validateEmailOtp,
   validatePasswordPolicy,
-  validatePhilippineMobile
+  validatePhilippineMobile,
+  validateRecoveryCode
 } from "/shared/validation.js";
 import { fetchBranches } from "/scripts/core/api.js";
 import { getCartStore } from "/scripts/core/cart-store.js";
@@ -245,7 +254,7 @@ async function mountAuthPage(container) {
     maskedEmail: "",
     useRecovery: false,
     challengeDead: false,
-    resendCooldownSec: 60
+    resendCooldownSec: EMAIL_OTP_RESEND_COOLDOWN_SEC
   };
   const draft = {
     fullName: "",
@@ -299,8 +308,8 @@ async function mountAuthPage(container) {
     }
   };
 
-  const startVerifyResendTimer = (seconds = 60) => {
-    const sec = Math.max(1, Math.trunc(Number(seconds) || 60));
+  const startVerifyResendTimer = (seconds = EMAIL_OTP_RESEND_COOLDOWN_SEC) => {
+    const sec = Math.max(1, Math.trunc(Number(seconds) || EMAIL_OTP_RESEND_COOLDOWN_SEC));
     verifyResendReadyAtMs = Date.now() + sec * 1000;
     if (verifyResendTimerId) clearInterval(verifyResendTimerId);
     verifyResendTimerId = setInterval(() => {
@@ -339,8 +348,8 @@ async function mountAuthPage(container) {
     }
   };
 
-  const startResendTimer = (seconds = 60) => {
-    const sec = Math.max(1, Math.trunc(Number(seconds) || 60));
+  const startResendTimer = (seconds = EMAIL_OTP_RESEND_COOLDOWN_SEC) => {
+    const sec = Math.max(1, Math.trunc(Number(seconds) || EMAIL_OTP_RESEND_COOLDOWN_SEC));
     resendReadyAtMs = Date.now() + sec * 1000;
     if (resendTimerId) clearInterval(resendTimerId);
     resendTimerId = setInterval(() => {
@@ -441,7 +450,7 @@ async function mountAuthPage(container) {
       title.textContent = twoFactor.useRecovery ? "Use a recovery code" : "Verify your sign-in";
       sub.textContent = twoFactor.useRecovery
         ? "Enter one of the backup codes saved when you turned on two-factor verification."
-        : `We sent a 6-digit verification code to ${twoFactor.maskedEmail || "your email"}.`;
+        : `We sent a ${EMAIL_OTP_LENGTH}-digit verification code to ${twoFactor.maskedEmail || "your email"}.`;
     } else if (mode === "forgot") {
       title.textContent = "Reset password";
       sub.textContent = "Enter your account email and we will send a password reset link.";
@@ -534,7 +543,7 @@ async function mountAuthPage(container) {
             try {
               const res = await customerResendVerification(unverifiedEmail);
               if (disposed) return;
-              startVerifyResendTimer(60);
+              startVerifyResendTimer(EMAIL_OTP_RESEND_COOLDOWN_SEC);
               banner = {
                 type: "info",
                 message: res?.message || "Verification link sent. Check your inbox.",
@@ -726,14 +735,14 @@ async function mountAuthPage(container) {
               maskedEmail: res.maskedEmail || "your email",
               useRecovery: false,
               challengeDead: false,
-              resendCooldownSec: Number(res.resendCooldownSec) || 60
+              resendCooldownSec: Number(res.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC
             };
             mode = "twofactor";
             banner = null;
             fieldErrors = {};
             startResendTimer(twoFactor.resendCooldownSec);
             render();
-            announceFormMessage(`Enter the 6-digit code sent to ${twoFactor.maskedEmail}.`);
+            announceFormMessage(`Enter the ${EMAIL_OTP_LENGTH}-digit code sent to ${twoFactor.maskedEmail}.`);
             return;
           }
           showToast("Signed in to MenuBurger.");
@@ -757,13 +766,13 @@ async function mountAuthPage(container) {
       const hintEl = document.createElement("p");
       hintEl.className = "auth-otp-hint";
       hintEl.textContent = twoFactor.useRecovery
-        ? "Enter one of the 8-character recovery codes (XXXX-XXXX) from your backup list."
-        : `Enter the 6-digit code sent to ${twoFactor.maskedEmail || "your email"}.`;
+        ? `Format: XXXX-XXXX (${MFA_RECOVERY_CODE_LENGTH} characters). Each code works once.`
+        : `Works once and expires in ${EMAIL_OTP_TTL_MINUTES} minutes. Spaces and dashes are removed automatically.`;
 
       const codeLbl = document.createElement("label");
       codeLbl.className = "auth-label";
       codeLbl.htmlFor = twoFactor.useRecovery ? "auth-2fa-recovery" : "auth-2fa-code";
-      codeLbl.textContent = twoFactor.useRecovery ? "Recovery code" : "6-digit verification code";
+      codeLbl.textContent = twoFactor.useRecovery ? "Recovery code" : `${EMAIL_OTP_LENGTH}-digit verification code`;
 
       const codeInput = document.createElement("input");
       if (twoFactor.useRecovery) {
@@ -772,19 +781,13 @@ async function mountAuthPage(container) {
         codeInput.type = "text";
         codeInput.inputMode = "text";
         codeInput.autocomplete = "off";
-        codeInput.maxLength = 9;
+        codeInput.maxLength = MFA_RECOVERY_CODE_LENGTH + 1;
         codeInput.spellcheck = false;
         codeInput.placeholder = "ABCD-2345";
         codeInput.className = "auth-input auth-input--recovery";
       } else {
         codeInput.id = "auth-2fa-code";
         codeInput.name = "code";
-        codeInput.type = "text";
-        codeInput.inputMode = "numeric";
-        codeInput.autocomplete = "one-time-code";
-        codeInput.maxLength = 6;
-        codeInput.pattern = "\\d{6}";
-        codeInput.placeholder = "000000";
         codeInput.className = "auth-input auth-input--otp";
       }
       codeInput.disabled = twoFactor.challengeDead;
@@ -795,24 +798,28 @@ async function mountAuthPage(container) {
       codeErr.dataset.error = twoFactor.useRecovery ? "recoveryCode" : "code";
       codeErr.hidden = true;
 
-      codeInput.addEventListener("input", () => {
-        if (twoFactor.useRecovery) {
-          codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 9);
-        } else {
-          codeInput.value = codeInput.value.replace(/\D/g, "").slice(0, 6);
-        }
-        clearFieldError(codeInput, codeErr);
-        delete fieldErrors[codeErr.dataset.error];
-      });
+      if (twoFactor.useRecovery) {
+        codeInput.addEventListener("input", () => {
+          codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, MFA_RECOVERY_CODE_LENGTH + 1);
+          clearFieldError(codeInput, codeErr);
+          delete fieldErrors[codeErr.dataset.error];
+        });
+      } else {
+        detachFieldBindings.push(
+          attachEmailOtpInput(codeInput, () => {
+            clearFieldError(codeInput, codeErr);
+            delete fieldErrors[codeErr.dataset.error];
+          })
+        );
+      }
 
       const validateTwoFactorValue = (val) => {
         if (twoFactor.useRecovery) {
-          const cleaned = String(val || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-          return cleaned.length === 8 ? { valid: true } : "Enter your 8-character recovery code (XXXX-XXXX).";
+          const rec = validateRecoveryCode(val);
+          return rec.valid ? { valid: true } : rec.error;
         }
-        return /^\d{6}$/.test(String(val || "").trim())
-          ? { valid: true }
-          : "Enter the 6-digit code from your email.";
+        const otp = validateEmailOtp(val);
+        return otp.valid ? { valid: true } : otp.error;
       };
 
       detachFieldBindings.push(bindAccessibleFieldValidation(codeInput, codeErr, validateTwoFactorValue));
@@ -852,10 +859,10 @@ async function mountAuthPage(container) {
             twoFactor.challengeDead = false;
             banner = {
               type: "info",
-              message: `Sent a fresh 6-digit code to ${twoFactor.maskedEmail || "your email"}.`
+              message: `Sent a fresh ${EMAIL_OTP_LENGTH}-digit code to ${twoFactor.maskedEmail || "your email"}.`
             };
             fieldErrors = {};
-            startResendTimer(Number(res?.resendCooldownSec) || 60);
+            startResendTimer(Number(res?.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC);
             render();
             announceFormMessage(banner.message);
           } catch (err) {
@@ -889,7 +896,7 @@ async function mountAuthPage(container) {
       toggleRecoveryBtn.type = "button";
       toggleRecoveryBtn.className = "auth-link-btn";
       toggleRecoveryBtn.textContent = twoFactor.useRecovery
-        ? "Use a 6-digit email code instead"
+        ? `Use a ${EMAIL_OTP_LENGTH}-digit email code instead`
         : "Use a recovery code instead";
       toggleRecoveryBtn.addEventListener("click", () => {
         twoFactor.useRecovery = !twoFactor.useRecovery;
@@ -904,7 +911,7 @@ async function mountAuthPage(container) {
       backBtn.textContent = "Back to sign in";
       backBtn.addEventListener("click", () => {
         stopResendTimer();
-        twoFactor = { maskedEmail: "", useRecovery: false, challengeDead: false, resendCooldownSec: 60 };
+        twoFactor = { maskedEmail: "", useRecovery: false, challengeDead: false, resendCooldownSec: EMAIL_OTP_RESEND_COOLDOWN_SEC };
         mode = "login";
         banner = null;
         fieldErrors = {};
@@ -947,7 +954,7 @@ async function mountAuthPage(container) {
           const res = await customerVerifyTwoFactor(
             twoFactor.useRecovery
               ? { useRecoveryCode: true, recoveryCode: codeInput.value.trim() }
-              : { code: codeInput.value.trim() }
+              : { code: validateEmailOtp(codeInput.value).value }
           );
           if (disposed) return;
           stopResendTimer();
@@ -1180,7 +1187,7 @@ async function mountAuthPage(container) {
           mode = "login";
           unverifiedEmail = eCheck.value;
           fieldErrors = {};
-          startVerifyResendTimer(60);
+          startVerifyResendTimer(EMAIL_OTP_RESEND_COOLDOWN_SEC);
           banner = {
             type: "info",
             message: res?.message || "Account created. Check your email inbox and open the verification link to activate your account.",

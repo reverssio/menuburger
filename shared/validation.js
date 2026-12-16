@@ -1,9 +1,13 @@
 import {
   CURRENCY_SYMBOL,
+  EMAIL_OTP_LENGTH,
+  EMAIL_OTP_MAX_LENGTH,
+  EMAIL_OTP_MIN_LENGTH,
   MAX_DELIVERY_ADDRESS_LENGTH,
   MAX_DELIVERY_LANDMARK_LENGTH,
   MAX_ORDER_NOTE_LENGTH,
   MAX_SPECIAL_REQUEST_LENGTH,
+  MFA_RECOVERY_CODE_LENGTH,
   ORDER_TYPES,
   ORDER_TYPE_DELIVERY,
   ORDER_TYPE_PICKUP,
@@ -607,4 +611,98 @@ export function validateStaffFeedbackReply(input = {}) {
     return { valid: false, value: text, error: `Reply must be ${MAX_FEEDBACK_TEXT_LENGTH} characters or fewer.` };
   }
   return { valid: true, value: text, error: "" };
+}
+
+export function normalizeEmailOtpInput(raw) {
+  return String(raw || "").replace(/\D/g, "").slice(0, EMAIL_OTP_MAX_LENGTH);
+}
+
+export function validateEmailOtp(raw) {
+  const cleaned = String(raw || "").replace(/[\s-]+/g, "");
+  if (
+    !/^\d+$/.test(cleaned) ||
+    cleaned.length < EMAIL_OTP_MIN_LENGTH ||
+    cleaned.length > EMAIL_OTP_MAX_LENGTH
+  ) {
+    return {
+      valid: false,
+      value: cleaned,
+      lengthMatchesExpected: false,
+      error: `Enter the ${EMAIL_OTP_LENGTH}-digit verification code from your email.`
+    };
+  }
+  return {
+    valid: true,
+    value: cleaned,
+    lengthMatchesExpected: cleaned.length === EMAIL_OTP_LENGTH,
+    error: ""
+  };
+}
+
+export function attachEmailOtpInput(inputEl, onCleaned) {
+  if (!inputEl) return () => {};
+  inputEl.type = "text";
+  inputEl.inputMode = "numeric";
+  inputEl.autocomplete = "one-time-code";
+  inputEl.spellcheck = false;
+  inputEl.maxLength = EMAIL_OTP_MAX_LENGTH + 14;
+  inputEl.pattern = `\\d{${EMAIL_OTP_MIN_LENGTH},${EMAIL_OTP_MAX_LENGTH}}`;
+  inputEl.placeholder = "0".repeat(EMAIL_OTP_LENGTH);
+
+  const notify = () => {
+    if (typeof onCleaned === "function") onCleaned(inputEl.value);
+  };
+
+  const handleInput = () => {
+    const next = normalizeEmailOtpInput(inputEl.value);
+    if (inputEl.value !== next) inputEl.value = next;
+    notify();
+  };
+
+  const handlePaste = (e) => {
+    if (inputEl.disabled || inputEl.readOnly) return;
+    const text = e.clipboardData?.getData("text");
+    if (typeof text !== "string") return;
+    e.preventDefault();
+    const cleaned = normalizeEmailOtpInput(text);
+    const start = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : inputEl.value.length;
+    const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : inputEl.value.length;
+    const before = inputEl.value.slice(0, start);
+    const after = inputEl.value.slice(end);
+    const merged = normalizeEmailOtpInput(`${before}${cleaned}${after}`);
+    inputEl.value = merged;
+    const nextCaret = Math.min(merged.length, normalizeEmailOtpInput(before).length + cleaned.length);
+    if (typeof inputEl.setSelectionRange === "function") {
+      try {
+        inputEl.setSelectionRange(nextCaret, nextCaret);
+      } catch {}
+    }
+    notify();
+  };
+
+  inputEl.addEventListener("input", handleInput);
+  inputEl.addEventListener("paste", handlePaste);
+  return () => {
+    inputEl.removeEventListener("input", handleInput);
+    inputEl.removeEventListener("paste", handlePaste);
+  };
+}
+
+export function normalizeRecoveryCodeInput(raw) {
+  return String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+}
+
+export function validateRecoveryCode(raw) {
+  const cleaned = normalizeRecoveryCodeInput(raw);
+  if (cleaned.length !== MFA_RECOVERY_CODE_LENGTH) {
+    return {
+      valid: false,
+      value: cleaned,
+      error: `Enter your ${MFA_RECOVERY_CODE_LENGTH}-character recovery code (XXXX-XXXX).`
+    };
+  }
+  return { valid: true, value: cleaned, error: "" };
 }

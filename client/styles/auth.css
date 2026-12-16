@@ -562,12 +562,13 @@ html[data-motion-pref="reduce"] .auth-banner.is-dismissing {
 
 .auth-input--otp {
   font-family: var(--font-mono);
-  font-size: 1.5rem;
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(1.2rem, 4.6vw, 1.48rem);
   font-weight: 700;
-  letter-spacing: 0.35em;
+  letter-spacing: clamp(0.18em, 1.3vw, 0.32em);
   text-align: center;
   min-block-size: 54px;
-  padding-inline: 16px;
+  padding-inline: 12px;
 }
 
 .auth-input--recovery {

@@ -681,6 +681,13 @@ img { display: block; max-inline-size: 100%; }
   background-color: var(--cart-well);
 }
 
+.mb-btn--secondary:disabled {
+  background-color: var(--cart-well);
+  color: var(--cart-ink-muted);
+  border-color: var(--cart-hairline-strong);
+  opacity: 0.92;
+}
+
 .mb-btn--danger {
   background-color: var(--cart-error);
   color: var(--cream);
@@ -958,6 +965,7 @@ img { display: block; max-inline-size: 100%; }
 }
 
 .mb-sheet {
+  position: relative;
   inline-size: 100%;
   max-inline-size: 560px;
   max-block-size: 92dvh;
@@ -1005,6 +1013,16 @@ img { display: block; max-inline-size: 100%; }
   padding-block: 8px 14px;
   border-block-end: 1.5px solid var(--cart-ink);
   flex-shrink: 0;
+}
+
+@media (min-width: 720px) {
+  .mb-sheet__handle {
+    display: none;
+  }
+
+  .mb-sheet__head {
+    padding-block: 18px 14px;
+  }
 }
 
 .mb-sheet__title {
@@ -1174,6 +1192,12 @@ img { display: block; max-inline-size: 100%; }
     inset-block-start: calc(var(--cart-header-height, 64px) + 14px);
     inset-block-end: auto;
   }
+}
+
+html.has-mb-sheet-open .mb-toast-region,
+html.has-mb-bottom-nav.has-mb-sheet-open .mb-toast-region {
+  inset-block-start: calc(env(safe-area-inset-top, 0px) + 14px);
+  inset-block-end: auto;
 }
 
 .mb-toast {

@@ -44,6 +44,16 @@ html[data-theme="dark"] {
   z-index: 2;
 }
 
+html:not(.mb-glass-webgl) .mb-glass-canvas,
+html:not(.mb-glass-webgl) .mb-glass-lens-canvas,
+:not([data-mb-glass-active="1"]) > .mb-glass-canvas {
+  display: none !important;
+}
+
+[data-mb-glass-active="1"] {
+  isolation: isolate;
+}
+
 .mb-theme-wave-canvas {
   position: fixed;
   inset: 0;
@@ -201,6 +211,15 @@ html[data-theme="liquid-glass"] .staff-login-card {
   background-color: var(--glass-light-surface);
   border: 1px solid var(--glass-light-border);
   box-shadow: var(--glass-light-shadow);
+}
+
+html[data-theme="liquid-glass"] .mb-sheet__head {
+  border-block-end-color: var(--glass-light-border);
+}
+
+html[data-theme="liquid-glass"] .mb-sheet__foot {
+  background-color: transparent;
+  border-block-start-color: var(--glass-light-border);
 }
 
 html[data-theme="liquid-glass"] .mb-bottom-nav {
@@ -894,6 +913,13 @@ html[data-theme="dark"] .mb-btn--danger {
 html[data-theme="dark"] .mb-btn:disabled {
   background-color: #2e190e;
   color: #b9a287;
+}
+
+html[data-theme="dark"] .mb-btn--secondary:disabled {
+  background-color: #2e190e;
+  color: #b9a287;
+  border-color: var(--cart-hairline-strong);
+  opacity: 0.9;
 }
 
 html[data-theme="dark"] .mb-ribbon {

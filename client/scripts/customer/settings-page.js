@@ -1,4 +1,16 @@
-import { ORDER_TYPE_DELIVERY, ORDER_TYPE_PICKUP } from "/shared/config.js";
+import {
+  EMAIL_OTP_LENGTH,
+  EMAIL_OTP_RESEND_COOLDOWN_SEC,
+  EMAIL_OTP_TTL_MINUTES,
+  MFA_RECOVERY_CODE_LENGTH,
+  ORDER_TYPE_DELIVERY,
+  ORDER_TYPE_PICKUP
+} from "/shared/config.js";
+import {
+  attachEmailOtpInput,
+  validateEmailOtp,
+  validateRecoveryCode
+} from "/shared/validation.js";
 import { fetchBranches } from "/scripts/core/api.js";
 import {
   getCartStore,
@@ -126,8 +138,8 @@ registerPageController("settings", {
       }
     };
 
-    const startMfaResendTimer = (seconds = 60) => {
-      const sec = Math.max(1, Math.trunc(Number(seconds) || 60));
+    const startMfaResendTimer = (seconds = EMAIL_OTP_RESEND_COOLDOWN_SEC) => {
+      const sec = Math.max(1, Math.trunc(Number(seconds) || EMAIL_OTP_RESEND_COOLDOWN_SEC));
       mfaState.resendReadyAtMs = Date.now() + sec * 1000;
       if (mfaResendTimerId) clearInterval(mfaResendTimerId);
       mfaResendTimerId = setInterval(() => {
@@ -280,7 +292,7 @@ registerPageController("settings", {
 
       const hint = document.createElement("p");
       hint.className = "set-mfa-modal__copy";
-      hint.textContent = `Enter the 6-digit code sent to ${mfaState.maskedEmail || authState.customer?.email || "your email"}.`;
+      hint.textContent = `Enter the ${EMAIL_OTP_LENGTH}-digit code sent to ${mfaState.maskedEmail || authState.customer?.email || "your email"}. Codes expire in ${EMAIL_OTP_TTL_MINUTES} minutes.`;
       form.appendChild(hint);
 
       const field = document.createElement("div");
@@ -288,17 +300,11 @@ registerPageController("settings", {
       const lbl = document.createElement("label");
       lbl.className = "set-mfa-label";
       lbl.htmlFor = "set-mfa-enable-code";
-      lbl.textContent = "6-digit verification code";
+      lbl.textContent = `${EMAIL_OTP_LENGTH}-digit verification code`;
 
       const input = document.createElement("input");
       input.id = "set-mfa-enable-code";
       input.name = "code";
-      input.type = "text";
-      input.inputMode = "numeric";
-      input.autocomplete = "one-time-code";
-      input.maxLength = 6;
-      input.pattern = "\\d{6}";
-      input.placeholder = "000000";
       input.className = "set-mfa-input set-mfa-input--otp";
 
       const errEl = document.createElement("div");
@@ -306,15 +312,12 @@ registerPageController("settings", {
       errEl.className = "mb-field-error";
       errEl.hidden = true;
 
-      input.addEventListener("input", () => {
-        input.value = input.value.replace(/\D/g, "").slice(0, 6);
-        clearFieldError(input, errEl);
-      });
+      detachModalBindings.push(attachEmailOtpInput(input, () => clearFieldError(input, errEl)));
 
-      const validateEnableOtp = (val) =>
-        /^\d{6}$/.test(String(val || "").trim())
-          ? { valid: true }
-          : "Enter the 6-digit verification code from your email.";
+      const validateEnableOtp = (val) => {
+        const otp = validateEmailOtp(val);
+        return otp.valid ? { valid: true } : otp.error;
+      };
       detachModalBindings.push(bindAccessibleFieldValidation(input, errEl, validateEnableOtp));
 
       field.appendChild(lbl);
@@ -345,8 +348,8 @@ registerPageController("settings", {
           const res = await startEnableTwoFactor();
           if (disposed) return;
           mfaState.maskedEmail = res?.maskedEmail || mfaState.maskedEmail;
-          startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
-          showToast(`Sent a fresh code to ${mfaState.maskedEmail || "your email"}.`);
+          startMfaResendTimer(Number(res?.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC);
+          showToast(`Sent a fresh ${EMAIL_OTP_LENGTH}-digit code to ${mfaState.maskedEmail || "your email"}.`);
         } catch (err) {
           if (disposed) return;
           const retrySec = Number(err?.payload?.retryAfterSec) || 0;
@@ -378,7 +381,7 @@ registerPageController("settings", {
         clearFieldError(input, errEl);
         const check = validateEnableOtp(input.value);
         if (check !== true && check?.valid !== true) {
-          const msg = typeof check === "string" ? check : "Enter the 6-digit verification code.";
+          const msg = typeof check === "string" ? check : `Enter the ${EMAIL_OTP_LENGTH}-digit verification code.`;
           setFieldError(input, errEl, msg, { shake: true });
           showFormErrorSummary(summaryHost, [{ inputEl: input, label: "Verification code", message: msg }], {
             firstInputEl: input,
@@ -391,7 +394,7 @@ registerPageController("settings", {
         confirmBtn.disabled = true;
         confirmBtn.textContent = "Verifying...";
         try {
-          const res = await confirmEnableTwoFactor({ code: input.value.trim() });
+          const res = await confirmEnableTwoFactor({ code: validateEmailOtp(input.value).value });
           if (disposed) return;
           stopMfaResendTimer();
           authState = getCustomerAuthState();
@@ -457,7 +460,7 @@ registerPageController("settings", {
       hint.className = "set-mfa-modal__copy";
       hint.textContent = mfaState.useRecovery
         ? "Confirm with one of your saved recovery codes (XXXX-XXXX)."
-        : `Enter the 6-digit code sent to ${mfaState.maskedEmail || authState.customer?.email || "your email"}.`;
+        : `Enter the ${EMAIL_OTP_LENGTH}-digit code sent to ${mfaState.maskedEmail || authState.customer?.email || "your email"}. Codes expire in ${EMAIL_OTP_TTL_MINUTES} minutes.`;
       form.appendChild(hint);
 
       let curPwInput = null;
@@ -497,7 +500,7 @@ registerPageController("settings", {
       const codeLbl = document.createElement("label");
       codeLbl.className = "set-mfa-label";
       codeLbl.htmlFor = mfaState.useRecovery ? "set-mfa-disable-recovery" : "set-mfa-disable-code";
-      codeLbl.textContent = mfaState.useRecovery ? "Recovery code" : "6-digit verification code";
+      codeLbl.textContent = mfaState.useRecovery ? "Recovery code" : `${EMAIL_OTP_LENGTH}-digit verification code`;
 
       const codeInput = document.createElement("input");
       if (mfaState.useRecovery) {
@@ -506,19 +509,13 @@ registerPageController("settings", {
         codeInput.type = "text";
         codeInput.inputMode = "text";
         codeInput.autocomplete = "off";
-        codeInput.maxLength = 9;
+        codeInput.maxLength = MFA_RECOVERY_CODE_LENGTH + 1;
         codeInput.spellcheck = false;
         codeInput.placeholder = "ABCD-2345";
         codeInput.className = "set-mfa-input set-mfa-input--recovery";
       } else {
         codeInput.id = "set-mfa-disable-code";
         codeInput.name = "code";
-        codeInput.type = "text";
-        codeInput.inputMode = "numeric";
-        codeInput.autocomplete = "one-time-code";
-        codeInput.maxLength = 6;
-        codeInput.pattern = "\\d{6}";
-        codeInput.placeholder = "000000";
         codeInput.className = "set-mfa-input set-mfa-input--otp";
       }
 
@@ -527,23 +524,22 @@ registerPageController("settings", {
       codeErr.className = "mb-field-error";
       codeErr.hidden = true;
 
-      codeInput.addEventListener("input", () => {
-        if (mfaState.useRecovery) {
-          codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 9);
-        } else {
-          codeInput.value = codeInput.value.replace(/\D/g, "").slice(0, 6);
-        }
-        clearFieldError(codeInput, codeErr);
-      });
+      if (mfaState.useRecovery) {
+        codeInput.addEventListener("input", () => {
+          codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, MFA_RECOVERY_CODE_LENGTH + 1);
+          clearFieldError(codeInput, codeErr);
+        });
+      } else {
+        detachModalBindings.push(attachEmailOtpInput(codeInput, () => clearFieldError(codeInput, codeErr)));
+      }
 
       const validateDisableCode = (val) => {
         if (mfaState.useRecovery) {
-          const cleaned = String(val || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-          return cleaned.length === 8 ? { valid: true } : "Enter your 8-character recovery code (XXXX-XXXX).";
+          const rec = validateRecoveryCode(val);
+          return rec.valid ? { valid: true } : rec.error;
         }
-        return /^\d{6}$/.test(String(val || "").trim())
-          ? { valid: true }
-          : "Enter the 6-digit verification code from your email.";
+        const otp = validateEmailOtp(val);
+        return otp.valid ? { valid: true } : otp.error;
       };
       detachModalBindings.push(bindAccessibleFieldValidation(codeInput, codeErr, validateDisableCode));
 
@@ -556,7 +552,7 @@ registerPageController("settings", {
       toggleBtn.type = "button";
       toggleBtn.className = "set-mfa-link-btn";
       toggleBtn.textContent = mfaState.useRecovery
-        ? "Use a 6-digit email code instead"
+        ? `Use a ${EMAIL_OTP_LENGTH}-digit email code instead`
         : "Use a recovery code instead";
       toggleBtn.addEventListener("click", async () => {
         if (mfaActionBusy) return;
@@ -571,7 +567,7 @@ registerPageController("settings", {
             const res = await startDisableTwoFactor();
             if (disposed) return;
             mfaState.maskedEmail = res?.maskedEmail || "";
-            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            startMfaResendTimer(Number(res?.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC);
           } catch (err) {
             if (disposed) return;
             const retrySec = Number(err?.payload?.retryAfterSec) || 0;
@@ -612,8 +608,8 @@ registerPageController("settings", {
             const res = await startDisableTwoFactor();
             if (disposed) return;
             mfaState.maskedEmail = res?.maskedEmail || mfaState.maskedEmail;
-            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
-            showToast(`Sent a fresh code to ${mfaState.maskedEmail || "your email"}.`);
+            startMfaResendTimer(Number(res?.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC);
+            showToast(`Sent a fresh ${EMAIL_OTP_LENGTH}-digit code to ${mfaState.maskedEmail || "your email"}.`);
           } catch (err) {
             if (disposed) return;
             const retrySec = Number(err?.payload?.retryAfterSec) || 0;
@@ -685,7 +681,7 @@ registerPageController("settings", {
           await confirmDisableTwoFactor({
             currentPassword: curPwInput ? curPwInput.value : "",
             useRecoveryCode: mfaState.useRecovery,
-            code: mfaState.useRecovery ? "" : codeInput.value.trim(),
+            code: mfaState.useRecovery ? "" : validateEmailOtp(codeInput.value).value,
             recoveryCode: mfaState.useRecovery ? codeInput.value.trim() : ""
           });
           if (disposed) return;
@@ -1253,8 +1249,8 @@ registerPageController("settings", {
       const mfaDesc = document.createElement("p");
       mfaDesc.className = "set-item__desc";
       mfaDesc.textContent = authState.authenticated && mfaState.enabled
-        ? `6-digit email code required on sign-in. ${mfaState.recoveryCodesRemaining} backup ${mfaState.recoveryCodesRemaining === 1 ? "code" : "codes"} left.`
-        : "Optional. Sends a 6-digit code to your email each time you sign in.";
+        ? `${EMAIL_OTP_LENGTH}-digit email code required on sign-in. ${mfaState.recoveryCodesRemaining} backup ${mfaState.recoveryCodesRemaining === 1 ? "code" : "codes"} left.`
+        : `Optional. Sends a ${EMAIL_OTP_LENGTH}-digit code to your email each time you sign in.`;
       mfaMeta.appendChild(mfaTop);
       mfaMeta.appendChild(mfaDesc);
 
@@ -1282,11 +1278,11 @@ registerPageController("settings", {
             mfaState.useRecovery = false;
             mfaState.maskedEmail = res?.maskedEmail || "";
             mfaState.notice = "";
-            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            startMfaResendTimer(Number(res?.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC);
             disableBtn.disabled = false;
             disableBtn.textContent = "Turn off 2FA";
             openDisableMfaModal();
-            showToast(`Sent a verification code to ${mfaState.maskedEmail || "your email"}.`);
+            showToast(`Sent a ${EMAIL_OTP_LENGTH}-digit code to ${mfaState.maskedEmail || "your email"}.`);
           } catch (err) {
             if (disposed) return;
             const retrySec = Number(err?.payload?.retryAfterSec) || 0;
@@ -1316,11 +1312,11 @@ registerPageController("settings", {
             const res = await startEnableTwoFactor();
             if (disposed) return;
             mfaState.maskedEmail = res?.maskedEmail || "";
-            startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
+            startMfaResendTimer(Number(res?.resendCooldownSec) || EMAIL_OTP_RESEND_COOLDOWN_SEC);
             enableBtn.disabled = false;
             enableBtn.textContent = "Turn on email 2FA";
             openEnableMfaModal();
-            showToast(`Sent a 6-digit code to ${mfaState.maskedEmail || "your email"}.`);
+            showToast(`Sent a ${EMAIL_OTP_LENGTH}-digit code to ${mfaState.maskedEmail || "your email"}.`);
           } catch (err) {
             if (disposed) return;
             const retrySec = Number(err?.payload?.retryAfterSec) || 0;
