@@ -757,22 +757,25 @@ async function main() {
         await browser.send("Network.clearBrowserCookies");
         await setThemeCookieAndStorage(browser, opts.baseUrl, theme);
 
+        const isHttps = opts.baseUrl.startsWith("https://");
         if (customerSession && !pageDef.role) {
           await browser.send("Network.setCookie", {
             name: customerSession.name,
             value: customerSession.value,
-            domain: baseHost,
+            url: opts.baseUrl,
             path: "/",
-            httpOnly: true
+            httpOnly: true,
+            secure: isHttps
           });
         }
         if (pageDef.role && staffSessions[pageDef.role]) {
           await browser.send("Network.setCookie", {
             name: staffSessions[pageDef.role].name,
             value: staffSessions[pageDef.role].value,
-            domain: baseHost,
+            url: opts.baseUrl,
             path: "/",
-            httpOnly: true
+            httpOnly: true,
+            secure: isHttps
           });
         }
 
@@ -823,6 +826,23 @@ async function main() {
 
         if (pageDef.isLanding) {
           await waitForLandingReady(browser);
+        } else if (pageDef.role) {
+          const staffDeadline = Date.now() + 8000;
+          while (Date.now() < staffDeadline) {
+            const stRes = await browser.send("Runtime.evaluate", {
+              returnByValue: true,
+              expression: `(() => {
+                const txt = document.body ? document.body.textContent || "" : "";
+                const loading = /Loading workspace data|Refreshing\\.\\.\\.|Last synced\\s*Syncing\\.\\.\\./i.test(txt);
+                const readyNodes = document.querySelectorAll(".staff-kpi, .staff-ticket, .staff-table").length;
+                return { loading, readyNodes };
+              })()`
+            });
+            const st = stRes.result?.value;
+            if (st && !st.loading && st.readyNodes > 0) break;
+            await sleep(250);
+          }
+          await sleep(200);
         }
 
         const filteredFailed = activeFailedRequests.filter((r) => {
