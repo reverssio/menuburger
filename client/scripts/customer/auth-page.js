@@ -226,6 +226,7 @@ async function mountAuthPage(container) {
   const cartStore = getCartStore();
 
   let disposed = false;
+  let formBusy = false;
   let revertSplit = () => {};
   let detachNameAutoCap = () => {};
   let detachFieldBindings = [];
@@ -237,6 +238,9 @@ async function mountAuthPage(container) {
   let resendTimerId = 0;
   let resendReadyAtMs = 0;
   let activeResendBtn = null;
+  let verifyResendTimerId = 0;
+  let verifyResendReadyAtMs = 0;
+  let activeVerifyResendBtn = null;
   let twoFactor = {
     maskedEmail: "",
     useRecovery: false,
@@ -266,14 +270,61 @@ async function mountAuthPage(container) {
     activeResendBtn = null;
   };
 
+  const stopVerifyResendTimer = () => {
+    if (verifyResendTimerId) {
+      clearInterval(verifyResendTimerId);
+      verifyResendTimerId = 0;
+    }
+    activeVerifyResendBtn = null;
+  };
+
+  const getVerifyResendRemainingSec = () => {
+    if (!verifyResendReadyAtMs) return 0;
+    return Math.max(0, Math.ceil((verifyResendReadyAtMs - Date.now()) / 1000));
+  };
+
+  const syncVerifyResendButton = () => {
+    const rem = getVerifyResendRemainingSec();
+    if (rem <= 0 && verifyResendTimerId) {
+      clearInterval(verifyResendTimerId);
+      verifyResendTimerId = 0;
+    }
+    if (!activeVerifyResendBtn) return;
+    if (rem > 0) {
+      activeVerifyResendBtn.disabled = true;
+      activeVerifyResendBtn.textContent = `Resend verification email (${rem}s)`;
+    } else {
+      activeVerifyResendBtn.disabled = false;
+      activeVerifyResendBtn.textContent = "Resend verification email";
+    }
+  };
+
+  const startVerifyResendTimer = (seconds = 60) => {
+    const sec = Math.max(1, Math.trunc(Number(seconds) || 60));
+    verifyResendReadyAtMs = Date.now() + sec * 1000;
+    if (verifyResendTimerId) clearInterval(verifyResendTimerId);
+    verifyResendTimerId = setInterval(() => {
+      if (disposed) {
+        stopVerifyResendTimer();
+        return;
+      }
+      syncVerifyResendButton();
+    }, 1000);
+    syncVerifyResendButton();
+  };
+
   const getResendRemainingSec = () => {
     if (!resendReadyAtMs) return 0;
     return Math.max(0, Math.ceil((resendReadyAtMs - Date.now()) / 1000));
   };
 
   const syncResendButton = () => {
-    if (!activeResendBtn) return;
     const rem = getResendRemainingSec();
+    if (rem <= 0 && resendTimerId) {
+      clearInterval(resendTimerId);
+      resendTimerId = 0;
+    }
+    if (!activeResendBtn) return;
     if (twoFactor.challengeDead) {
       activeResendBtn.disabled = true;
       activeResendBtn.textContent = "Resend code";
@@ -285,10 +336,6 @@ async function mountAuthPage(container) {
     } else {
       activeResendBtn.disabled = false;
       activeResendBtn.textContent = "Resend code";
-      if (resendTimerId) {
-        clearInterval(resendTimerId);
-        resendTimerId = 0;
-      }
     }
   };
 
@@ -348,6 +395,7 @@ async function mountAuthPage(container) {
     detachNameAutoCap = () => {};
     clearFieldBindings();
     activeResendBtn = null;
+    activeVerifyResendBtn = null;
     root.textContent = "";
 
     const closeBtn = document.createElement("button");
@@ -476,16 +524,28 @@ async function mountAuthPage(container) {
           const resendBtn = document.createElement("button");
           resendBtn.type = "button";
           resendBtn.className = "mb-btn mb-btn--secondary";
-          resendBtn.textContent = "Resend verification email";
+          activeVerifyResendBtn = resendBtn;
+          syncVerifyResendButton();
           resendBtn.addEventListener("click", async () => {
+            if (formBusy || getVerifyResendRemainingSec() > 0) return;
+            formBusy = true;
             resendBtn.disabled = true;
+            resendBtn.textContent = "Sending...";
             try {
               const res = await customerResendVerification(unverifiedEmail);
-              banner = { type: "info", message: res?.message || "Verification link sent. Check your inbox." };
-              unverifiedEmail = "";
+              if (disposed) return;
+              startVerifyResendTimer(60);
+              banner = {
+                type: "info",
+                message: res?.message || "Verification link sent. Check your inbox.",
+                canResendVerification: true
+              };
               fieldErrors = {};
               render();
             } catch (err) {
+              if (disposed) return;
+              const retrySec = Number(err?.payload?.retryAfterSec) || 0;
+              if (retrySec > 0) startVerifyResendTimer(retrySec);
               banner = {
                 type: "error",
                 message: err?.message || "Could not resend verification email right now.",
@@ -494,6 +554,8 @@ async function mountAuthPage(container) {
                 canResetPassword: Boolean(banner?.canResetPassword)
               };
               render();
+            } finally {
+              formBusy = false;
             }
           });
           actionsEl.appendChild(resendBtn);
@@ -634,6 +696,7 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (formBusy) return;
         clearFieldError(emailInput, emailErr);
         clearFieldError(pw.input, pw.errEl);
         clearFormErrorSummary(summaryHost);
@@ -652,6 +715,7 @@ async function mountAuthPage(container) {
         }
         if (applySummaryAndErrors(errs, "Check your sign-in details")) return;
 
+        formBusy = true;
         submitBtn.disabled = true;
         submitBtn.textContent = "Signing in...";
         try {
@@ -682,6 +746,8 @@ async function mountAuthPage(container) {
           }
           banner = { type: "error", message: err?.message || "Invalid email or password." };
           render();
+        } finally {
+          formBusy = false;
         }
       });
     } else if (mode === "twofactor") {
@@ -776,6 +842,8 @@ async function mountAuthPage(container) {
         activeResendBtn = resendBtn;
         syncResendButton();
         resendBtn.addEventListener("click", async () => {
+          if (formBusy || twoFactor.challengeDead || getResendRemainingSec() > 0) return;
+          formBusy = true;
           resendBtn.disabled = true;
           resendBtn.textContent = "Sending...";
           try {
@@ -793,7 +861,7 @@ async function mountAuthPage(container) {
           } catch (err) {
             if (disposed) return;
             const reason = err?.payload?.reason || "";
-            if (reason === "cooldown" && Number(err?.payload?.retryAfterSec) > 0) {
+            if ((reason === "cooldown" || reason === "rate-limited") && Number(err?.payload?.retryAfterSec) > 0) {
               startResendTimer(Number(err.payload.retryAfterSec));
               banner = { type: "error", message: err.message };
               render();
@@ -807,6 +875,8 @@ async function mountAuthPage(container) {
             }
             banner = { type: "error", message: err?.message || "Could not resend verification code." };
             render();
+          } finally {
+            formBusy = false;
           }
         });
         form.appendChild(resendBtn);
@@ -847,7 +917,7 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        if (twoFactor.challengeDead) return;
+        if (formBusy || twoFactor.challengeDead) return;
         clearFieldError(codeInput, codeErr);
         clearFormErrorSummary(summaryHost);
         banner = null;
@@ -870,6 +940,7 @@ async function mountAuthPage(container) {
           return;
         }
 
+        formBusy = true;
         submitBtn.disabled = true;
         submitBtn.textContent = "Verifying...";
         try {
@@ -917,6 +988,8 @@ async function mountAuthPage(container) {
             ],
             "Verification failed"
           );
+        } finally {
+          formBusy = false;
         }
       });
     } else if (mode === "signup") {
@@ -1057,6 +1130,7 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (formBusy) return;
         clearFieldError(nameInput, nameErr);
         clearFieldError(emailInput, emailErr);
         clearFieldError(phoneInput, phoneErr);
@@ -1087,6 +1161,7 @@ async function mountAuthPage(container) {
         draft.email = eCheck.value;
         draft.contactNumber = mCheck.value || pRaw;
 
+        formBusy = true;
         submitBtn.disabled = true;
         submitBtn.textContent = "Creating account...";
         try {
@@ -1105,6 +1180,7 @@ async function mountAuthPage(container) {
           mode = "login";
           unverifiedEmail = eCheck.value;
           fieldErrors = {};
+          startVerifyResendTimer(60);
           banner = {
             type: "info",
             message: res?.message || "Account created. Check your email inbox and open the verification link to activate your account.",
@@ -1141,6 +1217,8 @@ async function mountAuthPage(container) {
             banner = Object.keys(fieldErrors).length > 0 ? null : { type: "error", message: err?.message || "Could not create account." };
           }
           render();
+        } finally {
+          formBusy = false;
         }
       });
     } else if (mode === "forgot") {
@@ -1198,6 +1276,7 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (formBusy) return;
         clearFieldError(emailInput, emailErr);
         clearFormErrorSummary(summaryHost);
         fieldErrors = {};
@@ -1211,6 +1290,7 @@ async function mountAuthPage(container) {
           return;
         }
         draft.email = eCheck.value;
+        formBusy = true;
         submitBtn.disabled = true;
         submitBtn.textContent = "Sending...";
         try {
@@ -1223,6 +1303,8 @@ async function mountAuthPage(container) {
           if (disposed) return;
           banner = { type: "error", message: err?.message || "Could not send password reset email." };
           render();
+        } finally {
+          formBusy = false;
         }
       });
     } else if (mode === "reset") {
@@ -1276,6 +1358,7 @@ async function mountAuthPage(container) {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (formBusy) return;
         clearFieldError(pw.input, pw.errEl);
         clearFieldError(pwConfirm.input, pwConfirm.errEl);
         clearFormErrorSummary(summaryHost);
@@ -1294,6 +1377,7 @@ async function mountAuthPage(container) {
           render();
           return;
         }
+        formBusy = true;
         submitBtn.disabled = true;
         submitBtn.textContent = "Updating...";
         try {
@@ -1307,6 +1391,8 @@ async function mountAuthPage(container) {
           if (disposed) return;
           banner = { type: "error", message: err?.message || "Could not update password." };
           render();
+        } finally {
+          formBusy = false;
         }
       });
     }
@@ -1457,6 +1543,7 @@ async function mountAuthPage(container) {
   return () => {
     disposed = true;
     stopResendTimer();
+    stopVerifyResendTimer();
     clearFieldBindings();
     revertSplit();
     detachNameAutoCap();

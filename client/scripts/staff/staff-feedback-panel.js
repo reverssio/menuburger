@@ -63,49 +63,34 @@ function openReplyModal(item, onSuccess) {
     countEl
   ]);
 
-  let modalApi = null;
-  let busy = false;
-  const submitBtn = sEl("button", {
-    type: "button",
-    className: "staff-btn staff-btn--accent",
-    textContent: "Post reply",
-    onClick: async () => {
-      if (busy) return;
-      errEl.hidden = true;
-      const check = validateStaffFeedbackReply({ replyText: textarea.value });
-      if (!check.valid) {
-        errEl.textContent = check.error;
-        errEl.hidden = false;
-        return;
-      }
-      busy = true;
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Posting...";
-      try {
-        const res = await staffApi.replyToFeedback(item.id, check.value);
-        if (modalApi) modalApi.close();
-        if (typeof onSuccess === "function") onSuccess(res);
-      } catch (err) {
-        errEl.textContent = err?.message || "Could not post reply.";
-        errEl.hidden = false;
-        busy = false;
-        submitBtn.disabled = false;
-        submitBtn.textContent = "Post reply";
-      }
-    }
-  });
-
-  const cancelBtn = sEl("button", {
-    type: "button",
-    className: "staff-btn staff-btn--secondary",
-    textContent: "Cancel",
-    onClick: () => modalApi && modalApi.close()
-  });
-
-  modalApi = showStaffModal({
+  showStaffModal({
     title: `Reply to ${item.orderNumber}`,
     bodyNode: body,
-    actions: [cancelBtn, submitBtn]
+    actions: [
+      { label: "Cancel", className: "staff-btn staff-btn--secondary" },
+      {
+        label: "Post reply",
+        className: "staff-btn staff-btn--accent",
+        onClick: async () => {
+          errEl.hidden = true;
+          const check = validateStaffFeedbackReply({ replyText: textarea.value });
+          if (!check.valid) {
+            errEl.textContent = check.error;
+            errEl.hidden = false;
+            return true;
+          }
+          try {
+            const res = await staffApi.replyToFeedback(item.id, check.value);
+            if (typeof onSuccess === "function") onSuccess(res);
+            return false;
+          } catch (err) {
+            errEl.textContent = err?.message || "Could not post reply.";
+            errEl.hidden = false;
+            return true;
+          }
+        }
+      }
+    ]
   });
 }
 
@@ -274,7 +259,7 @@ export async function renderStaffFeedbackTab(container, { isAdmin = false, branc
     await renderStaffFeedbackTab(container, { isAdmin, branches, filterState: filters, setBanner });
   };
 
-  const kpiRow = sEl("div", { className: "staff-kpis" }, [
+  const kpiRow = sEl("div", { className: "staff-kpi-grid" }, [
     sEl("div", { className: "staff-kpi" }, [
       sEl("span", { className: "staff-kpi__label", textContent: "Average Rating" }),
       sEl("span", { className: "staff-kpi__value", textContent: fmtAvg(summary.avgRating) }),

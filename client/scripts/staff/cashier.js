@@ -454,7 +454,7 @@ function buildOrderTicket(order) {
   const chips = document.createElement("div");
   chips.style.display = "flex";
   chips.style.flexWrap = "wrap";
-  chips.style.justifyContent = "flex-end";
+  chips.style.justifyContent = "flex-start";
   chips.style.gap = "6px";
 
   const typeChip = document.createElement("span");
@@ -541,13 +541,11 @@ function buildOrderTicket(order) {
 
   if (order.cash_change_for_php) {
     const changeCallout = document.createElement("div");
+    changeCallout.className = "staff-ticket__note";
     changeCallout.style.display = "flex";
     changeCallout.style.alignItems = "center";
     changeCallout.style.gap = "8px";
     changeCallout.style.padding = "8px 11px";
-    changeCallout.style.borderRadius = "var(--radius-xs)";
-    changeCallout.style.backgroundColor = "var(--brand-primary)";
-    changeCallout.style.color = "var(--cart-ink)";
     changeCallout.style.fontWeight = "800";
     changeCallout.style.fontSize = "0.85rem";
     changeCallout.appendChild(createIcon("ico-cash", { size: 16 }));

@@ -1,5 +1,6 @@
 database/
 docs/
+tests/
 .env
 .env.*
 accounts.txt

@@ -244,7 +244,7 @@ function renderStockTab() {
     placeholder: "Search SKU or ingredient...",
     value: state.stockSearch,
     "aria-label": "Search branch stock",
-    style: { minInlineSize: "210px", inlineSize: "auto" },
+    style: { minInlineSize: "min(250px, 100%)", maxInlineSize: "100%", inlineSize: "auto" },
     onInput: (ev) => {
       state.stockSearch = ev.target.value;
       renderStockTableBody();

@@ -1234,6 +1234,23 @@ html[data-theme="dark"] .staff-btn--danger {
   color: #dfd0ba;
 }
 
+html[data-theme="dark"] .staff-btn--secondary {
+  background-color: var(--cart-well);
+  color: var(--cart-ink);
+  border: 1.5px solid var(--cart-hairline-strong);
+}
+
+html[data-theme="dark"] .staff-btn--secondary:hover:not(:disabled) {
+  background-color: var(--cart-well-hover);
+  color: var(--cart-ink);
+}
+
+html[data-theme="dark"] .staff-btn--secondary:disabled {
+  background-color: var(--cart-well);
+  color: var(--cart-ink);
+  opacity: 0.82;
+}
+
 html[data-theme="dark"] .staff-tab.is-active,
 html[data-theme="dark"] .staff-chip--gold,
 html[data-theme="dark"] .staff-chip--success,
@@ -1247,6 +1264,16 @@ html[data-theme="dark"] .staff-chip--dark {
   background-color: #2e190e;
   color: #dfd0ba;
   border: 1px solid var(--cart-hairline-strong);
+}
+
+html[data-theme="dark"] .staff-chip--danger {
+  background-color: #b81f14;
+  color: #dfd0ba;
+}
+
+html[data-theme="dark"] .staff-chip--flame {
+  background-color: #f6821f;
+  color: #170c06;
 }
 
 html[data-theme="dark"] .staff-kds-col__head {

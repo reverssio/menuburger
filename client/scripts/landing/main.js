@@ -375,7 +375,7 @@ export function mountLanding(container) {
   const heroWordEl = root.querySelector(".hero__word");
   if (heroWordEl) {
     gsap.killTweensOf(heroWordEl);
-    gsap.set(heroWordEl, { clearProps: "transform" });
+    gsap.set(heroWordEl, { clearProps: "transform,translate" });
   }
   const heroSplit = SplitText.create(heroWordEl, { type: "chars", mask: "chars", charsClass: "char" });
   heroChars = heroSplit.chars;
@@ -456,16 +456,22 @@ export function mountLanding(container) {
     onToggle: (e) => e.isActive && switchTheme(root, themes.intro, "N°00 Welcome")
   });
 
-  gsap.to(heroWordEl, {
-    yPercent: -30,
-    ease: "none",
-    scrollTrigger: {
-      trigger: root.querySelector("#hero"),
-      start: "top top",
-      end: "bottom top",
-      scrub: true
+  gsap.fromTo(
+    heroWordEl,
+    { x: 0, xPercent: 0, yPercent: 0 },
+    {
+      x: 0,
+      xPercent: 0,
+      yPercent: -30,
+      ease: "none",
+      scrollTrigger: {
+        trigger: root.querySelector("#hero"),
+        start: "top top",
+        end: "bottom top",
+        scrub: true
+      }
     }
-  });
+  );
 
   gsap.to(root.querySelector(".hero__outline"), {
     yPercent: 40,
@@ -960,7 +966,11 @@ export function mountLanding(container) {
     }
   });
 
-  ScrollTrigger.addEventListener("refresh", updateFinaleChars);
+  const onScrollTriggerRefresh = () => {
+    heroCharCoords = null;
+    updateFinaleChars();
+  };
+  ScrollTrigger.addEventListener("refresh", onScrollTriggerRefresh);
   ScrollTrigger.refresh();
   updateFinaleChars();
 
@@ -1092,7 +1102,7 @@ export function mountLanding(container) {
     disposeStageCleanups(root);
     unregisterLenis();
     gsap.ticker.remove(tickerCallback);
-    ScrollTrigger.removeEventListener("refresh", updateFinaleChars);
+    ScrollTrigger.removeEventListener("refresh", onScrollTriggerRefresh);
     ScrollTrigger.getAll().forEach((t) => t.kill());
     const splits = [heroSplit, anatomyTitleSplit, ...layerTitleSplits, spinStatementSplit, orderTitleSplit, filmTitleSplit];
     for (const sp of splits) {

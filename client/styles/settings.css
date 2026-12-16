@@ -919,8 +919,8 @@
     gap: 4px;
     padding: 5px;
     border-radius: 14px;
-    background-color: var(--surface-parchment, #f6e6c8);
-    border: 1.5px solid var(--cart-ink);
+    background-color: var(--cart-sheet);
+    border: 1.5px solid var(--cart-hairline-strong);
     box-shadow: 0 8px 20px rgba(42, 18, 5, 0.14);
   }
 

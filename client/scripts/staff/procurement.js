@@ -791,8 +791,7 @@ function renderPurchaseOrdersTab() {
         style: {
           padding: "12px",
           borderRadius: "var(--radius-m)",
-          backgroundColor: "var(--cart-well)",
-          gridTemplateColumns: "minmax(220px, 2fr) minmax(100px, 1fr) minmax(120px, 1fr) minmax(110px, auto) auto"
+          backgroundColor: "var(--cart-well)"
         }
       }, [
         el("div", { className: "staff-field" }, [

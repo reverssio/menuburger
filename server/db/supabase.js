@@ -1,6 +1,7 @@
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from "../config/env.js";
 
 const FETCH_TIMEOUT_MS = 8000;
+const MAIL_FETCH_TIMEOUT_MS = 15000;
 
 function buildHeaders(accessToken, extra = {}) {
   const headers = {
@@ -13,11 +14,28 @@ function buildHeaders(accessToken, extra = {}) {
   return headers;
 }
 
-async function timedFetch(url, options = {}) {
+async function timedFetch(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
   return fetch(url, {
     ...options,
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    signal: AbortSignal.timeout(timeoutMs)
   });
+}
+
+async function safeMailFetch(url, options = {}) {
+  try {
+    const res = await timedFetch(url, options, MAIL_FETCH_TIMEOUT_MS);
+    return await parseResponse(res);
+  } catch (err) {
+    const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+    return {
+      ok: false,
+      status: 0,
+      data: {
+        error_code: isTimeout ? "upstream_timeout" : "network_error",
+        msg: "Email delivery service could not be reached."
+      }
+    };
+  }
 }
 
 async function parseResponse(res) {
@@ -110,7 +128,7 @@ export async function authSignOut(accessToken) {
       method: "POST",
       headers: buildHeaders(accessToken)
     });
-    return parseResponse(res);
+    return await parseResponse(res);
   } catch {
     return { ok: false, status: 0, data: null };
   }
@@ -118,17 +136,16 @@ export async function authSignOut(accessToken) {
 
 export async function authSignUp({ email, password, emailRedirectTo = "", data = {} }) {
   const qs = emailRedirectTo ? `?redirect_to=${encodeURIComponent(emailRedirectTo)}` : "";
-  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/signup${qs}`, {
+  return safeMailFetch(`${SUPABASE_URL}/auth/v1/signup${qs}`, {
     method: "POST",
     headers: buildHeaders(null, { "content-type": "application/json" }),
     body: JSON.stringify({ email, password, data })
   });
-  return parseResponse(res);
 }
 
 export async function authResendVerification({ email, emailRedirectTo = "" }) {
   const qs = emailRedirectTo ? `?redirect_to=${encodeURIComponent(emailRedirectTo)}` : "";
-  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/resend${qs}`, {
+  return safeMailFetch(`${SUPABASE_URL}/auth/v1/resend${qs}`, {
     method: "POST",
     headers: buildHeaders(null, { "content-type": "application/json" }),
     body: JSON.stringify({
@@ -136,17 +153,15 @@ export async function authResendVerification({ email, emailRedirectTo = "" }) {
       email
     })
   });
-  return parseResponse(res);
 }
 
 export async function authRecoverPassword({ email, redirectTo = "" }) {
   const qs = redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : "";
-  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/recover${qs}`, {
+  return safeMailFetch(`${SUPABASE_URL}/auth/v1/recover${qs}`, {
     method: "POST",
     headers: buildHeaders(null, { "content-type": "application/json" }),
     body: JSON.stringify({ email })
   });
-  return parseResponse(res);
 }
 
 export async function authVerifyOtp({ tokenHash, type }) {
@@ -159,21 +174,19 @@ export async function authVerifyOtp({ tokenHash, type }) {
 }
 
 export async function authSendEmailOtp(email) {
-  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/otp`, {
+  return safeMailFetch(`${SUPABASE_URL}/auth/v1/otp`, {
     method: "POST",
     headers: buildHeaders(null, { "content-type": "application/json" }),
     body: JSON.stringify({ email, create_user: false })
   });
-  return parseResponse(res);
 }
 
 export async function authVerifyEmailOtp({ email, token }) {
-  const res = await timedFetch(`${SUPABASE_URL}/auth/v1/verify`, {
+  return safeMailFetch(`${SUPABASE_URL}/auth/v1/verify`, {
     method: "POST",
     headers: buildHeaders(null, { "content-type": "application/json" }),
     body: JSON.stringify({ email, token, type: "email" })
   });
-  return parseResponse(res);
 }
 
 export async function authGetUser(accessToken) {

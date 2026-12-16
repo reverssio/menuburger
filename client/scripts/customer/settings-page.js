@@ -52,6 +52,7 @@ registerPageController("settings", {
     const lenisApi = createSubpageLenis();
 
     let disposed = false;
+    let mfaActionBusy = false;
     let detachHeader = () => {};
     let revertSplit = () => {};
     let spyObserver = null;
@@ -102,18 +103,26 @@ registerPageController("settings", {
     };
 
     const syncMfaResendBtn = () => {
-      if (!activeMfaResendBtn) return;
       const rem = Math.max(0, Math.ceil((mfaState.resendReadyAtMs - Date.now()) / 1000));
+      if (rem <= 0 && mfaResendTimerId) {
+        clearInterval(mfaResendTimerId);
+        mfaResendTimerId = 0;
+      } else if (rem > 0 && !mfaResendTimerId && !disposed && activeMfaResendBtn) {
+        mfaResendTimerId = setInterval(() => {
+          if (disposed) {
+            stopMfaResendTimer();
+            return;
+          }
+          syncMfaResendBtn();
+        }, 1000);
+      }
+      if (!activeMfaResendBtn) return;
       if (rem > 0) {
         activeMfaResendBtn.disabled = true;
         activeMfaResendBtn.textContent = `Resend (${rem}s)`;
       } else {
         activeMfaResendBtn.disabled = false;
         activeMfaResendBtn.textContent = "Resend code";
-        if (mfaResendTimerId) {
-          clearInterval(mfaResendTimerId);
-          mfaResendTimerId = 0;
-        }
       }
     };
 
@@ -327,6 +336,8 @@ registerPageController("settings", {
       activeMfaResendBtn = resendBtn;
       syncMfaResendBtn();
       resendBtn.addEventListener("click", async () => {
+        if (mfaActionBusy) return;
+        mfaActionBusy = true;
         clearFormErrorSummary(summaryHost);
         resendBtn.disabled = true;
         resendBtn.textContent = "Sending...";
@@ -338,10 +349,14 @@ registerPageController("settings", {
           showToast(`Sent a fresh code to ${mfaState.maskedEmail || "your email"}.`);
         } catch (err) {
           if (disposed) return;
-          syncMfaResendBtn();
+          const retrySec = Number(err?.payload?.retryAfterSec) || 0;
+          if (retrySec > 0) startMfaResendTimer(retrySec);
+          else syncMfaResendBtn();
           const msg = err?.message || "Could not resend verification code.";
           showFormErrorSummary(summaryHost, [{ message: msg }], { title: "Could not resend code" });
           announceFormMessage(msg);
+        } finally {
+          mfaActionBusy = false;
         }
       });
 
@@ -358,6 +373,7 @@ registerPageController("settings", {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (mfaActionBusy) return;
         clearFormErrorSummary(summaryHost);
         clearFieldError(input, errEl);
         const check = validateEnableOtp(input.value);
@@ -371,6 +387,7 @@ registerPageController("settings", {
           announceFormMessage(msg);
           return;
         }
+        mfaActionBusy = true;
         confirmBtn.disabled = true;
         confirmBtn.textContent = "Verifying...";
         try {
@@ -399,6 +416,8 @@ registerPageController("settings", {
             title: "Verification failed"
           });
           announceFormMessage(msg);
+        } finally {
+          mfaActionBusy = false;
         }
       });
 
@@ -540,9 +559,14 @@ registerPageController("settings", {
         ? "Use a 6-digit email code instead"
         : "Use a recovery code instead";
       toggleBtn.addEventListener("click", async () => {
-        mfaState.useRecovery = !mfaState.useRecovery;
+        if (mfaActionBusy) return;
+        const currentSheet = activeMfaSheet;
+        const nextUseRecovery = !mfaState.useRecovery;
         mfaState.notice = "";
-        if (!mfaState.useRecovery && !mfaState.maskedEmail) {
+        if (!nextUseRecovery && !mfaState.maskedEmail) {
+          mfaActionBusy = true;
+          toggleBtn.disabled = true;
+          toggleBtn.textContent = "Sending code...";
           try {
             const res = await startDisableTwoFactor();
             if (disposed) return;
@@ -550,9 +574,15 @@ registerPageController("settings", {
             startMfaResendTimer(Number(res?.resendCooldownSec) || 60);
           } catch (err) {
             if (disposed) return;
+            const retrySec = Number(err?.payload?.retryAfterSec) || 0;
+            if (retrySec > 0) startMfaResendTimer(retrySec);
             mfaState.notice = err?.message || "Could not send email code. You can still use a recovery code.";
+          } finally {
+            mfaActionBusy = false;
           }
         }
+        if (disposed || activeMfaSheet !== currentSheet) return;
+        mfaState.useRecovery = nextUseRecovery;
         openDisableMfaModal();
       });
       form.appendChild(toggleBtn);
@@ -573,6 +603,8 @@ registerPageController("settings", {
         activeMfaResendBtn = resendBtn;
         syncMfaResendBtn();
         resendBtn.addEventListener("click", async () => {
+          if (mfaActionBusy) return;
+          mfaActionBusy = true;
           clearFormErrorSummary(summaryHost);
           resendBtn.disabled = true;
           resendBtn.textContent = "Sending...";
@@ -584,10 +616,14 @@ registerPageController("settings", {
             showToast(`Sent a fresh code to ${mfaState.maskedEmail || "your email"}.`);
           } catch (err) {
             if (disposed) return;
-            syncMfaResendBtn();
+            const retrySec = Number(err?.payload?.retryAfterSec) || 0;
+            if (retrySec > 0) startMfaResendTimer(retrySec);
+            else syncMfaResendBtn();
             const msg = err?.message || "Could not resend verification code.";
             showFormErrorSummary(summaryHost, [{ message: msg }], { title: "Could not resend code" });
             announceFormMessage(msg);
+          } finally {
+            mfaActionBusy = false;
           }
         });
         actions.appendChild(resendBtn);
@@ -606,6 +642,7 @@ registerPageController("settings", {
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (mfaActionBusy) return;
         clearFormErrorSummary(summaryHost);
         if (curPwInput) clearFieldError(curPwInput, curPwErr);
         clearFieldError(codeInput, codeErr);
@@ -641,6 +678,7 @@ registerPageController("settings", {
           return;
         }
 
+        mfaActionBusy = true;
         offBtn.disabled = true;
         offBtn.textContent = "Turning off...";
         try {
@@ -677,6 +715,8 @@ registerPageController("settings", {
             title: "Could not turn off 2FA"
           });
           announceFormMessage(msg);
+        } finally {
+          mfaActionBusy = false;
         }
       });
 
@@ -1232,6 +1272,8 @@ registerPageController("settings", {
         disableBtn.className = "set-pill-btn set-pill-btn--secondary";
         disableBtn.textContent = "Turn off 2FA";
         disableBtn.addEventListener("click", async () => {
+          if (mfaActionBusy) return;
+          mfaActionBusy = true;
           disableBtn.disabled = true;
           disableBtn.textContent = "Sending code...";
           try {
@@ -1247,12 +1289,16 @@ registerPageController("settings", {
             showToast(`Sent a verification code to ${mfaState.maskedEmail || "your email"}.`);
           } catch (err) {
             if (disposed) return;
+            const retrySec = Number(err?.payload?.retryAfterSec) || 0;
+            if (retrySec > 0) startMfaResendTimer(retrySec);
             mfaState.useRecovery = true;
             mfaState.maskedEmail = "";
             mfaState.notice = err?.message || "Email verification could not be sent. Use a backup recovery code instead.";
             disableBtn.disabled = false;
             disableBtn.textContent = "Turn off 2FA";
             openDisableMfaModal();
+          } finally {
+            mfaActionBusy = false;
           }
         });
         mfaAct.appendChild(disableBtn);
@@ -1262,6 +1308,8 @@ registerPageController("settings", {
         enableBtn.className = "set-pill-btn set-pill-btn--primary";
         enableBtn.textContent = "Turn on email 2FA";
         enableBtn.addEventListener("click", async () => {
+          if (mfaActionBusy) return;
+          mfaActionBusy = true;
           enableBtn.disabled = true;
           enableBtn.textContent = "Sending code...";
           try {
@@ -1275,9 +1323,13 @@ registerPageController("settings", {
             showToast(`Sent a 6-digit code to ${mfaState.maskedEmail || "your email"}.`);
           } catch (err) {
             if (disposed) return;
+            const retrySec = Number(err?.payload?.retryAfterSec) || 0;
+            if (retrySec > 0) startMfaResendTimer(retrySec);
             enableBtn.disabled = false;
             enableBtn.textContent = "Turn on email 2FA";
             showToast(err?.message || "Could not start 2FA setup right now.");
+          } finally {
+            mfaActionBusy = false;
           }
         });
         mfaAct.appendChild(enableBtn);

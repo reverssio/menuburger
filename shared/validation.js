@@ -16,7 +16,7 @@ const NAME_ALLOWED_RE = /^[\p{L}\p{M} .'\u2019-]+$/u;
 const HAS_LETTER_RE = /\p{L}/u;
 const PH_LOCAL_MOBILE_RE = /^09\d{9}$/;
 const PH_INTL_MOBILE_RE = /^\+639\d{9}$/;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const THEME_PREFS = ["default", "liquid-glass", "dark"];
 const NAME_PARTICLES = new Set([
   "de",
@@ -167,6 +167,16 @@ export function validateEmail(raw) {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (!value) return { valid: false, value: "", error: "Enter your email address." };
   if (value.length > 160 || !EMAIL_RE.test(value)) {
+    return { valid: false, value, error: "Enter a valid email address." };
+  }
+  const atIdx = value.indexOf("@");
+  const local = value.slice(0, atIdx);
+  const domain = value.slice(atIdx + 1);
+  if (local.length > 64 || local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+    return { valid: false, value, error: "Enter a valid email address." };
+  }
+  const tld = domain.split(".").pop() || "";
+  if (!/^[a-z]{2,}$/.test(tld)) {
     return { valid: false, value, error: "Enter a valid email address." };
   }
   return { valid: true, value, error: "" };

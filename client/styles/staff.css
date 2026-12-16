@@ -134,7 +134,7 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-chip--flame {
   background-color: var(--brand-secondary);
-  color: var(--cream);
+  color: #2a1205;
 }
 
 .staff-chip--dark {
@@ -179,6 +179,7 @@ button { cursor: pointer; border: 0; background: none; }
   flex: 1;
   max-inline-size: 1360px;
   inline-size: 100%;
+  min-inline-size: 0;
   margin-inline: auto;
   padding: clamp(16px, 3vw, 28px);
   display: grid;
@@ -186,23 +187,31 @@ button { cursor: pointer; border: 0; background: none; }
   align-content: start;
 }
 
+.staff-main > * {
+  min-inline-size: 0;
+}
+
 .staff-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   border-block-end: 1.5px solid var(--cart-hairline-strong);
   padding-block-end: 12px;
 }
 
 .staff-tab {
   min-block-size: 44px;
-  padding-inline: 16px;
+  max-inline-size: 100%;
+  padding-inline: 14px;
   border-radius: var(--radius-pill);
   font-weight: 800;
   font-size: 0.88rem;
   background-color: var(--cart-well);
   color: var(--cart-ink);
   border: 1.5px solid transparent;
+  text-align: center;
 }
 
 .staff-tab:hover {
@@ -216,8 +225,9 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
   gap: 14px;
+  min-inline-size: 0;
 }
 
 .staff-kpi {
@@ -252,6 +262,13 @@ button { cursor: pointer; border: 0; background: none; }
   padding: clamp(16px, 2.5vw, 24px);
   display: grid;
   gap: 16px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.staff-card > * {
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .staff-card__head {
@@ -260,6 +277,7 @@ button { cursor: pointer; border: 0; background: none; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-inline-size: 0;
 }
 
 .staff-card__title {
@@ -267,18 +285,23 @@ button { cursor: pointer; border: 0; background: none; }
   font-size: 1.25rem;
   font-weight: 800;
   letter-spacing: -0.025em;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
 }
 
 .staff-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   gap: 14px;
   align-items: end;
+  min-inline-size: 0;
 }
 
 .staff-field {
   display: grid;
   gap: 6px;
+  min-inline-size: 0;
 }
 
 .staff-field label {
@@ -372,6 +395,10 @@ button { cursor: pointer; border: 0; background: none; }
   font-weight: 600;
 }
 
+.staff-select {
+  padding-inline-end: 28px;
+}
+
 .staff-textarea {
   min-block-size: 86px;
   resize: vertical;
@@ -429,6 +456,12 @@ button { cursor: pointer; border: 0; background: none; }
   border: 1.5px solid var(--cart-hairline-strong);
 }
 
+.staff-btn--secondary:disabled {
+  background-color: var(--cart-well);
+  color: var(--cart-ink);
+  opacity: 0.82;
+}
+
 .staff-btn--secondary:hover:not(:disabled) {
   background-color: var(--cart-well-hover);
 }
@@ -440,6 +473,8 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-table-wrap {
   overflow-x: auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   border-radius: var(--radius-m);
   border: 1px solid var(--cart-hairline);
 }
@@ -449,6 +484,10 @@ button { cursor: pointer; border: 0; background: none; }
   border-collapse: collapse;
   font-size: 0.88rem;
   min-inline-size: 620px;
+}
+
+.staff-kds-columns .staff-table {
+  min-inline-size: 0;
 }
 
 .staff-table th,
@@ -479,8 +518,9 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-queue-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
   gap: 16px;
+  min-inline-size: 0;
 }
 
 .staff-ticket {
@@ -500,6 +540,7 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-ticket__head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   gap: 10px;
@@ -510,6 +551,11 @@ button { cursor: pointer; border: 0; background: none; }
   font-size: 1.35rem;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.staff-ticket .staff-mono {
+  white-space: nowrap;
 }
 
 .staff-ticket__items {
@@ -572,14 +618,16 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-kds-columns {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
   gap: 20px;
   align-items: start;
+  min-inline-size: 0;
 }
 
 .staff-kds-col {
   display: grid;
   gap: 14px;
+  min-inline-size: 0;
 }
 
 .staff-kds-col__head {
@@ -634,14 +682,16 @@ button { cursor: pointer; border: 0; background: none; }
 
 .staff-fb-split {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: 20px;
+  min-inline-size: 0;
 }
 
 .staff-fb-compare {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
   gap: 14px;
+  min-inline-size: 0;
 }
 
 .staff-fb-compare__card {

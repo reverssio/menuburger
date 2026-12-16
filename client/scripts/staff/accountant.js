@@ -269,7 +269,7 @@ function renderSummaryTab() {
   const byPayment = report.byPayment || { cash: { count: 0, revenuePhp: 0 }, pay_at_counter: { count: 0, revenuePhp: 0 } };
   const procurement = report.procurement || {};
 
-  const stack = el("div", { style: { display: "grid", gap: "20px" } });
+  const stack = el("div", { style: { display: "grid", gap: "20px", minInlineSize: "0" } });
 
   const branchCard = el("section", { className: "staff-card" });
   branchCard.appendChild(
@@ -310,9 +310,7 @@ function renderSummaryTab() {
   );
   stack.appendChild(branchCard);
 
-  const splitGrid = el("div", {
-    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: "20px" }
-  });
+  const splitGrid = el("div", { className: "staff-kds-columns" });
 
   const fulfillmentCard = el("section", { className: "staff-card" });
   fulfillmentCard.appendChild(

@@ -156,31 +156,107 @@ async function fetchHydratedCustomer({
   return fallback;
 }
 
+export function sanitizeUpstreamMessage(raw) {
+  return String(raw || "")
+    .slice(0, 1024)
+    .replace(/[^\s@<>()"',]+@[^\s@<>()"',]+\.[^\s@<>()"',]{2,}/gi, "[email]")
+    .replace(/(Bearer|Basic)\s+[A-Za-z0-9._+/=-]+/gi, "$1 [redacted]")
+    .replace(/(apikey|api_key|token|password|secret)["']?\s*([:=])\s*["']?[^&\s"',}]+["']?/gi, "$1$2[redacted]")
+    .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[jwt]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+}
+
+export function classifyGoTrueEmailError(res) {
+  const status = Number(res?.status || 0);
+  const rawCode = String(res?.data?.error_code || res?.data?.code || "").trim().toLowerCase().slice(0, 64);
+  const errorCode = rawCode || null;
+  const rawMsg = String(
+    res?.data?.msg ||
+    res?.data?.error_description ||
+    res?.data?.message ||
+    (typeof res?.data === "string" ? res.data : "")
+  );
+  const detail = sanitizeUpstreamMessage(rawMsg);
+  const waitMatch = rawMsg.match(/after\s+(\d+)\s*second/i);
+  const retryAfterSec = waitMatch ? Math.max(1, Math.min(3600, Number.parseInt(waitMatch[1], 10))) : 0;
+  const isRateLimited =
+    status === 429 ||
+    errorCode === "over_email_send_rate_limit" ||
+    Boolean(errorCode && errorCode.includes("rate_limit")) ||
+    /rate\s*limit|too many|only request this after \d+ second|security purposes/i.test(rawMsg);
+  const isAlreadyExists =
+    errorCode === "user_already_exists" ||
+    errorCode === "email_exists" ||
+    /already\s*(registered|exists)/i.test(rawMsg);
+  const isEmailInvalid =
+    ((status === 400 || status === 422) && errorCode === "email_address_invalid") ||
+    ((status === 400 || status === 422) && errorCode === "validation_failed" && /email/i.test(rawMsg)) ||
+    ((status === 400 || status === 422) && /unable to validate email|invalid.*email/i.test(rawMsg));
+  const isWeakPassword =
+    status === 422 &&
+    (errorCode === "weak_password" || /password/i.test(rawMsg));
+  const isClientError = isAlreadyExists || isRateLimited || isEmailInvalid || isWeakPassword;
+  const isEmailDeliveryFailure =
+    !isClientError &&
+    (status === 0 ||
+      status >= 500 ||
+      errorCode === "unexpected_failure" ||
+      errorCode === "upstream_timeout" ||
+      errorCode === "network_error" ||
+      errorCode === "email_address_not_authorized" ||
+      /error sending|smtp|535\b|badcredentials|confirmation email|recovery email|magic link/i.test(rawMsg));
+  return {
+    status,
+    errorCode,
+    detail,
+    retryAfterSec,
+    isRateLimited,
+    isAlreadyExists,
+    isEmailInvalid,
+    isWeakPassword,
+    isEmailDeliveryFailure
+  };
+}
+
 async function sendOtpEmailOrError(email, req) {
   const otpRes = await authSendEmailOtp(email);
   if (otpRes.ok) {
     return { ok: true };
   }
-  const errCode = String(otpRes.data?.error_code || "").toLowerCase();
-  const errMsg = String(otpRes.data?.msg || otpRes.data?.error_description || otpRes.data?.message || "");
-  const isRateLimited =
-    otpRes.status === 429 ||
-    errCode.includes("rate_limit") ||
-    /rate\s*limit|too many|wait.*seconds|security purposes/i.test(errMsg);
-  logServerEvent("warn", "mfa_otp_send_failed", { status: otpRes.status, rateLimited: isRateLimited }, req);
-  if (isRateLimited) {
+  const info = classifyGoTrueEmailError(otpRes);
+  logServerEvent(
+    "warn",
+    "mfa_otp_send_failed",
+    {
+      status: info.status,
+      errorCode: info.errorCode,
+      detail: info.detail,
+      rateLimited: info.isRateLimited,
+      deliveryFailed: info.isEmailDeliveryFailure
+    },
+    req
+  );
+  if (info.isRateLimited) {
+    const retryAfterSec = info.retryAfterSec || 60;
+    const waitUnit = info.retryAfterSec === 1 ? "second" : "seconds";
     return {
       ok: false,
       status: 429,
-      reason: "rate-limited",
-      error: "Verification email limit reached. Wait a minute and try again."
+      reason: info.retryAfterSec > 0 ? "cooldown" : "rate-limited",
+      retryAfterSec,
+      error:
+        info.retryAfterSec > 0
+          ? `Wait ${info.retryAfterSec} ${waitUnit} before requesting another verification code.`
+          : "Verification email limit reached. Wait a minute and try again."
     };
   }
   return {
     ok: false,
     status: 503,
-    reason: "otp-send-failed",
-    error: "Could not send a verification code right now. Try again shortly."
+    reason: "email-delivery-failed",
+    error: "We couldn't send the verification code email right now. Try again in a moment."
   };
 }
 
@@ -229,6 +305,7 @@ function sendRateLimitRejection(res, limit, busyMsg, limitMsg) {
     {
       ok: false,
       reason: "rate-limited",
+      retryAfterSec: limit.retryAfterSec,
       error: limit.status === 503 ? busyMsg : limitMsg
     },
     { "Retry-After": String(limit.retryAfterSec) }
@@ -238,11 +315,17 @@ function sendRateLimitRejection(res, limit, busyMsg, limitMsg) {
 async function startMfaEmailChallenge({ req, res, customerId, email, purpose, ip }) {
   const otpSend = await sendOtpEmailOrError(email, req);
   if (!otpSend.ok) {
-    sendJson(res, otpSend.status, {
+    const payload = {
       ok: false,
       reason: otpSend.reason,
       error: otpSend.error
-    });
+    };
+    const headers = {};
+    if (otpSend.retryAfterSec > 0) {
+      payload.retryAfterSec = otpSend.retryAfterSec;
+      headers["Retry-After"] = String(otpSend.retryAfterSec);
+    }
+    sendJson(res, otpSend.status, payload, headers);
     return null;
   }
 
@@ -466,6 +549,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         {
           ok: false,
           reason: "rate-limited",
+          retryAfterSec: limit.retryAfterSec,
           error:
             limit.status === 503
               ? "Sign-up service temporarily busy. Try again shortly."
@@ -530,22 +614,69 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
 
     if (!signUpRes.ok) {
       await enforceMinDelay(startedAt);
-      const code = String(signUpRes.data?.error_code || "").toLowerCase();
-      const msg = String(signUpRes.data?.msg || signUpRes.data?.error_description || signUpRes.data?.message || "");
-      if (code === "user_already_exists" || code === "email_exists" || /already\s*(registered|exists)/i.test(msg)) {
+      const info = classifyGoTrueEmailError(signUpRes);
+      logServerEvent(
+        "warn",
+        "customer_signup_failed",
+        {
+          status: info.status,
+          errorCode: info.errorCode,
+          detail: info.detail,
+          rateLimited: info.isRateLimited,
+          deliveryFailed: info.isEmailDeliveryFailure
+        },
+        req
+      );
+      if (info.isAlreadyExists) {
         return sendJson(res, 409, buildEmailExistsConflict(pre.data));
       }
-      if (signUpRes.status === 429 || code.includes("rate_limit")) {
-        return sendJson(res, 429, {
+      if (info.isRateLimited) {
+        const retryAfterSec = info.retryAfterSec || 60;
+        const waitUnit = info.retryAfterSec === 1 ? "second" : "seconds";
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            reason: "rate-limited",
+            retryAfterSec,
+            error:
+              info.retryAfterSec > 0
+                ? `Wait ${info.retryAfterSec} ${waitUnit} before trying again.`
+                : "Too many sign-up attempts. Wait a few minutes before trying again."
+          },
+          { "Retry-After": String(retryAfterSec) }
+        );
+      }
+      if (info.isEmailInvalid) {
+        return sendJson(res, 400, {
           ok: false,
-          reason: "rate-limited",
-          error: "Too many sign-up attempts. Wait a few minutes before retrying."
+          reason: "validation-error",
+          errors: { email: "Enter a valid email address." },
+          firstErrorField: "email",
+          error: "Enter a valid email address."
+        });
+      }
+      if (info.isWeakPassword) {
+        return sendJson(res, 400, {
+          ok: false,
+          reason: "validation-error",
+          errors: { password: "Choose a stronger password that meets all requirements." },
+          firstErrorField: "password",
+          error: "Choose a stronger password that meets all requirements."
+        });
+      }
+      if (info.isEmailDeliveryFailure) {
+        return sendJson(res, 503, {
+          ok: false,
+          reason: "email-delivery-failed",
+          error: "We couldn't send your verification email right now. Your details are valid, so please try again in a few minutes."
         });
       }
       return sendJson(res, 400, {
         ok: false,
         reason: "signup-failed",
-        error: "Could not create account. Check your details and try again."
+        error: "Could not create your account. Check your details and try again."
       });
     }
 
@@ -1112,11 +1243,17 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
 
     const otpSend = await sendOtpEmailOrError(chRes.data.email, req);
     if (!otpSend.ok) {
-      return sendJson(res, otpSend.status, {
+      const payload = {
         ok: false,
         reason: otpSend.reason,
         error: otpSend.error
-      });
+      };
+      const headers = {};
+      if (otpSend.retryAfterSec > 0) {
+        payload.retryAfterSec = otpSend.retryAfterSec;
+        headers["Retry-After"] = String(otpSend.retryAfterSec);
+      }
+      return sendJson(res, otpSend.status, payload, headers);
     }
 
     return sendJson(res, 200, {
@@ -1188,7 +1325,12 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       return sendJson(
         res,
         limit.status,
-        { ok: false, reason: "rate-limited", error: "Please wait before requesting another verification email." },
+        {
+          ok: false,
+          reason: "rate-limited",
+          retryAfterSec: limit.retryAfterSec,
+          error: "Please wait before requesting another verification email."
+        },
         { "Retry-After": String(limit.retryAfterSec) }
       );
     }
@@ -1201,11 +1343,26 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       p_server_secret: SESSION_SECRET,
       p_email: emailRes.value
     });
-    if (pre.ok && pre.data?.found && pre.data?.blocked !== "staff") {
-      await authResendVerification({
+    if (pre.ok && pre.data?.found && pre.data?.blocked !== "staff" && pre.data?.emailConfirmed === false) {
+      const resendRes = await authResendVerification({
         email: emailRes.value,
         emailRedirectTo: `${getTrustedOrigin(req)}/login?verified=1`
       });
+      if (!resendRes.ok) {
+        const info = classifyGoTrueEmailError(resendRes);
+        logServerEvent(
+          "warn",
+          "customer_resend_verification_failed",
+          {
+            status: info.status,
+            errorCode: info.errorCode,
+            detail: info.detail,
+            rateLimited: info.isRateLimited,
+            deliveryFailed: info.isEmailDeliveryFailure
+          },
+          req
+        );
+      }
     }
 
     await enforceMinDelay(startedAt);
@@ -1224,7 +1381,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       return sendJson(
         res,
         limit.status,
-        { ok: false, reason: "rate-limited", error: "Please wait before requesting another reset email." },
+        { ok: false, reason: "rate-limited", retryAfterSec: limit.retryAfterSec, error: "Please wait before requesting another reset email." },
         { "Retry-After": String(limit.retryAfterSec) }
       );
     }
@@ -1238,11 +1395,25 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       p_email: emailRes.value
     });
     if (pre.ok && pre.data?.found && pre.data?.blocked !== "staff") {
-      await authRecoverPassword({
+      const recRes = await authRecoverPassword({
         email: emailRes.value,
         redirectTo: `${getTrustedOrigin(req)}/login?mode=reset`
       });
-      if (pre.data.customerId && !pre.data.authOnly) {
+      if (!recRes.ok) {
+        const info = classifyGoTrueEmailError(recRes);
+        logServerEvent(
+          "warn",
+          "customer_password_reset_email_failed",
+          {
+            status: info.status,
+            errorCode: info.errorCode,
+            detail: info.detail,
+            rateLimited: info.isRateLimited,
+            deliveryFailed: info.isEmailDeliveryFailure
+          },
+          req
+        );
+      } else if (pre.data.customerId && !pre.data.authOnly) {
         await rpc("customer_record_audit", {
           p_server_secret: SESSION_SECRET,
           p_customer_id: pre.data.customerId,
