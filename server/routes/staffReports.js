@@ -25,8 +25,8 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
       ? `select=id,order_number,branch_id,order_type,payment_method,status,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,total_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=500`
       : "select=id,order_number,branch_id,order_type,payment_method,status,subtotal_php,delivery_fee_php,discount_type,discount_code,discount_amount_php,vat_included_php,total_php,created_at&order=created_at.desc&limit=500";
     const poQuery = branchParam
-      ? `select=id,po_number,branch_id,status,total_cost_php,created_at&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=200`
-      : "select=id,po_number,branch_id,status,total_cost_php,created_at&order=created_at.desc&limit=200";
+      ? `select=id,po_number,branch_id,status,payment_terms,total_cost_php,created_at,purchase_order_payments(status,amount_php,due_date,paid_at)&branch_id=eq.${encodeURIComponent(branchParam)}&order=created_at.desc&limit=200`
+      : "select=id,po_number,branch_id,status,payment_terms,total_cost_php,created_at,purchase_order_payments(status,amount_php,due_date,paid_at)&order=created_at.desc&limit=200";
     const invQuery = branchParam
       ? `select=branch_id,quantity_on_hand,ingredients(reorder_level)&branch_id=eq.${encodeURIComponent(branchParam)}`
       : "select=branch_id,quantity_on_hand,ingredients(reorder_level)";
@@ -90,6 +90,26 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
     }
 
     const pos = poRes.ok ? poRes.data || [] : [];
+    const todayManila = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila" }).format(new Date());
+    let unpaidPayablesPhp = 0;
+    let requestedPayablesPhp = 0;
+    let paidPoSpendPhp = 0;
+    let overduePayablesCount = 0;
+    for (const p of pos) {
+      const rawPay = p.purchase_order_payments;
+      const pay = Array.isArray(rawPay) ? rawPay[0] : rawPay;
+      if (!pay) continue;
+      const amt = Number(pay.amount_php ?? p.total_cost_php ?? 0);
+      if (pay.status === "unpaid") {
+        unpaidPayablesPhp += amt;
+        if (pay.due_date && String(pay.due_date) < todayManila) overduePayablesCount += 1;
+      } else if (pay.status === "payment_requested") {
+        requestedPayablesPhp += amt;
+        if (pay.due_date && String(pay.due_date) < todayManila) overduePayablesCount += 1;
+      } else if (pay.status === "paid") {
+        paidPoSpendPhp += amt;
+      }
+    }
     const poSummary = {
       totalCount: pos.length,
       approvedOrReceivedPhp: pos
@@ -97,7 +117,11 @@ export async function handleStaffReportRoutes(req, res, urlObj) {
         .reduce((s, p) => s + Number(p.total_cost_php || 0), 0),
       receivedPhp: pos
         .filter((p) => p.status === "received")
-        .reduce((s, p) => s + Number(p.total_cost_php || 0), 0)
+        .reduce((s, p) => s + Number(p.total_cost_php || 0), 0),
+      unpaidPayablesPhp,
+      requestedPayablesPhp,
+      paidPoSpendPhp,
+      overduePayablesCount
     };
 
     const lowStockCount = (invRes.ok ? invRes.data || [] : []).filter(

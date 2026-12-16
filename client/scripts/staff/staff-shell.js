@@ -143,7 +143,7 @@ function getModalFocusables(container) {
   ).filter((el) => el.offsetParent !== null || el === document.activeElement);
 }
 
-export function showStaffModal({ title, bodyNode, actions = [] }) {
+export function showStaffModal({ title, bodyNode, actions = [], dismissible = true }) {
   const prevFocus = document.activeElement;
   const titleId = `staff-modal-title-${++staffModalSeq}`;
 
@@ -184,7 +184,7 @@ export function showStaffModal({ title, bodyNode, actions = [] }) {
   const onKeyDown = (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
-      close();
+      if (dismissible) close();
       return;
     }
     if (e.key === "Tab") {
@@ -236,7 +236,7 @@ export function showStaffModal({ title, bodyNode, actions = [] }) {
   backdrop.addEventListener("pointerup", (e) => {
     const shouldClose = pointerDownOnBackdrop && e.target === backdrop;
     pointerDownOnBackdrop = false;
-    if (shouldClose) close();
+    if (shouldClose && dismissible) close();
   });
   backdrop.addEventListener("pointercancel", () => {
     pointerDownOnBackdrop = false;
@@ -255,14 +255,16 @@ export function showStaffModal({ title, bodyNode, actions = [] }) {
   return { close };
 }
 
-function openChangePasswordModal() {
+function openChangePasswordModal({ forced = false } = {}) {
   const wrap = document.createElement("div");
   wrap.style.display = "grid";
   wrap.style.gap = "12px";
 
   const hint = document.createElement("p");
   hint.className = "staff-muted";
-  hint.textContent = "Minimum 12 characters with uppercase, lowercase, number, and symbol. Cannot reuse your last 5 passwords.";
+  hint.textContent = forced
+    ? "Change your temporary password before using this workspace. Minimum 12 characters with uppercase, lowercase, number, and symbol."
+    : "Minimum 12 characters with uppercase, lowercase, number, and symbol. Cannot reuse your last 5 passwords.";
   wrap.appendChild(hint);
 
   const currField = document.createElement("div");
@@ -296,47 +298,66 @@ function openChangePasswordModal() {
   const statusBox = document.createElement("div");
   wrap.appendChild(statusBox);
 
-  showStaffModal({
-    title: "Change Password",
-    bodyNode: wrap,
-    actions: [
-      { label: "Cancel", className: "staff-btn staff-btn--secondary" },
-      {
-        label: "Update Password",
-        className: "staff-btn",
-        onClick: async () => {
-          statusBox.textContent = "";
-          if (!currInput.value) {
-            const alert = document.createElement("div");
-            alert.className = "staff-alert";
-            alert.textContent = "Enter your current password.";
-            statusBox.appendChild(alert);
-            return true;
-          }
-          const check = validatePasswordPolicy(input.value);
-          if (!check.valid) {
-            const alert = document.createElement("div");
-            alert.className = "staff-alert";
-            alert.textContent = check.error;
-            statusBox.appendChild(alert);
-            return true;
-          }
-          try {
-            const res = await changeStaffPassword(currInput.value, input.value);
-            if (res?.reauthRequired) {
-              window.location.href = "/staff/login";
-            }
-            return false;
-          } catch (err) {
-            const alert = document.createElement("div");
-            alert.className = "staff-alert";
-            alert.textContent = err.message;
-            statusBox.appendChild(alert);
-            return true;
-          }
+  const actions = [];
+  if (forced) {
+    actions.push({
+      label: "Sign out",
+      className: "staff-btn staff-btn--secondary",
+      onClick: async () => {
+        try {
+          await logoutStaff();
+        } finally {
+          window.location.href = "/staff/login";
         }
+        return true;
       }
-    ]
+    });
+  } else {
+    actions.push({ label: "Cancel", className: "staff-btn staff-btn--secondary" });
+  }
+  actions.push({
+    label: "Update Password",
+    className: "staff-btn",
+    onClick: async () => {
+      statusBox.textContent = "";
+      if (!currInput.value) {
+        const alert = document.createElement("div");
+        alert.className = "staff-alert";
+        alert.textContent = "Enter your current password.";
+        statusBox.appendChild(alert);
+        return true;
+      }
+      const check = validatePasswordPolicy(input.value);
+      if (!check.valid) {
+        const alert = document.createElement("div");
+        alert.className = "staff-alert";
+        alert.textContent = check.error;
+        statusBox.appendChild(alert);
+        return true;
+      }
+      try {
+        const res = await changeStaffPassword(currInput.value, input.value);
+        if (res?.reauthRequired) {
+          window.location.href = "/staff/login";
+        } else if (forced) {
+          window.location.reload();
+        }
+        return false;
+      } catch (err) {
+        const alert = document.createElement("div");
+        alert.className = "staff-alert";
+        alert.textContent = err.message;
+        statusBox.appendChild(alert);
+        return true;
+      }
+    }
+  });
+
+  showStaffModal({
+    title: forced ? "Password Change Required" : "Change Password",
+    bodyNode: wrap,
+    actions,
+    dismissible: !forced
   });
 }
 
@@ -401,7 +422,7 @@ export async function initStaffWorkspace(expectedRole) {
     const pwLbl = document.createElement("span");
     pwLbl.textContent = "Password";
     pwBtn.appendChild(pwLbl);
-    pwBtn.addEventListener("click", openChangePasswordModal);
+    pwBtn.addEventListener("click", () => openChangePasswordModal());
     actions.appendChild(pwBtn);
 
     const outBtn = document.createElement("button");
@@ -426,6 +447,11 @@ export async function initStaffWorkspace(expectedRole) {
     inner.appendChild(actions);
     bar.appendChild(inner);
     host.appendChild(bar);
+  }
+
+  if (me.user.mustChangePassword) {
+    openChangePasswordModal({ forced: true });
+    return null;
   }
 
   return me.user;

@@ -948,17 +948,20 @@ async function renderMenuTab(panel) {
 
   const branchItemRows = filteredItems.map((item) => {
     const bmi = bmiMap[item.id] || { is_available: true, is_sold_out: false, price_override_php: null };
+    const hasVariants = (variantsByItem[item.id] || []).length > 0;
     const availCb = el("input", { type: "checkbox", checked: Boolean(bmi.is_available) });
     const soldCb = el("input", { type: "checkbox", checked: Boolean(bmi.is_sold_out) });
-    const overrideInput = el("input", {
-      className: "staff-input",
-      type: "number",
-      min: "0",
-      step: "1",
-      placeholder: "Base price",
-      style: { inlineSize: "120px", minBlockSize: "38px", paddingInline: "10px" },
-      value: bmi.price_override_php !== null && bmi.price_override_php !== undefined ? String(bmi.price_override_php) : ""
-    });
+    const overrideInput = hasVariants
+      ? null
+      : el("input", {
+          className: "staff-input",
+          type: "number",
+          min: "0",
+          step: "1",
+          placeholder: "Base price",
+          style: { inlineSize: "120px", minBlockSize: "38px", paddingInline: "10px" },
+          value: bmi.price_override_php !== null && bmi.price_override_php !== undefined ? String(bmi.price_override_php) : ""
+        });
 
     const saveBtn = el("button", {
       type: "button",
@@ -968,13 +971,16 @@ async function renderMenuTab(panel) {
       onClick: async () => {
         saveBtn.disabled = true;
         try {
-          await staffApi.updateBranchItem({
+          const payload = {
             branchId: state.menuSelectedBranch,
             menuItemId: item.id,
             is_available: availCb.checked,
-            is_sold_out: soldCb.checked,
-            price_override_php: overrideInput.value.trim() === "" ? null : Number.parseInt(overrideInput.value, 10)
-          });
+            is_sold_out: soldCb.checked
+          };
+          if (!hasVariants && overrideInput) {
+            payload.price_override_php = overrideInput.value.trim() === "" ? null : Number.parseInt(overrideInput.value, 10);
+          }
+          await staffApi.updateBranchItem(payload);
           showBanner(`Updated ${item.name} for ${branchNameById(state.menuSelectedBranch)}.`, true);
           await loadActiveTab();
         } catch (err) {
@@ -997,7 +1003,7 @@ async function renderMenuTab(panel) {
       el("span", { className: "staff-mono", textContent: baseDisplay }),
       el("label", { style: { display: "inline-flex", gap: "6px", alignItems: "center", fontWeight: "700" } }, [availCb, "Available"]),
       el("label", { style: { display: "inline-flex", gap: "6px", alignItems: "center", fontWeight: "700" } }, [soldCb, "Sold Out"]),
-      overrideInput,
+      hasVariants ? el("span", { className: "staff-muted", textContent: "Priced by variant" }) : overrideInput,
       saveBtn
     ];
   });
@@ -1597,14 +1603,90 @@ async function renderOrdersTab(panel) {
 }
 
 async function renderLogsTab(panel) {
-  const [priceRes, auditRes, branchesRes] = await Promise.all([
+  const [priceRes, auditRes, branchesRes, backupRes] = await Promise.all([
     staffApi.getPriceLogs(),
     staffApi.getAuditLogs(),
-    staffApi.getBranches()
+    staffApi.getBranches(),
+    staffApi.getBackupRuns().catch(() => ({ runs: [], policy: null }))
   ]);
   state.branches = branchesRes.branches || [];
   const priceLogs = priceRes.logs || [];
   const auditLogs = auditRes.logs || [];
+  const backupRuns = backupRes.runs || [];
+  const backupPolicy = backupRes.policy || {};
+
+  const latestVerified = backupRuns.find((r) => r.restore_verified);
+  const latestRun = backupRuns.find((r) => r.status !== "failed") || backupRuns[0] || null;
+  const backupSummaryGrid = el("div", { className: "staff-kpi-grid" }, [
+    el("div", { className: "staff-kpi" }, [
+      el("span", { className: "staff-kpi__label", textContent: "Latest Encrypted Backup" }),
+      el("span", {
+        className: "staff-kpi__value",
+        style: { fontSize: "1rem" },
+        textContent: latestRun ? `${String(latestRun.backup_type || "full").toUpperCase()} · ${latestRun.total_rows} rows` : "None recorded"
+      })
+    ]),
+    el("div", { className: "staff-kpi" }, [
+      el("span", { className: "staff-kpi__label", textContent: "Last Verified Restore Drill" }),
+      el("span", {
+        className: "staff-kpi__value",
+        style: { fontSize: "1rem" },
+        textContent: latestVerified ? `${latestVerified.restore_verified_rows ?? latestVerified.total_rows} rows verified` : "Pending drill"
+      })
+    ]),
+    el("div", { className: "staff-kpi" }, [
+      el("span", { className: "staff-kpi__label", textContent: "RPO / RTO Target" }),
+      el("span", {
+        className: "staff-kpi__value",
+        style: { fontSize: "1rem" },
+        textContent: "24h RPO · <30m RTO"
+      })
+    ])
+  ]);
+
+  const backupRows = backupRuns.map((run) => [
+    formatTimestamp(run.created_at),
+    el("span", { className: "staff-chip", textContent: String(run.backup_type || "").toUpperCase() }),
+    el("span", { className: "staff-mono", textContent: `${run.table_count} tables / ${run.total_rows} rows` }),
+    el("span", { className: "staff-mono", textContent: String(run.bundle_sha256 || "").slice(0, 14) }),
+    el("span", { className: "staff-mono", style: { whiteSpace: "nowrap" }, textContent: run.encryption_alg || "aes-256-gcm" }),
+    run.status === "failed"
+      ? el("span", { className: "staff-chip staff-chip--danger", style: { whiteSpace: "nowrap" }, textContent: "Failed" })
+      : run.restore_verified
+        ? el("span", { className: "staff-chip staff-chip--success", style: { whiteSpace: "nowrap" }, textContent: `Verified (${run.restore_verified_rows ?? run.total_rows} rows)` })
+        : el("span", { className: "staff-chip staff-chip--gold", style: { whiteSpace: "nowrap" }, textContent: "Snapshot Only" }),
+    el("span", { className: "staff-muted", textContent: run.notes || "—" })
+  ]);
+
+  const backupCard = el("section", { className: "staff-card" }, [
+    el("div", { className: "staff-card__head" }, [
+      el("div", {}, [
+        el("h2", { className: "staff-card__title", textContent: "Backup & Recovery Status (Read-Only)" }),
+        el("p", {
+          className: "staff-muted",
+          textContent: `${backupPolicy.schedule || "Daily incremental and weekly full encrypted backups"}. ${backupPolicy.retention || "14 daily incrementals and 8 weekly full snapshots"}.`
+        })
+      ]),
+      el("button", {
+        type: "button",
+        className: "staff-btn staff-btn--secondary",
+        textContent: "Refresh",
+        onClick: () => loadActiveTab()
+      })
+    ]),
+    backupSummaryGrid,
+    el("div", { className: "staff-alert staff-alert--ok", style: { marginBlockEnd: "14px" } }, [
+      el("span", {
+        textContent:
+          "Backups are encrypted with AES-256-GCM and kept in an operator vault outside the web server and Supabase. Restores run only from the operator CLI with the offline encryption key so a compromised browser session cannot wipe or overwrite production data."
+      })
+    ]),
+    buildTable(
+      ["Timestamp", "Type", "Coverage", "SHA-256 Prefix", "Cipher", "Restore Drill", "Notes"],
+      backupRows,
+      "No encrypted backup runs recorded yet."
+    )
+  ]);
 
   const priceRows = priceLogs.map((p) => [
     formatTimestamp(p.created_at),
@@ -1630,13 +1712,7 @@ async function renderLogsTab(panel) {
       el("div", {}, [
         el("h2", { className: "staff-card__title", textContent: "Price Change Audit Log" }),
         el("p", { className: "staff-muted", textContent: `Showing latest ${priceLogs.length} automated price change entries.` })
-      ]),
-      el("button", {
-        type: "button",
-        className: "staff-btn staff-btn--secondary",
-        textContent: "Refresh",
-        onClick: () => loadActiveTab()
-      })
+      ])
     ]),
     buildTable(["Timestamp", "Menu Item", "Variant", "Scope", "Old Price", "New Price", "Reason"], priceRows, "No price changes logged yet.")
   ]);
@@ -1651,6 +1727,7 @@ async function renderLogsTab(panel) {
     buildTable(["Timestamp", "Event", "Actor Role", "Branch", "Entity", "Details"], auditRows, "No audit events recorded yet.")
   ]);
 
+  panel.appendChild(backupCard);
   panel.appendChild(priceCard);
   panel.appendChild(auditCard);
 }

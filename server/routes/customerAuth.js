@@ -25,11 +25,13 @@ import {
   clearCustomerSessionCookie,
   clearMfaChallengeCookie,
   clearMfaPendingTokensCookie,
+  clearOAuthStateCookie,
   clearRecoveryCookie,
   getActiveCustomerSession,
   issueCustomerSession,
   readMfaChallengeCookie,
   readMfaPendingTokensCookie,
+  readOAuthStateCookie,
   readRecoveryCookie,
   requireCustomer
 } from "../middleware/customerAuth.js";
@@ -1470,11 +1472,29 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     let expiresIn = Number(body.expiresIn) || 3600;
     const tokenHash = typeof body.tokenHash === "string" ? body.tokenHash.trim() : "";
     const type = typeof body.type === "string" ? body.type.trim().toLowerCase() : "signup";
+    const suppliedOAuthState = typeof body.oauthState === "string" ? body.oauthState.trim() : "";
+    const cookieOAuthState = readOAuthStateCookie(req);
+    const hasValidOAuthState = () => {
+      if (cookieOAuthState.length < 16 || suppliedOAuthState.length < 16) return false;
+      const a = Buffer.from(cookieOAuthState, "utf8");
+      const b = Buffer.from(suppliedOAuthState, "utf8");
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    };
+    const clearOAuthHeaders = () => (cookieOAuthState ? { "Set-Cookie": clearOAuthStateCookie(req) } : {});
+
+    if (type === "oauth" && !hasValidOAuthState()) {
+      return sendJson(
+        res,
+        403,
+        { ok: false, error: "Your sign-in session expired. Start sign-in again." },
+        { "Set-Cookie": clearOAuthStateCookie(req) }
+      );
+    }
 
     if (!accessToken && tokenHash) {
       const verified = await authVerifyOtp({ tokenHash, type });
       if (!verified.ok || !verified.data?.access_token) {
-        return sendJson(res, 400, { ok: false, error: "This verification link is invalid or has expired." });
+        return sendJson(res, 400, { ok: false, error: "This verification link is invalid or has expired." }, clearOAuthHeaders());
       }
       accessToken = verified.data.access_token;
       refreshToken = verified.data.refresh_token || "";
@@ -1482,21 +1502,32 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     }
 
     if (!accessToken) {
-      return sendJson(res, 400, { ok: false, error: "Missing verification token." });
+      return sendJson(res, 400, { ok: false, error: "Missing verification token." }, clearOAuthHeaders());
     }
 
     const userRes = await authGetUser(accessToken);
     if (!userRes.ok || !userRes.data?.id || !userRes.data?.email) {
-      return sendJson(res, 401, { ok: false, error: "This verification link is invalid or has expired." });
+      return sendJson(res, 401, { ok: false, error: "This verification link is invalid or has expired." }, clearOAuthHeaders());
     }
 
     const user = userRes.data;
+    const authProvider = String(user.app_metadata?.provider || "email").toLowerCase();
+    const isOAuthFlow = type === "oauth" || (authProvider !== "email" && type !== "recovery");
+    if (isOAuthFlow && !hasValidOAuthState()) {
+      return sendJson(
+        res,
+        403,
+        { ok: false, error: "Your sign-in session expired. Start sign-in again." },
+        { "Set-Cookie": clearOAuthStateCookie(req) }
+      );
+    }
+
     const pre = await rpc("customer_auth_precheck", {
       p_server_secret: SESSION_SECRET,
       p_email: user.email
     });
     if (!pre.ok || pre.data?.blocked === "staff" || pre.data?.reason === "deactivated" || pre.data?.reason === "locked") {
-      return sendJson(res, 403, { ok: false, error: "This account cannot be used for customer sign-in." });
+      return sendJson(res, 403, { ok: false, error: "This account cannot be used for customer sign-in." }, clearOAuthHeaders());
     }
 
     const ip = getClientIp(req);
@@ -1520,7 +1551,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
         p_user_agent: userAgent
       });
       if (!reg.ok || !reg.data?.ok) {
-        return sendJson(res, 502, { ok: false, error: "Could not initialize customer profile." });
+        return sendJson(res, 502, { ok: false, error: "Could not initialize customer profile." }, clearOAuthHeaders());
       }
     }
 
@@ -1538,18 +1569,23 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
     }
 
     if (pre.data?.twoFactorEnabled === true) {
-      return sendJson(res, 403, {
-        ok: false,
-        reason: "mfa-required",
-        error: "Two-factor verification must be completed through the sign-in form."
-      });
+      return sendJson(
+        res,
+        403,
+        {
+          ok: false,
+          reason: "mfa-required",
+          error: "Two-factor verification must be completed through the sign-in form."
+        },
+        clearOAuthHeaders()
+      );
     }
 
     await rpc("customer_record_audit", {
       p_server_secret: SESSION_SECRET,
       p_customer_id: user.id,
       p_event_type: "email_verified",
-      p_details: { type },
+      p_details: { type: isOAuthFlow ? "oauth" : type },
       p_ip: ip
     });
 
@@ -1562,7 +1598,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       userAgent
     });
     if (!issued.ok) {
-      return sendJson(res, 502, { ok: false, error: issued.error });
+      return sendJson(res, 502, { ok: false, error: issued.error }, clearOAuthHeaders());
     }
 
     const customer = await fetchHydratedCustomer({
@@ -1574,16 +1610,20 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       twoFactorEnabled: Boolean(pre.data?.twoFactorEnabled)
     });
 
+    const cookiesToSet = isOAuthFlow || cookieOAuthState
+      ? [issued.cookieHeader, clearOAuthStateCookie(req)]
+      : issued.cookieHeader;
+
     return sendJson(
       res,
       200,
       {
         ok: true,
-        mode: type || "signup",
+        mode: isOAuthFlow ? "oauth" : (type || "signup"),
         csrfToken: issued.csrfToken,
         customer
       },
-      { "Set-Cookie": issued.cookieHeader }
+      { "Set-Cookie": cookiesToSet }
     );
   }
 
@@ -2052,7 +2092,7 @@ export async function handleCustomerAuthRoutes(req, res, urlObj) {
       return sendJson(res, 404, { ok: false, error: "This sign-in provider is not currently enabled." });
     }
     const state = generateRandomToken(24);
-    const redirectTo = `${getTrustedOrigin(req)}/login?mode=oauth`;
+    const redirectTo = `${getTrustedOrigin(req)}/login?mode=oauth&oauth_state=${encodeURIComponent(state)}`;
     const target = `${SUPABASE_URL}/auth/v1/authorize?provider=${encodeURIComponent(provider)}&redirect_to=${encodeURIComponent(redirectTo)}`;
     applySecurityHeaders(res, { isHtml: false, req });
     res.statusCode = 302;

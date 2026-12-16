@@ -25,6 +25,107 @@ const PO_STATUS_META = {
   cancelled: { label: "Cancelled", chipClass: "staff-chip staff-chip--danger" }
 };
 
+const PAYMENT_TERMS_LABELS = {
+  cod: "COD",
+  net_7: "Net 7",
+  net_15: "Net 15",
+  net_30: "Net 30"
+};
+
+function getPoPayment(po) {
+  if (po?.payment && typeof po.payment === "object") return po.payment;
+  const raw = po?.purchase_order_payments;
+  if (Array.isArray(raw)) return raw[0] || null;
+  if (raw && typeof raw === "object") return raw;
+  return null;
+}
+
+function getTodayManilaIso() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila" }).format(new Date());
+}
+
+function buildPaymentCell(po) {
+  const pay = getPoPayment(po);
+  if (!pay) {
+    return el("span", { className: "staff-muted", textContent: po.status === "cancelled" ? "—" : "Pending receipt" });
+  }
+  const today = getTodayManilaIso();
+  const isOverdue = (pay.status === "unpaid" || pay.status === "payment_requested") && pay.due_date && String(pay.due_date) < today;
+  const chip =
+    pay.status === "paid"
+      ? el("span", { className: "staff-chip staff-chip--success", textContent: "Paid" })
+      : pay.status === "voided"
+        ? el("span", { className: "staff-chip staff-chip--danger", textContent: "Voided" })
+        : isOverdue
+          ? el("span", { className: "staff-chip staff-chip--danger", textContent: "Overdue" })
+          : pay.status === "payment_requested"
+            ? el("span", { className: "staff-chip staff-chip--flame", textContent: "Requested" })
+            : el("span", { className: "staff-chip staff-chip--gold", textContent: "Unpaid" });
+  const subText = pay.status === "paid"
+    ? (pay.payment_reference ? `Ref ${pay.payment_reference}` : "Settled")
+    : pay.status === "voided"
+      ? "Voided"
+      : (pay.due_date ? `Due ${pay.due_date}` : "");
+  return el("div", { style: { display: "grid", gap: "4px" } }, [
+    chip,
+    subText ? el("span", { className: "staff-mono staff-muted", style: { fontSize: "0.75rem" }, textContent: subText }) : null
+  ]);
+}
+
+function openRequestPaymentModal(po) {
+  const body = el("div", { style: { display: "grid", gap: "12px" } });
+  const invoiceInput = el("input", {
+    type: "text",
+    className: "staff-input",
+    maxlength: "80",
+    placeholder: "Supplier invoice or DR number (optional)"
+  });
+  const notesInput = el("input", {
+    type: "text",
+    className: "staff-input",
+    maxlength: "240",
+    placeholder: "Payment note for Accounting (optional)"
+  });
+  const errHost = el("div");
+
+  body.appendChild(
+    el("p", {
+      className: "staff-muted",
+      textContent: `Send a payment request to Accounting for ${po.po_number} (${formatMoneyPrecise(po.total_cost_php)}).`
+    })
+  );
+  body.appendChild(el("div", { className: "staff-field" }, [el("label", { textContent: "Supplier Invoice #" }), invoiceInput]));
+  body.appendChild(el("div", { className: "staff-field" }, [el("label", { textContent: "Notes" }), notesInput]));
+  body.appendChild(errHost);
+
+  showStaffModal({
+    title: `Request Payment — ${po.po_number}`,
+    bodyNode: body,
+    actions: [
+      { label: "Cancel", className: "staff-btn staff-btn--secondary" },
+      {
+        label: "Send to Accounting",
+        className: "staff-btn staff-btn--accent",
+        onClick: async () => {
+          errHost.textContent = "";
+          try {
+            await staffApi.requestPoPayment(po.id, {
+              invoiceNumber: invoiceInput.value.trim(),
+              notes: notesInput.value.trim()
+            });
+            setBanner(`Payment request sent to Accounting for ${po.po_number}.`, "ok");
+            await loadAllData(false);
+            return false;
+          } catch (err) {
+            errHost.appendChild(el("div", { className: "staff-alert", textContent: err.message || "Could not send payment request." }));
+            return true;
+          }
+        }
+      }
+    ]
+  });
+}
+
 const DEFAULT_BRANCHES = [
   { id: "tunasan", name: "Tunasan Branch", short_name: "Tunasan" },
   { id: "binan", name: "Biñan Branch", short_name: "Biñan" }
@@ -44,6 +145,7 @@ const state = {
   draftPo: {
     branchId: "tunasan",
     supplierId: "",
+    paymentTerms: "net_15",
     notes: "",
     approveImmediately: false,
     lines: []
@@ -236,9 +338,12 @@ function draftPoForBranch(branchId, focusRow = null) {
     });
   }
 
+  const chosenSupplierId = state.draftPo.supplierId || activeSupplier?.id || "";
+  const chosenSupplier = state.suppliers.find((s) => s.id === chosenSupplierId) || activeSupplier;
   state.draftPo = {
     branchId,
-    supplierId: state.draftPo.supplierId || activeSupplier?.id || "",
+    supplierId: chosenSupplierId,
+    paymentTerms: chosenSupplier?.default_payment_terms || state.draftPo.paymentTerms || "net_15",
     notes: focusRow
       ? `Low-stock replenishment for ${focusRow.ingredients?.name || focusRow.ingredient_id}`
       : `Low-stock replenishment for ${getBranchName(branchId)}`,
@@ -569,17 +674,43 @@ function renderPurchaseOrdersTab() {
             })
         })
       );
+    } else if (po.status === "received") {
+      const pay = getPoPayment(po);
+      if (pay && pay.status === "unpaid") {
+        actionsWrap.appendChild(
+          el("button", {
+            type: "button",
+            className: "staff-btn staff-btn--secondary",
+            style: { minBlockSize: "36px", paddingInline: "12px", fontSize: "0.8rem" },
+            textContent: "Request Payment",
+            onClick: () => openRequestPaymentModal(po)
+          })
+        );
+      } else {
+        const doneText =
+          pay?.status === "paid"
+            ? "Settled"
+            : pay?.status === "payment_requested"
+              ? "Sent"
+              : pay?.status === "voided"
+                ? "Voided"
+                : "—";
+        actionsWrap.appendChild(el("span", { className: "staff-muted", textContent: doneText }));
+      }
     } else {
-      actionsWrap.appendChild(el("span", { className: "staff-muted", textContent: "-" }));
+      actionsWrap.appendChild(el("span", { className: "staff-muted", textContent: "—" }));
     }
 
+    const termsLabel = PAYMENT_TERMS_LABELS[po.payment_terms || "net_15"] || po.payment_terms || "Net 15";
     return el("tr", {}, [
-      el("td", { className: "staff-mono", style: { fontWeight: "800" }, textContent: po.po_number }),
+      el("td", { className: "staff-mono", style: { fontWeight: "800", whiteSpace: "nowrap" }, textContent: po.po_number }),
       el("td", { textContent: po.branches?.name || getBranchName(po.branch_id) }),
       el("td", { textContent: po.suppliers?.name || po.supplier_id }),
       el("td", {}, [buildPoItemsNode(po)]),
-      el("td", { className: "staff-mono", style: { fontWeight: "700" }, textContent: formatMoneyPrecise(po.total_cost_php) }),
+      el("td", { className: "staff-mono", style: { fontWeight: "700", whiteSpace: "nowrap" }, textContent: formatMoneyPrecise(po.total_cost_php) }),
+      el("td", { className: "staff-mono", style: { whiteSpace: "nowrap" }, textContent: termsLabel }),
       el("td", {}, [el("span", { className: statusMeta.chipClass, textContent: statusMeta.label })]),
+      el("td", {}, [buildPaymentCell(po)]),
       el("td", { className: "staff-mono", textContent: formatTimestamp(po.created_at) }),
       el("td", {}, [actionsWrap])
     ]);
@@ -587,7 +718,7 @@ function renderPurchaseOrdersTab() {
 
   listCard.appendChild(
     buildTable(
-      ["PO #", "Branch", "Supplier", "Line Items", "Total Cost", "Status", "Created", "Actions"],
+      ["PO #", "Branch", "Supplier", "Line Items", "Total Cost", "Terms", "PO Status", "Payable", "Created", "Actions"],
       poRows,
       "No purchase orders match the selected filters."
     )
@@ -638,6 +769,20 @@ function renderPurchaseOrdersTab() {
   const supplierPool = activeSuppliers.length ? activeSuppliers : state.suppliers;
   if (!state.draftPo.supplierId && supplierPool.length) {
     state.draftPo.supplierId = supplierPool[0].id;
+    state.draftPo.paymentTerms = supplierPool[0].default_payment_terms || "net_15";
+  }
+
+  const termsSelect = el("select", {
+    id: "po-payment-terms",
+    className: "staff-select",
+    onChange: (ev) => {
+      state.draftPo.paymentTerms = ev.target.value;
+    }
+  });
+  for (const [val, lbl] of Object.entries(PAYMENT_TERMS_LABELS)) {
+    const opt = el("option", { value: val, textContent: lbl });
+    if ((state.draftPo.paymentTerms || "net_15") === val) opt.selected = true;
+    termsSelect.appendChild(opt);
   }
 
   const supplierSelect = el("select", {
@@ -646,6 +791,11 @@ function renderPurchaseOrdersTab() {
     required: "true",
     onChange: (ev) => {
       state.draftPo.supplierId = ev.target.value;
+      const picked = state.suppliers.find((s) => s.id === state.draftPo.supplierId);
+      if (picked?.default_payment_terms) {
+        state.draftPo.paymentTerms = picked.default_payment_terms;
+        termsSelect.value = picked.default_payment_terms;
+      }
     }
   });
   if (!supplierPool.length) {
@@ -681,6 +831,10 @@ function renderPurchaseOrdersTab() {
     el("div", { className: "staff-field" }, [
       el("label", { for: "po-supplier", textContent: "Supplier" }),
       supplierSelect
+    ]),
+    el("div", { className: "staff-field" }, [
+      el("label", { for: "po-payment-terms", textContent: "Payment Terms" }),
+      termsSelect
     ]),
     el("div", { className: "staff-field" }, [
       el("label", { for: "po-notes", textContent: "Notes" }),
@@ -921,18 +1075,22 @@ function renderPurchaseOrdersTab() {
       const res = await staffApi.createPurchaseOrder({
         branchId,
         supplierId,
+        paymentTerms: termsSelect.value,
         notes,
         approveImmediately: approveCheck.checked,
         items
       });
       const poNum = res.purchaseOrder?.po_number || "PO";
+      const createdStatus = res.purchaseOrder?.status === "approved" ? "Approved" : "Submitted";
+      const termsTxt = PAYMENT_TERMS_LABELS[res.purchaseOrder?.paymentTerms || termsSelect.value] || "Net 15";
       setBanner(
-        `Purchase order ${poNum} created for ${getBranchName(branchId)} (${approveCheck.checked ? "Approved" : "Submitted"}).`,
+        `Purchase order ${poNum} created for ${getBranchName(branchId)} (${createdStatus}, ${termsTxt}).`,
         "ok"
       );
       state.draftPo = {
         branchId,
         supplierId,
+        paymentTerms: termsSelect.value || "net_15",
         notes: "",
         approveImmediately: false,
         lines: catalog.length
@@ -1003,11 +1161,13 @@ function renderSuppliersTab() {
       }
     });
 
+    const supTermsLabel = PAYMENT_TERMS_LABELS[sup.default_payment_terms || "net_15"] || "Net 15";
     return el("tr", {}, [
       el("td", { style: { fontWeight: "700" }, textContent: sup.name }),
       el("td", { textContent: sup.contact_person || "-" }),
       el("td", { className: "staff-mono", textContent: sup.phone || "-" }),
       el("td", { className: "staff-mono", textContent: sup.email || "-" }),
+      el("td", { className: "staff-mono", textContent: supTermsLabel }),
       el("td", { className: "staff-muted", textContent: sup.address || "-" }),
       el("td", {}, [statusChip]),
       el("td", {}, [toggleBtn])
@@ -1016,7 +1176,7 @@ function renderSuppliersTab() {
 
   listCard.appendChild(
     buildTable(
-      ["Supplier Name", "Contact Person", "Phone", "Email", "Address", "Status", "Action"],
+      ["Supplier Name", "Contact Person", "Phone", "Email", "Default Terms", "Address", "Status", "Action"],
       supRows,
       "No suppliers registered yet."
     )
@@ -1039,12 +1199,19 @@ function renderSuppliersTab() {
   const phoneInput = el("input", { id: "sup-phone", type: "tel", className: "staff-input", required: "true", maxlength: "40" });
   const emailInput = el("input", { id: "sup-email", type: "email", className: "staff-input", required: "true", maxlength: "120" });
   const addressInput = el("input", { id: "sup-address", type: "text", className: "staff-input", required: "true", maxlength: "240" });
+  const supTermsSelect = el("select", { id: "sup-terms", className: "staff-select" });
+  for (const [val, lbl] of Object.entries(PAYMENT_TERMS_LABELS)) {
+    const opt = el("option", { value: val, textContent: lbl });
+    if (val === "net_15") opt.selected = true;
+    supTermsSelect.appendChild(opt);
+  }
 
   const grid = el("div", { className: "staff-form-grid" }, [
     el("div", { className: "staff-field" }, [el("label", { for: "sup-name", textContent: "Supplier Name" }), nameInput]),
     el("div", { className: "staff-field" }, [el("label", { for: "sup-contact", textContent: "Contact Person" }), contactInput]),
     el("div", { className: "staff-field" }, [el("label", { for: "sup-phone", textContent: "Phone" }), phoneInput]),
     el("div", { className: "staff-field" }, [el("label", { for: "sup-email", textContent: "Email" }), emailInput]),
+    el("div", { className: "staff-field" }, [el("label", { for: "sup-terms", textContent: "Default Payment Terms" }), supTermsSelect]),
     el("div", { className: "staff-field", style: { gridColumn: "1 / -1" } }, [el("label", { for: "sup-address", textContent: "Business Address" }), addressInput])
   ]);
   form.appendChild(grid);
@@ -1063,7 +1230,8 @@ function renderSuppliersTab() {
       contact_person: contactInput.value.trim(),
       phone: phoneInput.value.trim(),
       email: emailInput.value.trim(),
-      address: addressInput.value.trim()
+      address: addressInput.value.trim(),
+      default_payment_terms: supTermsSelect.value
     };
 
     if (payload.name.length < 2) {

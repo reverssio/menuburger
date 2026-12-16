@@ -423,7 +423,7 @@ async function renderApprovalsTab(panel) {
 
   const stockRows = stock.map((row) => {
     const ing = row.ingredients || {};
-    const reorder = row.reorder_level ?? ing.reorder_level ?? 0;
+    const reorder = ing.reorder_level ?? row.reorder_level ?? 0;
     const low = Boolean(row.isLowStock);
     return {
       rowClass: low ? "is-low-stock" : "",

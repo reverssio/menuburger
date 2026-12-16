@@ -88,6 +88,10 @@ export function readOAuthStateCookie(req) {
   return cookies[HOST_OAUTH_STATE_COOKIE_NAME] || cookies[OAUTH_STATE_COOKIE_NAME] || "";
 }
 
+export function clearOAuthStateCookie(req) {
+  return buildOAuthStateCookie(req, "", 0);
+}
+
 export function buildMfaChallengeCookie(req, rawToken, maxAgeSec = EMAIL_OTP_TTL_SECONDS) {
   const isHttps = isRequestHttps(req);
   const name = isHttps ? HOST_MFA_CHALLENGE_COOKIE_NAME : MFA_CHALLENGE_COOKIE_NAME;

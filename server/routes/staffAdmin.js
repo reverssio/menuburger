@@ -149,5 +149,24 @@ export async function handleStaffAdminRoutes(req, res, urlObj) {
     return sendJson(res, 200, { ok: true, logs: resData.data || [] });
   }
 
+  if (method === "GET" && pathname === "/api/staff/admin/backup-runs") {
+    const auth = await requireStaff(req, { roles: ["administrator", "accountant"] });
+    if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+    const resData = await select("backup_runs", "select=*&order=created_at.desc&limit=30", auth.token);
+    if (!resData.ok) return sendJson(res, 502, { ok: false, error: "Unable to load backup history." });
+    return sendJson(res, 200, {
+      ok: true,
+      runs: resData.data || [],
+      policy: {
+        schedule: "Daily incremental and weekly full encrypted backups",
+        retention: "14 daily incrementals and 8 weekly full snapshots",
+        encryption: "AES-256-GCM with HKDF-HMAC-SHA256 verification",
+        rpoTarget: "Up to 24 hours (daily incremental)",
+        rtoTarget: "Under 30 minutes (operator CLI restore)"
+      }
+    });
+  }
+
   return false;
 }

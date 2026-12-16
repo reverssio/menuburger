@@ -202,7 +202,7 @@ export async function handleAuthRoutes(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/auth/logout") {
-    const auth = await requireStaff(req, { requireCsrf: true });
+    const auth = await requireStaff(req, { requireCsrf: true, allowPendingPasswordChange: true });
     if (!auth.ok) {
       return sendJson(res, auth.status, { ok: false, error: auth.error });
     }
@@ -218,7 +218,7 @@ export async function handleAuthRoutes(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/auth/logout-all") {
-    const auth = await requireStaff(req, { requireCsrf: true });
+    const auth = await requireStaff(req, { requireCsrf: true, allowPendingPasswordChange: true });
     if (!auth.ok) {
       return sendJson(res, auth.status, { ok: false, error: auth.error });
     }
@@ -234,7 +234,7 @@ export async function handleAuthRoutes(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/auth/change-password") {
-    const auth = await requireStaff(req, { requireCsrf: true });
+    const auth = await requireStaff(req, { requireCsrf: true, allowPendingPasswordChange: true });
     if (!auth.ok) {
       return sendJson(res, auth.status, { ok: false, error: auth.error });
     }

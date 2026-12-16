@@ -91,7 +91,9 @@ function normalizeOrder(raw) {
             ? it.excludedOptions
             : [],
         specialRequest: it.specialRequest ?? it.note ?? "",
-        qty: Math.max(1, Number(it.qty ?? it.quantity ?? 1) || 1)
+        qty: Math.max(1, Number(it.qty ?? it.quantity ?? 1) || 1),
+        unitPricePhp: Number(it.unitPricePhp ?? it.unit_price_php ?? 0) || 0,
+        lineTotalPhp: Number(it.lineTotalPhp ?? it.line_total_php ?? 0) || 0
       }))
     : [];
 
@@ -561,10 +563,12 @@ registerPageController("orders", {
           const li = document.createElement("li");
           li.className = "po-order-card__peek-item";
           const nameSpan = document.createElement("span");
-          nameSpan.textContent = `${Number(it.quantity) || 1}x ${it.name}`;
+          const variantText = it.variantLabel ? ` (${it.variantLabel})` : "";
+          nameSpan.textContent = `${it.qty}× ${it.productName}${variantText}`;
           const amtSpan = document.createElement("span");
           amtSpan.className = "po-order-card__peek-amt";
-          amtSpan.textContent = formatPeso(it.lineTotalPhp || (Number(it.unitPricePhp) || 0) * (Number(it.quantity) || 1));
+          const lineAmt = it.lineTotalPhp || it.unitPricePhp * it.qty;
+          amtSpan.textContent = lineAmt > 0 ? formatPeso(lineAmt) : "—";
           li.appendChild(nameSpan);
           li.appendChild(amtSpan);
           peekList.appendChild(li);

@@ -1489,7 +1489,8 @@ async function mountAuthPage(container) {
           refreshToken,
           expiresIn: Number(expiresIn) || 3600,
           tokenHash,
-          type: hashType || (params.get("mode") === "reset" ? "recovery" : "signup")
+          oauthState: params.get("oauth_state") || "",
+          type: hashType || (params.get("mode") === "reset" ? "recovery" : params.get("mode") === "oauth" ? "oauth" : "signup")
         });
         if (disposed) return true;
         if (res?.mode === "recovery") {
@@ -1503,7 +1504,7 @@ async function mountAuthPage(container) {
         if (res?.ok && res?.customer) {
           const toastText = res.mode === "email_change"
             ? "Email address updated. You are signed in."
-            : res.mode === "magiclink"
+            : res.mode === "magiclink" || res.mode === "oauth"
               ? "Signed in to MenuBurger."
               : "Email verified. You are now signed in.";
           showToast(toastText);

@@ -103,9 +103,12 @@ export function verifyCsrfToken(req, expectedToken) {
   if (!verifySameOrigin(req)) return false;
   const supplied = req.headers["x-csrf-token"];
   if (typeof supplied !== "string" || typeof expectedToken !== "string") return false;
-  if (!supplied || supplied.length !== expectedToken.length) return false;
+  if (!supplied) return false;
+  const a = Buffer.from(supplied, "utf8");
+  const b = Buffer.from(expectedToken, "utf8");
+  if (a.length !== b.length) return false;
   try {
-    return crypto.timingSafeEqual(Buffer.from(supplied, "utf8"), Buffer.from(expectedToken, "utf8"));
+    return crypto.timingSafeEqual(a, b);
   } catch {
     return false;
   }
@@ -175,10 +178,18 @@ export async function getActiveStaffSession(req) {
   };
 }
 
-export async function requireStaff(req, { roles = null, requireCsrf = false } = {}) {
+export async function requireStaff(req, { roles = null, requireCsrf = false, allowPendingPasswordChange = false } = {}) {
   const ctx = await getActiveStaffSession(req);
   if (!ctx) {
     return { ok: false, status: 401, error: "Authentication required." };
+  }
+  if (!allowPendingPasswordChange && ctx.user.mustChangePassword) {
+    return {
+      ok: false,
+      status: 403,
+      reason: "password-change-required",
+      error: "Change your temporary password before using this workspace."
+    };
   }
   if (Array.isArray(roles) && roles.length > 0 && !roles.includes(ctx.user.roleCode)) {
     return { ok: false, status: 403, error: "Your role does not have permission for this action." };

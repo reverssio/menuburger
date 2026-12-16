@@ -4,6 +4,16 @@ import { requireStaff } from "../middleware/auth.js";
 import { getClientIp } from "../middleware/rateLimit.js";
 import { isValidSlugId, parsePositiveInt32, readJsonBody, sendJson } from "../utils/http.js";
 
+const VALID_PAYMENT_TERMS = new Set(["cod", "net_7", "net_15", "net_30"]);
+const VALID_PO_PAYMENT_METHODS = new Set(["cash", "bank_transfer", "check"]);
+
+function extractPoPayment(po) {
+  const raw = po?.purchase_order_payments;
+  if (Array.isArray(raw)) return raw[0] || null;
+  if (raw && typeof raw === "object") return raw;
+  return null;
+}
+
 async function auditStaffAction(req, auth, eventType, targetTable, targetId, details = {}) {
   await rpc("server_record_staff_audit", {
     p_server_secret: SESSION_SECRET,
@@ -42,6 +52,12 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     if (name.length < 2) return sendJson(res, 400, { ok: false, error: "Supplier name is required." });
 
     const slug = `sup-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24)}-${Date.now().toString(36).slice(-4)}`;
+    const hasTerms = body.default_payment_terms !== undefined && body.default_payment_terms !== null && String(body.default_payment_terms).trim() !== "";
+    const rawTerms = hasTerms ? String(body.default_payment_terms).trim().toLowerCase() : "net_15";
+    if (!VALID_PAYMENT_TERMS.has(rawTerms)) {
+      return sendJson(res, 400, { ok: false, error: "Choose COD, Net 7, Net 15, or Net 30 payment terms." });
+    }
+    const defaultTerms = rawTerms;
     const created = await insert(
       "suppliers",
       {
@@ -51,6 +67,7 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
         phone: String(body.phone || "").trim().slice(0, 40) || null,
         email: String(body.email || "").trim().slice(0, 120) || null,
         address: String(body.address || "").trim().slice(0, 240) || null,
+        default_payment_terms: defaultTerms,
         is_active: true
       },
       auth.token
@@ -72,6 +89,13 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     if (typeof body.phone === "string") updates.phone = body.phone.trim().slice(0, 40) || null;
     if (typeof body.email === "string") updates.email = body.email.trim().slice(0, 120) || null;
     if (typeof body.address === "string") updates.address = body.address.trim().slice(0, 240) || null;
+    if (typeof body.default_payment_terms === "string") {
+      const normalizedTerms = body.default_payment_terms.trim().toLowerCase();
+      if (!VALID_PAYMENT_TERMS.has(normalizedTerms)) {
+        return sendJson(res, 400, { ok: false, error: "Choose COD, Net 7, Net 15, or Net 30 payment terms." });
+      }
+      updates.default_payment_terms = normalizedTerms;
+    }
     if (typeof body.is_active === "boolean") updates.is_active = body.is_active;
 
     if (Object.keys(updates).length === 0) {
@@ -90,13 +114,22 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     });
     if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
-    const poRes = await select(
-      "purchase_orders",
-      "select=*,suppliers(id,name),branches(id,name),purchase_order_items(*,ingredients(id,sku,name,unit))&order=created_at.desc&limit=60",
-      auth.token
-    );
+    const rawBranch = !auth.user.branchId
+      ? (urlObj.searchParams.get("branchId") || urlObj.searchParams.get("branch") || "").trim()
+      : "";
+    if (rawBranch && !isValidSlugId(rawBranch)) {
+      return sendJson(res, 400, { ok: false, error: "Invalid branchId filter." });
+    }
+    const poQuery = rawBranch
+      ? `select=*,suppliers(id,name,default_payment_terms),branches(id,name),purchase_order_items(*,ingredients(id,sku,name,unit)),purchase_order_payments(*)&branch_id=eq.${encodeURIComponent(rawBranch)}&order=created_at.desc&limit=200`
+      : "select=*,suppliers(id,name,default_payment_terms),branches(id,name),purchase_order_items(*,ingredients(id,sku,name,unit)),purchase_order_payments(*)&order=created_at.desc&limit=200";
+    const poRes = await select("purchase_orders", poQuery, auth.token);
     if (!poRes.ok) return sendJson(res, 502, { ok: false, error: "Unable to load purchase orders." });
-    return sendJson(res, 200, { ok: true, purchaseOrders: poRes.data || [] });
+    const purchaseOrders = (poRes.data || []).map((po) => ({
+      ...po,
+      payment: extractPoPayment(po)
+    }));
+    return sendJson(res, 200, { ok: true, purchaseOrders });
   }
 
   if (method === "POST" && pathname === "/api/staff/purchase-orders") {
@@ -109,6 +142,10 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     const notes = String(body.notes || "").trim().slice(0, 240);
     const items = Array.isArray(body.items) ? body.items : [];
     const approveImmediately = Boolean(body.approveImmediately);
+    const rawTerms = typeof body.paymentTerms === "string" ? body.paymentTerms.trim().toLowerCase() : "";
+    if (rawTerms && !VALID_PAYMENT_TERMS.has(rawTerms)) {
+      return sendJson(res, 400, { ok: false, error: "Choose COD, Net 7, Net 15, or Net 30 payment terms." });
+    }
 
     if (!isValidSlugId(branchId) || !isValidSlugId(supplierId, 60) || items.length === 0 || items.length > 50) {
       return sendJson(res, 400, { ok: false, error: "Valid branch, supplier, and 1-50 ingredient lines are required." });
@@ -131,7 +168,9 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
         p_branch_id: branchId,
         p_supplier_id: supplierId,
         p_notes: notes,
-        p_items: normalizedItems
+        p_items: normalizedItems,
+        p_approve_immediately: approveImmediately,
+        p_payment_terms: rawTerms || null
       },
       auth.token
     );
@@ -149,7 +188,8 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
         poNumber: resRpc.data.poNumber,
         po_number: resRpc.data.poNumber,
         totalCostPhp: resRpc.data.totalCostPhp,
-        status: "approved"
+        status: resRpc.data.status || (approveImmediately ? "approved" : "submitted"),
+        paymentTerms: resRpc.data.paymentTerms || rawTerms || "net_15"
       }
     });
   }
@@ -204,6 +244,77 @@ export async function handleStaffProcurementRoutes(req, res, urlObj) {
     if (!resRpc.data?.ok) {
       const code = resRpc.data?.reason === "forbidden" || resRpc.data?.reason === "forbidden-branch" ? 403 : 400;
       return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Cannot receive PO." });
+    }
+    return sendJson(res, 200, resRpc.data);
+  }
+
+  const poRequestPayMatch = pathname.match(/^\/api\/staff\/purchase-orders\/(\d+)\/request-payment$/);
+  if (method === "POST" && poRequestPayMatch) {
+    const auth = await requireStaff(req, {
+      roles: ["administrator", "procurement_officer", "branch_manager"],
+      requireCsrf: true
+    });
+    if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+    const poId = parsePositiveInt32(poRequestPayMatch[1]);
+    if (!poId) return sendJson(res, 400, { ok: false, error: "Invalid purchase order ID." });
+
+    const body = await readJsonBody(req);
+    const invoiceNumber = String(body.invoiceNumber || "").trim().slice(0, 80);
+    const notes = String(body.notes || "").trim().slice(0, 240);
+
+    const resRpc = await rpc(
+      "staff_request_po_payment",
+      {
+        p_po_id: poId,
+        p_invoice_number: invoiceNumber,
+        p_notes: notes
+      },
+      auth.token
+    );
+    if (!resRpc.ok) return sendJson(res, 502, { ok: false, error: "Failed to request supplier payment." });
+    if (!resRpc.data?.ok) {
+      const code = resRpc.data?.reason === "forbidden" || resRpc.data?.reason === "forbidden-branch" ? 403 : 400;
+      return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Cannot request payment for this PO." });
+    }
+    return sendJson(res, 200, resRpc.data);
+  }
+
+  const poPayMatch = pathname.match(/^\/api\/staff\/purchase-orders\/(\d+)\/pay$/);
+  if (method === "POST" && poPayMatch) {
+    const auth = await requireStaff(req, {
+      roles: ["administrator", "accountant"],
+      requireCsrf: true
+    });
+    if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+    const poId = parsePositiveInt32(poPayMatch[1]);
+    if (!poId) return sendJson(res, 400, { ok: false, error: "Invalid purchase order ID." });
+
+    const body = await readJsonBody(req);
+    const paymentMethod = String(body.paymentMethod || "").trim().toLowerCase();
+    if (!VALID_PO_PAYMENT_METHODS.has(paymentMethod)) {
+      return sendJson(res, 400, { ok: false, error: "Choose cash, bank transfer, or check as the payment method." });
+    }
+    const paymentReference = String(body.paymentReference || "").trim().slice(0, 80);
+    const invoiceNumber = String(body.invoiceNumber || "").trim().slice(0, 80);
+    const notes = String(body.notes || "").trim().slice(0, 240);
+
+    const resRpc = await rpc(
+      "staff_settle_po_payment",
+      {
+        p_po_id: poId,
+        p_payment_method: paymentMethod,
+        p_payment_reference: paymentReference,
+        p_invoice_number: invoiceNumber,
+        p_notes: notes
+      },
+      auth.token
+    );
+    if (!resRpc.ok) return sendJson(res, 502, { ok: false, error: "Failed to record supplier payment." });
+    if (!resRpc.data?.ok) {
+      const code = resRpc.data?.reason === "forbidden" ? 403 : 400;
+      return sendJson(res, code, { ok: false, ...resRpc.data, error: resRpc.data?.message || "Cannot record payment for this PO." });
     }
     return sendJson(res, 200, resRpc.data);
   }

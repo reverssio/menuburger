@@ -23,13 +23,13 @@ Staff routes sit behind server-side role checks, a stricter Content Security Pol
 
 | Role | Portal | Scope | Daily Work |
 | :--- | :--- | :--- | :--- |
-| Administrator | `/staff/admin` | Chain-Wide | Staff accounts and lockouts, branch settings, menu and variant prices, promo codes, large stock approvals, orders, and full audit and price logs |
-| Branch Manager | `/staff/manager` | Single Branch | Branch sales KPIs, pending large stock approvals, branch orders, branch item availability and overrides, branch promos, staff roster, and branch audit logs |
+| Administrator | `/staff/admin` | Chain-Wide | Staff accounts and lockouts, branch settings, menu and variant prices, promo codes, large stock approvals, orders, customer feedback, read-only Backup & Recovery status, and full immutable audit and price logs |
+| Branch Manager | `/staff/manager` | Single Branch | Branch sales KPIs, pending large stock approvals, branch orders, branch item availability and overrides, branch promos, branch feedback triage/replies, staff roster, and branch audit logs |
 | Cashier | `/staff/cashier` | Single Branch | Confirm new orders, dispatch deliveries, hand off pick-up orders, settle locked payment amounts (`Amount Tendered` is read-only and server-locked), and cancel orders still in `placed` status |
-| Kitchen Staff | `/staff/kitchen` | Single Branch | Live preparation queue (`received`, `preparing`, `ready`) split by Delivery and Pick-up, with customer phone numbers, addresses, and financial totals stripped |
+| Kitchen Staff | `/staff/kitchen` | Single Branch | Live preparation queue (`received`, `preparing`, `ready`) split by Delivery and Pick-up, anonymous item sentiment, with customer phone numbers, addresses, and financial totals stripped |
 | Inventory Staff | `/staff/inventory` | Single Branch | Branch stock levels, low-stock alerts, reasoned stock adjustments (large or rolling 24-hour deltas route to Branch Manager approval), purchase-order receiving, and Bill of Materials ledger |
-| Procurement Officer | `/staff/procurement` | Chain-Wide | Chain-wide low-stock monitoring, supplier directory, purchase-order creation, status updates, and atomic stock receiving |
-| Accountant | `/staff/accountant` | Chain-Wide | Read-only sales and VAT summaries, promo impact, received purchase-order spend, order ledger, audit and price logs, and formula-safe CSV exports |
+| Procurement Officer | `/staff/procurement` | Chain-Wide | Chain-wide low-stock monitoring, supplier directory with default payment terms (`COD`, `Net 7`, `Net 15`, `Net 30`), purchase-order creation, status updates, atomic stock receiving, and sending payment requests to Accounting |
+| Accountant | `/staff/accountant` | Chain-Wide | Sales and VAT summaries, promo impact, received purchase-order spend, **PO Payables** tracking and supplier payment settlement (`Bank Transfer`, `Cash`, `Check`), order ledger, aggregate customer ratings summary, audit and price logs, and formula-safe CSV exports |
 
 ---
 
@@ -37,9 +37,9 @@ Staff routes sit behind server-side role checks, a stricter Content Security Pol
 
 MenuBurger splits cleanly across three frontend tiers, one shared HTTP handler, and a 3NF Supabase PostgreSQL database:
 
-- **Zero-Dependency Server (`server/` and `api/index.js`)**: Written strictly with Node.js built-ins (`node:http`, `node:fs`, `node:path`, `node:crypto`, and native `fetch`). Handles static delivery with RFC `206`/`416` byte-range streaming for `burger.glb` and the launch MP4, server-side route gates on `/checkout` and `/staff/*`, 4 CSP profiles (Customer, Staff, API, SVG), dual local + PostgreSQL rate limiting across 11 groups, AES-256-GCM at-rest token encryption, and 9 REST routers.
+- **Zero-Dependency Server (`server/` and `api/index.js`)**: Written strictly with Node.js built-ins (`node:http`, `node:fs`, `node:path`, `node:crypto`, and native `fetch`). Handles static delivery with RFC `206`/`416` byte-range streaming for `burger.glb` and the launch MP4, cookie-stamped pre-paint theme SSR, server-side route gates on `/checkout` and `/staff/*`, 4 CSP profiles (Customer, Staff, API, SVG), dual local + PostgreSQL rate limiting across 12 groups, AES-256-GCM at-rest token encryption, and 11 REST routers.
 - **No `service_role` Key**: Startup checks fail fast if `SUPABASE_PUBLISHABLE_KEY` starts with `sb_secret_` or decodes to a `service_role` JWT. Authenticated requests attach the caller's decrypted Supabase JWT so PostgreSQL Row-Level Security enforces customer ownership and single-branch staff isolation natively under `auth.uid()`.
-- **PostgreSQL Schema (`database/migrations/001`–`014`)**: 26 `public` tables, 8 `private` tables (`server_config`, `password_history`, `staff_sessions`, `customer_sessions`, `customer_mfa_settings`, `customer_mfa_challenges`, `customer_recovery_codes`, `rate_limit_buckets`), 49 RLS policies, 20 triggers, and 61 PL/pgSQL functions. Placing an order atomically deducts recipe ingredients (honoring exclusions) and delivery packaging from the fulfilling branch; cancelling while `placed` restocks inventory and revokes promo redemptions.
+- **PostgreSQL Schema (`database/migrations/001`–`017`)**: 31 `public` tables, 8 `private` tables (`server_config`, `password_history`, `staff_sessions`, `customer_sessions`, `customer_mfa_settings`, `customer_mfa_challenges`, `customer_recovery_codes`, `rate_limit_buckets`), 54 RLS policies, 25 triggers, and 75 PL/pgSQL functions (`54` active public RPCs, `20` private helpers/triggers). Placing an order atomically deducts recipe ingredients (honoring exclusions) and delivery packaging from the fulfilling branch; cancelling while `placed` restocks inventory and revokes promo redemptions; receiving an approved PO increments branch stock and creates a 1:1 supplier payable (`purchase_order_payments`).
 
 ---
 
@@ -83,10 +83,10 @@ menuburger/
 │   └── utils/http.js                   JSON/415/64KB parser, timing pad, redacted logs, CSV escape
 ├── shared/                             Isomorphic config, statusFlow, discounts, validation
 ├── database/
-│   ├── migrations/                     001–014 SQL migrations
+│   ├── migrations/                     001–017 SQL migrations
 │   ├── seeds/001_seed_menuburger.sql   Idempotent seed (reads app.seed_staff_password)
 │   ├── email-templates/                5 MenuBurger HTML templates for Supabase Auth
-│   └── scripts/                        backup.mjs, restore-verify.mjs, pg_backup.sh
+│   └── scripts/                        backup.mjs, backup-crypto.mjs, restore-verify.mjs, restore-test.mjs, restore-postgres.mjs, pg_backup.sh
 └── docs/
     ├── Frontend-Documentation.md       Frontend architecture, themes, 3D landing, and guardrails
     └── Backend-Documentation.md        Server, security, REST APIs, schema, and operations
@@ -119,7 +119,7 @@ cp .env.example .env
 
 ### 2. Apply Migrations and Seed
 
-Run `database/migrations/001_core_branches_and_auth.sql` through `014_audit_hardening_and_fixes.sql` in order, insert your `SESSION_SECRET` into `private.server_config`, and run `database/seeds/001_seed_menuburger.sql`.
+Run `database/migrations/001_core_branches_and_auth.sql` through `017_audit_polish_and_overload_revoke.sql` in order, insert your `SESSION_SECRET` into `private.server_config`, and run `database/seeds/001_seed_menuburger.sql`.
 
 The seed script keeps no passwords in Git. To create the baseline staff accounts, sample purchase order, and sample pending adjustment on a fresh database, set a 12+ character password in your SQL session first (omitting it skips those rows):
 
@@ -142,12 +142,15 @@ npm start
 | :--- | :--- | :--- |
 | `npm start` | `node server/index.js` | Start the HTTP server |
 | `npm run dev` | `node server/index.js` | Start the HTTP server locally |
-| `npm run backup` | `node database/scripts/backup.mjs` | Save an authenticated JSON snapshot with SHA-256 checksums (`BACKUP_ADMIN_EMAIL` and `BACKUP_ADMIN_PASSWORD` required) |
-| `npm run backup:verify` | `node database/scripts/restore-verify.mjs` | Verify snapshot checksums and foreign-key integrity |
+| `npm run backup` | `node database/scripts/backup.mjs --mode=full` | Create an AES-256-GCM + HKDF-HMAC-SHA256 encrypted full snapshot in the off-repo POSIX vault (`BACKUP_ADMIN_EMAIL` and `BACKUP_ADMIN_PASSWORD` required) |
+| `npm run backup:incremental` | `node database/scripts/backup.mjs --mode=incremental` | Create an encrypted daily incremental snapshot since the last backup timestamp |
+| `npm run backup:verify` | `node database/scripts/restore-verify.mjs` | Decrypt offline and verify HMAC, AEAD auth tag, per-table SHA-256 checksums, and foreign-key integrity |
+| `npm run backup:restore-test` | `node database/scripts/restore-test.mjs` | Boot a scratch local PostgreSQL cluster, replay `001`–`017`, restore, verify parity and wipe-recovery |
+| `npm run backup:restore` | `node database/scripts/restore-postgres.mjs` | Guarded operator restore to `DATABASE_URL` (`--confirm-target=<host> --i-understand-overwrite`) |
 
 ---
 
 ## Documentation
 
 - [Frontend Documentation](docs/Frontend-Documentation.md): Three-tier UI layout, Default / Liquid Glass / Dark Mode themes, 3D landing guardrails, launch video, customer screens, and staff portals.
-- [Backend and Database Documentation](docs/Backend-Documentation.md): Node.js and Vercel runtime, security controls, customer accounts and 2FA, REST API reference, 3NF database schema (`001`–`014`), RLS policies, and email/deployment operations.
+- [Backend and Database Documentation](docs/Backend-Documentation.md): Node.js and Vercel runtime, security controls, customer accounts and 2FA, REST API reference, 3NF database schema (`001`–`017`), RLS policies, encrypted backups, and email/deployment operations.

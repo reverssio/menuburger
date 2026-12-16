@@ -1,7 +1,7 @@
 import { formatPeso, ORDER_TYPE_LABELS, PAYMENT_METHOD_LABELS } from "/shared/config.js";
 import { ORDER_STATUS_LABELS } from "/shared/statusFlow.js";
 import { staffApi } from "/scripts/staff/staff-api.js";
-import { formatTimestamp, initStaffWorkspace } from "/scripts/staff/staff-shell.js";
+import { formatTimestamp, initStaffWorkspace, showStaffModal } from "/scripts/staff/staff-shell.js";
 
 const bannerEl = document.getElementById("staff-banner");
 const kpisEl = document.getElementById("staff-kpis");
@@ -24,12 +24,27 @@ const ORDER_STATUS_CHIP = {
   cancelled: "staff-chip staff-chip--danger"
 };
 
+const PAYMENT_TERMS_LABELS = {
+  cod: "COD",
+  net_7: "Net 7",
+  net_15: "Net 15",
+  net_30: "Net 30"
+};
+
+const PO_METHOD_LABELS = {
+  cash: "Cash",
+  bank_transfer: "Bank Transfer",
+  check: "Check"
+};
+
 const state = {
   user: null,
   activeTab: "summary",
   selectedBranchId: "",
   branches: DEFAULT_BRANCHES,
   report: null,
+  purchaseOrders: [],
+  payableFilter: "all",
   orderStatusFilter: "all",
   orderSearch: "",
   auditEventFilter: "all",
@@ -62,6 +77,16 @@ function el(tag, props = {}, children = []) {
     }
   }
   return node;
+}
+
+function formatMoneyPrecise(val) {
+  const num = Number(val || 0);
+  if (!Number.isFinite(num)) return "₱0";
+  const hasCents = Math.abs(num - Math.round(num)) > 0.001;
+  return `₱${num.toLocaleString("en-PH", {
+    minimumFractionDigits: hasCents ? 2 : 0,
+    maximumFractionDigits: hasCents ? 2 : 0
+  })}`;
 }
 
 function getBranchName(branchId) {
@@ -219,7 +244,7 @@ function renderKpis() {
     { label: "Total Discounts Granted", value: formatPeso(totals.discountsPhp || 0) },
     { label: "12% VAT Included", value: formatPeso(totals.vatIncludedPhp || 0) },
     { label: "Promo Discount Orders", value: String(totals.promoCount || 0) },
-    { label: "Approved / Received PO Spend", value: formatPeso(procurement.approvedOrReceivedPhp || 0) }
+    { label: "Approved / Received PO Spend", value: formatMoneyPrecise(procurement.approvedOrReceivedPhp || 0) }
   ];
 
   for (const card of cards) {
@@ -237,6 +262,7 @@ function renderTabs() {
   const tabs = [
     { id: "summary", label: "Financial Summary" },
     { id: "orders", label: "Order Ledger" },
+    { id: "payables", label: "PO Payables" },
     { id: "prices", label: "Price Change Audit" },
     { id: "audit", label: "System Audit Log" }
   ];
@@ -382,7 +408,8 @@ function renderSummaryTab() {
     ["Total Discounts Granted", formatPeso(totals.discountsPhp || 0), "Total promotional code discounts"],
     ["12% VAT Included", formatPeso(totals.vatIncludedPhp || 0), "Output VAT across active orders"],
     ["Net Sales", formatPeso(totals.netSalesPhp || 0), `Completed revenue: ${formatPeso(totals.completedRevenuePhp || 0)}`],
-    ["Approved / Received PO Spend", formatPeso(procurement.approvedOrReceivedPhp || 0), `Received POs: ${formatPeso(procurement.receivedPhp || 0)} across ${procurement.totalCount || 0} POs`]
+    ["Approved / Received PO Spend", formatMoneyPrecise(procurement.approvedOrReceivedPhp || 0), `Received POs: ${formatMoneyPrecise(procurement.receivedPhp || 0)} across ${procurement.totalCount || 0} POs`],
+    ["Supplier Payables (Unpaid / Requested)", formatMoneyPrecise((procurement.unpaidPayablesPhp || 0) + (procurement.requestedPayablesPhp || 0)), `Settled PO spend: ${formatMoneyPrecise(procurement.paidPoSpendPhp || 0)}${procurement.overduePayablesCount ? ` · ${procurement.overduePayablesCount} overdue` : ""}`]
   ].map(([metric, val, detail]) =>
     el("tr", {}, [
       el("td", { style: { fontWeight: "700" }, textContent: metric }),
@@ -640,12 +667,207 @@ function renderAuditLogTab() {
   panelEl.appendChild(card);
 }
 
+function getPoPayment(po) {
+  if (po?.payment && typeof po.payment === "object") return po.payment;
+  const raw = po?.purchase_order_payments;
+  if (Array.isArray(raw)) return raw[0] || null;
+  if (raw && typeof raw === "object") return raw;
+  return null;
+}
+
+function getTodayManilaIso() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila" }).format(new Date());
+}
+
+function openSettlePaymentModal(po, pay) {
+  const body = el("div", { style: { display: "grid", gap: "12px" } });
+  const methodSelect = el("select", { className: "staff-select" }, [
+    el("option", { value: "bank_transfer", textContent: "Bank Transfer" }),
+    el("option", { value: "cash", textContent: "Cash" }),
+    el("option", { value: "check", textContent: "Check" })
+  ]);
+  const refInput = el("input", {
+    type: "text",
+    className: "staff-input",
+    maxlength: "80",
+    placeholder: "Transfer reference, check #, or voucher #"
+  });
+  const invInput = el("input", {
+    type: "text",
+    className: "staff-input",
+    maxlength: "80",
+    value: pay?.invoice_number || "",
+    placeholder: "Supplier invoice number"
+  });
+  const notesInput = el("input", {
+    type: "text",
+    className: "staff-input",
+    maxlength: "240",
+    value: pay?.notes || "",
+    placeholder: "Accounting notes (optional)"
+  });
+  const errHost = el("div");
+
+  body.appendChild(
+    el("p", {
+      className: "staff-muted",
+      textContent: `Record payment settlement for ${po.po_number} (${po.suppliers?.name || po.supplier_id}) totaling ${formatMoneyPrecise(pay?.amount_php ?? po.total_cost_php)}.`
+    })
+  );
+  body.appendChild(el("div", { className: "staff-field" }, [el("label", { textContent: "Payment Method" }), methodSelect]));
+  body.appendChild(el("div", { className: "staff-field" }, [el("label", { textContent: "Payment Reference #" }), refInput]));
+  body.appendChild(el("div", { className: "staff-field" }, [el("label", { textContent: "Supplier Invoice #" }), invInput]));
+  body.appendChild(el("div", { className: "staff-field" }, [el("label", { textContent: "Notes" }), notesInput]));
+  body.appendChild(errHost);
+
+  showStaffModal({
+    title: `Record Payment — ${po.po_number}`,
+    bodyNode: body,
+    actions: [
+      { label: "Cancel", className: "staff-btn staff-btn--secondary" },
+      {
+        label: "Confirm Payment",
+        className: "staff-btn staff-btn--accent",
+        onClick: async () => {
+          errHost.textContent = "";
+          try {
+            await staffApi.settlePoPayment(po.id, {
+              paymentMethod: methodSelect.value,
+              paymentReference: refInput.value.trim(),
+              invoiceNumber: invInput.value.trim(),
+              notes: notesInput.value.trim()
+            });
+            setBanner(`Recorded ${PO_METHOD_LABELS[methodSelect.value] || methodSelect.value} settlement for ${po.po_number}.`, "ok");
+            await loadReport(false);
+            return false;
+          } catch (err) {
+            errHost.appendChild(el("div", { className: "staff-alert", textContent: err.message || "Could not record payment." }));
+            return true;
+          }
+        }
+      }
+    ]
+  });
+}
+
+function renderPayablesTab() {
+  const card = el("section", { className: "staff-card" });
+  const filterSelect = el("select", {
+    className: "staff-select",
+    "aria-label": "Filter supplier payables by status",
+    style: { minInlineSize: "190px", inlineSize: "auto" },
+    onChange: (ev) => {
+      state.payableFilter = ev.target.value;
+      renderPayablesTable();
+    }
+  });
+  for (const [val, lbl] of [
+    ["all", "All Purchase Orders"],
+    ["unpaid", "Unpaid"],
+    ["payment_requested", "Payment Requested"],
+    ["overdue", "Overdue"],
+    ["paid", "Paid"]
+  ]) {
+    const opt = el("option", { value: val, textContent: lbl });
+    if (state.payableFilter === val) opt.selected = true;
+    filterSelect.appendChild(opt);
+  }
+
+  card.appendChild(
+    el("div", { className: "staff-card__head" }, [
+      el("div", {}, [
+        el("h2", { className: "staff-card__title", textContent: "Purchase Order Payables" }),
+        el("p", {
+          className: "staff-muted",
+          textContent: "Track supplier terms, due dates, payment requests from Procurement, and settle received purchase orders."
+        })
+      ]),
+      filterSelect
+    ])
+  );
+
+  const tableHost = el("div");
+  card.appendChild(tableHost);
+
+  function renderPayablesTable() {
+    tableHost.textContent = "";
+    const today = getTodayManilaIso();
+    const scoped = (state.purchaseOrders || []).filter((po) => {
+      if (state.selectedBranchId && po.branch_id !== state.selectedBranchId) return false;
+      const pay = getPoPayment(po);
+      if (state.payableFilter === "all") return true;
+      if (!pay) return false;
+      if (state.payableFilter === "overdue") {
+        return (pay.status === "unpaid" || pay.status === "payment_requested") && pay.due_date && String(pay.due_date) < today;
+      }
+      return pay.status === state.payableFilter;
+    });
+
+    const rows = scoped.map((po) => {
+      const pay = getPoPayment(po);
+      const isOverdue = pay && (pay.status === "unpaid" || pay.status === "payment_requested") && pay.due_date && String(pay.due_date) < today;
+      const payChip = !pay
+        ? el("span", { className: "staff-muted", textContent: po.status === "cancelled" ? "Cancelled" : "Awaiting Receipt" })
+        : pay.status === "paid"
+          ? el("span", { className: "staff-chip staff-chip--success", textContent: `Paid (${PO_METHOD_LABELS[pay.payment_method] || pay.payment_method || "Settled"})` })
+          : pay.status === "voided"
+            ? el("span", { className: "staff-chip staff-chip--danger", textContent: "Voided" })
+            : isOverdue
+              ? el("span", { className: "staff-chip staff-chip--danger", textContent: "Overdue" })
+              : pay.status === "payment_requested"
+                ? el("span", { className: "staff-chip staff-chip--flame", textContent: "Payment Requested" })
+                : el("span", { className: "staff-chip staff-chip--gold", textContent: "Unpaid" });
+
+      const refParts = [];
+      if (pay?.invoice_number) refParts.push(`Inv ${pay.invoice_number}`);
+      if (pay?.payment_reference) refParts.push(`Ref ${pay.payment_reference}`);
+      const refText = refParts.join(" · ") || "—";
+
+      const actionCell =
+        po.status === "received" && pay && (pay.status === "unpaid" || pay.status === "payment_requested")
+          ? el("button", {
+              type: "button",
+              className: "staff-btn staff-btn--accent",
+              style: { minBlockSize: "36px", paddingInline: "12px", fontSize: "0.8rem" },
+              textContent: "Record Payment",
+              onClick: () => openSettlePaymentModal(po, pay)
+            })
+          : el("span", { className: "staff-muted", textContent: pay?.paid_at ? formatTimestamp(pay.paid_at) : "—" });
+
+      return el("tr", {}, [
+        el("td", { className: "staff-mono", style: { fontWeight: "800" }, textContent: po.po_number }),
+        el("td", { textContent: po.branches?.name || getBranchName(po.branch_id) }),
+        el("td", { textContent: po.suppliers?.name || po.supplier_id }),
+        el("td", { className: "staff-mono", textContent: PAYMENT_TERMS_LABELS[po.payment_terms || "net_15"] || "Net 15" }),
+        el("td", { className: "staff-mono", textContent: pay?.due_date || "—" }),
+        el("td", { className: "staff-mono", style: { fontWeight: "800" }, textContent: formatMoneyPrecise(pay?.amount_php ?? po.total_cost_php) }),
+        el("td", {}, [payChip]),
+        el("td", { className: "staff-mono staff-muted", textContent: refText }),
+        el("td", {}, [actionCell])
+      ]);
+    });
+
+    tableHost.appendChild(
+      buildTable(
+        ["PO #", "Branch", "Supplier", "Terms", "Due Date", "Amount", "Payment Status", "Invoice / Ref", "Action"],
+        rows,
+        "No purchase orders match the selected payable filter."
+      )
+    );
+  }
+
+  renderPayablesTable();
+  panelEl.appendChild(card);
+}
+
 function renderPanel() {
   panelEl.textContent = "";
   if (state.activeTab === "summary") {
     renderSummaryTab();
   } else if (state.activeTab === "orders") {
     renderOrderLedgerTab();
+  } else if (state.activeTab === "payables") {
+    renderPayablesTab();
   } else if (state.activeTab === "prices") {
     renderPriceChangeTab();
   } else {
@@ -658,12 +880,19 @@ async function loadReport(showRefreshBanner = false) {
   updateToolbarState();
   try {
     const fbQs = state.selectedBranchId ? `branchId=${encodeURIComponent(state.selectedBranchId)}` : "";
-    const [data, fbRes] = await Promise.all([
+    const [data, fbRes, poRes] = await Promise.all([
       staffApi.getReportSummary(state.selectedBranchId),
-      staffApi.getFeedback(fbQs).catch(() => null)
+      staffApi.getFeedback(fbQs).catch(() => null),
+      staffApi.getPurchaseOrders(state.selectedBranchId).catch((err) => ({ ok: false, error: err?.message || "Unable to load purchase orders." }))
     ]);
     state.report = data;
     state.feedbackSummary = fbRes?.ok ? fbRes : null;
+    if (poRes?.ok === false) {
+      state.purchaseOrders = [];
+      setBanner(poRes.error || "Unable to load purchase orders.", "error");
+    } else {
+      state.purchaseOrders = Array.isArray(poRes?.purchaseOrders) ? poRes.purchaseOrders : [];
+    }
     if (Array.isArray(data.branches) && data.branches.length) {
       state.branches = data.branches;
       populateBranchOptions();

@@ -263,7 +263,7 @@ export async function handleStaffMenuRoutes(req, res, urlObj) {
     }
     const updated = await patch("discounts", `id=eq.${id}`, updates, auth.token);
     if (!updated.ok || !updated.data?.length) return sendJson(res, 400, { ok: false, error: "Could not update discount." });
-    await auditStaffAction(req, auth, "discount_updated", "discounts", id, updates);
+    await auditStaffAction(req, auth, "discount_updated", "discounts", id, updates, updated.data[0]?.branch_id || null);
     return sendJson(res, 200, { ok: true, discount: updated.data[0] });
   }
 

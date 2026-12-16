@@ -6,8 +6,11 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node server/index.js",
-    "backup": "node database/scripts/backup.mjs",
-    "backup:verify": "node database/scripts/restore-verify.mjs"
+    "backup": "node database/scripts/backup.mjs --mode=full",
+    "backup:incremental": "node database/scripts/backup.mjs --mode=incremental",
+    "backup:verify": "node database/scripts/restore-verify.mjs",
+    "backup:restore-test": "node database/scripts/restore-test.mjs",
+    "backup:restore": "node database/scripts/restore-postgres.mjs"
   },
   "keywords": [
     "menuburger",
